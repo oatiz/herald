@@ -1,0 +1,403 @@
+import { test } from "bun:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Model } from "@earendil-works/pi-ai";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveConfigPath } from "../../index.ts";
+import { registerHeraldToolPolicy } from "../../src/child.ts";
+import { type HeraldProfiles, loadHeraldConfig, resolveHeraldTask } from "../../src/config.ts";
+
+const loadHeraldProfiles = async (file: string) => (await loadHeraldConfig(file)).profiles;
+
+async function setup(profile: object) {
+	const dir = await mkdtemp(join(tmpdir(), "herald-profiles-"));
+	await mkdir(join(dir, "dotfiles/prompts"), { recursive: true });
+	await mkdir(join(dir, "agent"));
+	await writeFile(join(dir, "dotfiles/prompts/role.md"), "# Role\n\nBe useful.\n");
+	await writeFile(join(dir, "dotfiles/prompts/lead.md"), "Lead\n");
+	await writeFile(join(dir, "dotfiles/prompts/empty.md"), " \n");
+	await writeFile(
+		join(dir, "dotfiles/config.json"),
+		JSON.stringify({ profiles: { worker: { description: "Worker", ...profile } } }),
+	);
+	// Mirrors stow: the agent dir holds a symlink to the dotfiles config.
+	await symlink(join(dir, "dotfiles/config.json"), join(dir, "agent/config.json"));
+	return join(dir, "agent/config.json");
+}
+
+test("personal prompts are opt-in and resolve beside the real config", async () => {
+	const file = await setup({});
+	assert.deepEqual(await loadHeraldConfig(file), {
+		profiles: { worker: { description: "Worker" } },
+		mode: "auto",
+		maxConcurrent: 3,
+	});
+	await writeFile(file, JSON.stringify({ sharedPromptFile: "prompts/role.md", leadPromptFile: "prompts/lead.md" }));
+	assert.deepEqual(await loadHeraldConfig(file), {
+		profiles: {},
+		mode: "auto",
+		maxConcurrent: 3,
+		sharedPrompt: "# Role\n\nBe useful.\n",
+		leadPrompt: "Lead\n",
+	});
+});
+
+test("personal prompt errors identify the field for blank paths, missing files and empty text", async () => {
+	const file = await setup({});
+	for (const field of ["sharedPromptFile", "leadPromptFile"]) {
+		for (const [path, reason] of [
+			[" ", ""],
+			["missing.md", "ENOENT"],
+			["prompts/empty.md", "empty"],
+		] as const) {
+			await writeFile(file, JSON.stringify({ [field]: path }));
+			await assert.rejects(loadHeraldConfig(file), new RegExp(`${field}.*${reason}`));
+		}
+	}
+});
+
+test("systemPromptFile loads relative to the real config directory", async () => {
+	const profiles = await loadHeraldProfiles(await setup({ systemPromptFile: "prompts/role.md" }));
+	assert.deepEqual(profiles.worker, { description: "Worker", systemPrompt: "# Role\n\nBe useful.\n" });
+});
+
+test("systemPromptFile rejects a conflicting inline prompt or a missing file", async () => {
+	await assert.rejects(
+		loadHeraldProfiles(await setup({ systemPrompt: "x", systemPromptFile: "prompts/role.md" })),
+		/not both/,
+	);
+	await assert.rejects(loadHeraldProfiles(await setup({ systemPromptFile: "prompts/missing.md" })), /ENOENT/);
+});
+
+test("only the Herald configuration path is used", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "herald-config-path-"));
+	await mkdir(join(dir, "subagent-herdr"));
+	await writeFile(join(dir, "subagent-herdr/config.json"), "invalid");
+	assert.equal(resolveConfigPath(dir), join(dir, "herald/config.json"));
+	assert.deepEqual((await loadHeraldConfig(resolveConfigPath(dir))).profiles, {});
+});
+
+function chatModel(provider: string, id: string, reasoning = true): Model<"openai-responses"> {
+	return {
+		id,
+		name: id,
+		api: "openai-responses",
+		provider,
+		baseUrl: "https://example.invalid",
+		reasoning,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 16_384,
+	};
+}
+
+test("resolveHeraldTask supports inheriting the parent model and thinking with a profile", () => {
+	const parentModel = chatModel("parent-provider", "parent-model");
+	const profileModel = chatModel("role-provider", "role-model");
+	const profiles: HeraldProfiles = {
+		reviewer: {
+			description: "Read-only review",
+			model: "role-provider/role-model",
+			thinking: "high",
+			systemPrompt: "Review only.",
+			tools: { allow: ["group:read", "bash"] },
+		},
+	};
+	const catalog = new Map([
+		[`${parentModel.provider}/${parentModel.id}`, parentModel],
+		[`${profileModel.provider}/${profileModel.id}`, profileModel],
+	]);
+	const ctx = {
+		model: parentModel,
+		modelRegistry: { find: (provider: string, id: string) => catalog.get(`${provider}/${id}`) },
+	} as Pick<ExtensionContext, "model" | "modelRegistry">;
+	const tools = [
+		{
+			name: "read",
+			sourceInfo: { source: "builtin", path: "builtin:read", scope: "user" as const, origin: "top-level" as const },
+			exposure: "direct" as const,
+		},
+		{
+			name: "bash",
+			sourceInfo: { source: "builtin", path: "builtin:bash", scope: "user" as const, origin: "top-level" as const },
+			exposure: "direct" as const,
+		},
+	];
+
+	assert.deepEqual(resolveHeraldTask({ profile: "reviewer" }, profiles, ctx, "medium", tools), {
+		provider: "role-provider",
+		model: "role-model",
+		thinking: "high",
+		allowedTools: ["group:read", "bash"],
+		systemPrompt: "Review only.",
+		sources: { provider: "profile", model: "profile", thinking: "profile" },
+	});
+
+	assert.deepEqual(resolveHeraldTask({ profile: "reviewer", model: "inherit" }, profiles, ctx, "medium", tools), {
+		provider: "parent-provider",
+		model: "parent-model",
+		thinking: "medium",
+		allowedTools: ["group:read", "bash"],
+		systemPrompt: "Review only.",
+		sources: { provider: "parent", model: "parent", thinking: "parent" },
+	});
+
+	assert.deepEqual(
+		resolveHeraldTask({ profile: "reviewer", model: "inherit", thinking: "low" }, profiles, ctx, "medium", tools),
+		{
+			provider: "parent-provider",
+			model: "parent-model",
+			thinking: "low",
+			allowedTools: ["group:read", "bash"],
+			systemPrompt: "Review only.",
+			sources: { provider: "parent", model: "parent", thinking: "argument" },
+		},
+	);
+
+	assert.deepEqual(resolveHeraldTask({ profile: "reviewer", thinking: "inherit" }, profiles, ctx, "medium", tools), {
+		provider: "role-provider",
+		model: "role-model",
+		thinking: "medium",
+		allowedTools: ["group:read", "bash"],
+		systemPrompt: "Review only.",
+		sources: { provider: "profile", model: "profile", thinking: "parent" },
+	});
+
+	assert.throws(
+		() =>
+			resolveHeraldTask(
+				{ profile: "reviewer", provider: "role-provider", model: "inherit" },
+				profiles,
+				ctx,
+				"medium",
+				tools,
+			),
+		/Cannot combine provider override with model: "inherit"/,
+	);
+});
+
+test("package: selector matches package.json name across git, npm, and local package paths", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "herald-packages-"));
+	const gitPkgDir = join(dir, "git/sample-tools");
+	const localPkgDir = join(dir, "local/sample-tools");
+	const scopedPkgDir = join(dir, "npm/@example/toolkit");
+	const topLevelDir = join(dir, "agent");
+	for (const d of [gitPkgDir, localPkgDir, scopedPkgDir, topLevelDir]) await mkdir(d, { recursive: true });
+	await writeFile(join(gitPkgDir, "package.json"), JSON.stringify({ name: "sample-tools" }));
+	await writeFile(join(localPkgDir, "package.json"), JSON.stringify({ name: "sample-tools" }));
+	await writeFile(join(scopedPkgDir, "package.json"), JSON.stringify({ name: "@example/toolkit" }));
+	// Even if a top-level baseDir has a package.json, origin: "top-level" must never match package:.
+	await writeFile(join(topLevelDir, "package.json"), JSON.stringify({ name: "sample-tools" }));
+
+	const tools = [
+		{
+			name: "task_git",
+			sourceInfo: {
+				source: "git:github.com/example/sample-tools",
+				origin: "package" as const,
+				scope: "user" as const,
+				baseDir: gitPkgDir,
+				path: join(gitPkgDir, "index.ts"),
+			},
+			exposure: "direct" as const,
+		},
+		{
+			name: "task_local",
+			sourceInfo: {
+				source: localPkgDir,
+				origin: "package" as const,
+				scope: "user" as const,
+				baseDir: localPkgDir,
+				path: join(localPkgDir, "index.ts"),
+			},
+			exposure: "direct" as const,
+		},
+		{
+			name: "sample_search",
+			sourceInfo: {
+				source: "npm:@example/toolkit",
+				origin: "package" as const,
+				scope: "user" as const,
+				baseDir: scopedPkgDir,
+				path: join(scopedPkgDir, "index.ts"),
+			},
+			exposure: "direct" as const,
+		},
+		{
+			name: "top_level_tool",
+			sourceInfo: {
+				source: "auto",
+				origin: "top-level" as const,
+				scope: "user" as const,
+				baseDir: topLevelDir,
+				path: join(topLevelDir, "extensions/foo.ts"),
+			},
+			exposure: "direct" as const,
+		},
+		{
+			name: "herald",
+			sourceInfo: {
+				source: localPkgDir,
+				origin: "package" as const,
+				scope: "user" as const,
+				baseDir: localPkgDir,
+				path: join(localPkgDir, "index.ts"),
+			},
+			exposure: "direct" as const,
+		},
+		{
+			name: "subagent_herdr",
+			sourceInfo: {
+				source: localPkgDir,
+				origin: "package" as const,
+				scope: "user" as const,
+				baseDir: localPkgDir,
+				path: join(localPkgDir, "index.ts"),
+			},
+			exposure: "direct" as const,
+		},
+	];
+
+	let toolCallHandler: ((event: { toolName: string }) => { block?: boolean; reason?: string } | undefined) | undefined;
+	registerHeraldToolPolicy(
+		{
+			getAllTools: () => tools,
+			getActiveTools: () => tools.map((tool) => tool.name),
+			setActiveTools() {},
+			on(event: string, fn: typeof toolCallHandler) {
+				if (event === "tool_call") toolCallHandler = fn;
+			},
+		} as never,
+		JSON.stringify(["package:sample-tools", "package:@example/*"]),
+	);
+
+	assert.equal(toolCallHandler!({ toolName: "task_git" }), undefined);
+	assert.equal(toolCallHandler!({ toolName: "task_local" }), undefined);
+	assert.equal(toolCallHandler!({ toolName: "sample_search" }), undefined);
+	assert.equal(toolCallHandler!({ toolName: "top_level_tool" })?.block, true);
+	for (const nestedName of ["herald", "subagent_herdr"]) {
+		const nestedDecision = toolCallHandler!({ toolName: nestedName });
+		assert.equal(nestedDecision?.block, true);
+		assert.match(nestedDecision?.reason ?? "", /package: sample-tools/);
+	}
+
+	for (const bad of [
+		"package:",
+		"package:sample-tools@1.0.0",
+		"package:../evil",
+		"package:@scope",
+		"package:foo/bar",
+	]) {
+		await assert.rejects(loadHeraldProfiles(await setup({ tools: { allow: [bad] } })), /Malformed package selector/);
+	}
+});
+
+test("filtering child tools does not rewrite another extension's instructions", () => {
+	const tools = ["bash", "task_input", "herald_report"].map((name) => ({
+		name,
+		exposure: "direct",
+		sourceInfo: { source: "npm:realtasks", origin: "package", path: name },
+	}));
+	let active = tools.map((tool) => tool.name);
+	const handlers = new Map<string, (event: unknown) => { block?: boolean } | undefined>();
+	registerHeraldToolPolicy(
+		{
+			getAllTools: () => tools,
+			getActiveTools: () => active,
+			setActiveTools(names: string[]) {
+				active = names;
+			},
+			on(name: string, handler: (event: unknown) => undefined) {
+				handlers.set(name, handler);
+			},
+		} as never,
+		JSON.stringify(["bash"]),
+	);
+	const rule = "Read task output with task_output; drive interactive tasks with task_input.";
+	const toolGuidelines = { bash: [rule] };
+	handlers.get("before_agent_start")!({ systemPromptOptions: { toolGuidelines } });
+	assert.deepEqual(active, ["bash", "herald_report"]);
+	assert.deepEqual(toolGuidelines.bash, [rule]);
+	assert.equal(handlers.has("context_with_system"), false);
+	assert.equal(handlers.get("tool_call")!({ toolName: "task_input" })?.block, true);
+});
+
+test("the public template needs only a parent model and built-in tools", async () => {
+	const profiles = await loadHeraldProfiles(join(import.meta.dir, "../../profiles.example.json"));
+	const model = chatModel("fixture", "local");
+	const ctx = { model, modelRegistry: { find: () => undefined } } as unknown as Pick<
+		ExtensionContext,
+		"model" | "modelRegistry"
+	>;
+	const tools = ["read", "bash", "write", "edit"].map((name) => ({
+		name,
+		exposure: "direct" as const,
+		sourceInfo: { source: "builtin", path: `builtin:${name}`, origin: "top-level" as const, scope: "user" as const },
+	}));
+	assert.ok(profiles.coder && profiles.auditor);
+	for (const profile of Object.keys(profiles)) {
+		const resolved = resolveHeraldTask({ profile }, profiles, ctx, "off", tools);
+		assert.deepEqual(resolved.sources, { provider: "parent", model: "parent", thinking: "parent" });
+		assert.ok(resolved.allowedTools?.every((t) => ["group:read", "group:write", "bash"].includes(t)));
+	}
+	assert.deepEqual(profiles.auditor.tools?.allow, ["group:read"]);
+});
+
+test("before_agent_start aligns selectedTools in place without turn_start desync or deferred activation", () => {
+	const tools = [
+		{ name: "read", exposure: "direct", sourceInfo: { source: "builtin", path: "builtin:read", origin: "top-level" } },
+		{
+			name: "ask_user_question",
+			exposure: "direct",
+			sourceInfo: { source: "npm:ext", path: "/ext/ask.ts", origin: "package" },
+		},
+		{
+			name: "web_enable",
+			exposure: "direct",
+			sourceInfo: { source: "npm:web", path: "/ext/web.ts", origin: "package" },
+		},
+		{
+			name: "codemode",
+			exposure: "direct",
+			sourceInfo: { source: "builtin", path: "builtin:codemode", origin: "top-level" },
+		},
+		{
+			name: "mcp__srv__query",
+			exposure: "deferred",
+			namespace: { name: "mcp__srv" },
+			sourceInfo: { source: "builtin", path: "builtin:mcp", origin: "top-level" },
+		},
+		{
+			name: "herald_report",
+			exposure: "direct",
+			sourceInfo: { source: "/ext/herald/index.ts", path: "/ext/herald/index.ts", origin: "top-level" },
+		},
+	];
+	let active = ["read", "herald_report", "ask_user_question", "web_enable", "codemode"];
+	const handlers = new Map<string, (event: unknown, ctx?: unknown) => { block?: boolean } | undefined>();
+	registerHeraldToolPolicy(
+		{
+			getAllTools: () => tools,
+			getActiveTools: () => active,
+			setActiveTools(names: string[]) {
+				active = names;
+			},
+			on(name: string, handler: (event: unknown, ctx?: unknown) => undefined) {
+				handlers.set(name, handler);
+			},
+		} as never,
+		JSON.stringify(["read", "mcp:srv"]),
+	);
+	const selectedTools = [...active];
+	handlers.get("before_agent_start")!({ systemPromptOptions: { selectedTools } });
+	assert.deepEqual(active, ["read", "herald_report"]);
+	assert.deepEqual(selectedTools, ["read", "herald_report"]);
+	assert.equal(handlers.has("turn_start"), false);
+	assert.equal(handlers.has("context_with_system"), false);
+	// Deferred MCP tool remains callable through tool_call without being eagerly declared.
+	assert.equal(handlers.get("tool_call")!({ toolName: "mcp__srv__query" }), undefined);
+	assert.equal(handlers.get("tool_call")!({ toolName: "codemode" })?.block, true);
+});

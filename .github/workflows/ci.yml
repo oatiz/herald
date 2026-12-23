@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun run check:boundaries
+      - run: bun run lint
+      - run: bun run format:check
+      - name: Install Jujutsu (jj) 0.48.0 for worktree tests
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/jj-vcs/jj/releases/download/v0.48.0/jj-v0.48.0-x86_64-unknown-linux-musl.tar.gz -o jj.tar.gz
+          echo "8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e  jj.tar.gz" | sha256sum -c -
+          tar -xzf jj.tar.gz ./jj
+          install -Dm755 jj "$RUNNER_TEMP/bin/jj"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: bun run test:unit
+      - run: bun run check:package
+      - name: Install herdr-core 0.1.22 for the offline runtime tests
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://releases.herdr.dev/core/0.1.22/herdr-core-linux-x86_64.tar.gz -o hc.tar.gz
+          echo "3054ec3992ce80c5715d721caa9dcefa6056721d15dc113f4750afce763ba5df  hc.tar.gz" | sha256sum -c -
+          tar -xzf hc.tar.gz
+          install -Dm755 herdr-core "$RUNNER_TEMP/bin/hc"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: bun run test:integration

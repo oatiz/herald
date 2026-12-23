@@ -1,0 +1,55 @@
+{
+  "name": "herald",
+  "version": "0.1.0",
+  "description": "Multi-agent orchestration for Pi on herdr-core: isolated sessions, role policies, background dispatch, steering, resume and live conversations.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "subagent",
+    "herdr-core",
+    "herald"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/st0nie/herald.git"
+  },
+  "files": [
+    "index.ts",
+    "src/",
+    "profiles.example.json",
+    "CONTRIBUTING.md",
+    "docs/*.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test",
+    "test:unit": "bun test ./test/unit",
+    "test:integration": "bun test ./test/integration",
+    "check": "tsc --noEmit",
+    "lint": "biome check --formatter-enabled=false --error-on-warnings .",
+    "format": "biome check --write --linter-enabled=false .",
+    "format:check": "biome format .",
+    "check:boundaries": "bun scripts/check-boundaries.ts",
+    "check:package": "node scripts/check-package.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "typebox": "^1.4.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/bun": "^1.4.4",
+    "@types/node": "^26.6.5",
+    "typescript": "^7.0.2"
+  }
+}

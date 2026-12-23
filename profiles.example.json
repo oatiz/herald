@@ -1,0 +1,21 @@
+{
+  "mode": "auto",
+  "maxConcurrent": 3,
+  "profiles": {
+    "coder": {
+      "description": "Implement and verify code changes.",
+      "systemPrompt": "Work within the assigned scope. Report changes, checks run and remaining risks.",
+      "tools": {
+        "allow": ["group:read", "group:write", "bash"]
+      }
+    },
+    "auditor": {
+      "description": "Review changes without modifying files.",
+      "allowResume": false,
+      "systemPrompt": "Review the assigned scope. For formal reviews, include the verdict and reviewed revision. Report concrete findings with locations and evidence. Do not edit files.",
+      "tools": {
+        "allow": ["group:read"]
+      }
+    }
+  }
+}

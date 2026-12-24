@@ -34,6 +34,10 @@ export function isOptionalStringArray(value: unknown): value is string[] | undef
 	return value === undefined || (Array.isArray(value) && value.every((item) => typeof item === "string"));
 }
 
+export function isNonNegInt(value: unknown, max = Number.MAX_SAFE_INTEGER): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max;
+}
+
 // ---------------------------------------------------------------------------
 // Filesystem & atomic JSON helpers
 // ---------------------------------------------------------------------------

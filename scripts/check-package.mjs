@@ -20,6 +20,7 @@ for (const file of [
 	"docs/delegation.md",
 	"docs/models.md",
 	"profiles.example.json",
+	"strategies.example.json",
 	"index.ts",
 	...sources.map((file) => `src/${file}`),
 ]) {

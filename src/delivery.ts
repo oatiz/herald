@@ -67,7 +67,15 @@ function notificationSummary(job: Job): string {
 function formatNotificationLine(job: Job): string {
 	const { entry, id } = job;
 	const label = sanitizeInline(entry.name ?? entry.requestedName ?? id);
-	return `${label} · ${runLabel(entry)} · ${id}\n${textPrefix(sanitizeInline(notificationSummary(job)), 800, 1)}`;
+	const ref =
+		entry.base && entry.purpose === "review"
+			? ` · isolated review of ${entry.base}`
+			: entry.revision
+				? ` · isolated result ${entry.revision}`
+				: entry.base
+					? ` · no confirmed revision from ${entry.base}`
+					: "";
+	return `${label} · ${runLabel(entry)} · ${id}${ref}\n${textPrefix(sanitizeInline(notificationSummary(job)), 800, 1)}`;
 }
 
 function buildNotificationCardItem(job: Job): NotificationCardItem {
@@ -98,7 +106,12 @@ function buildNotificationCardItem(job: Job): NotificationCardItem {
 		reviewVerdict: entryReview(entry)?.verdict,
 		...(handback?.attention ? { hasAttention: true } : {}),
 		...(details?.startedAt !== undefined ? { duration: formatDuration(details.startedAt, details.finishedAt) } : {}),
-		...(worktreeSummary ? { worktreeSummary } : {}),
+		worktreeSummary:
+			entry.base && entry.purpose === "review"
+				? `review of ${entry.base}`
+				: entry.revision
+					? `isolated ${entry.revision}`
+					: worktreeSummary,
 		headline,
 		...(summary ? { summary } : {}),
 	};

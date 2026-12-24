@@ -2,9 +2,10 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { type BigIntStats, constants } from "node:fs";
 import { lstat, open, opendir, readlink, realpath } from "node:fs/promises";
-import { dirname, join, posix, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { errorMessage, ignoreNotFound, isPlainRecord } from "./io.ts";
+import { normalizeRevisionScopes } from "./safe-path.ts";
 import { type CheckResult, checkStatus, type PostEditCheck } from "./types.ts";
 
 const exec = promisify(execFile);
@@ -14,6 +15,7 @@ const MAX_BYTES = 1024 * MiB;
 const MAX_PATHS = 65_536;
 const MAX_LISTING = 16 * MiB;
 const MAX_REPOS = 32;
+const IO_BATCH = 32;
 const EXCLUDED_UMBRELLA_DIRS = new Set([".jj", ".cache", "node_modules", "dist", "target", "coverage"]);
 
 interface Entry {
@@ -28,47 +30,26 @@ function stamp(stat: BigIntStats): string {
 	return [stat.dev, stat.ino, stat.mode, stat.size, stat.birthtimeNs, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
-function scopes(paths: readonly string[]): string[] {
-	if (!Array.isArray(paths) || !paths.length || paths.length > 256)
-		throw new Error("Expected 1 to 256 revision paths.");
-	const names = new Set<string>();
-	for (const path of paths) {
-		if (
-			typeof path !== "string" ||
-			!path.trim() ||
-			path.length > 4096 ||
-			path.includes("\0") ||
-			path.includes("\\") ||
-			path.startsWith("/") ||
-			/^[a-z]:/i.test(path) ||
-			path.split("/").some((part) => part === ".." || part.toLowerCase() === ".git")
-		) {
-			throw new Error("Expected safe, relative revision paths.");
-		}
-		names.add(posix.normalize(path).replace(/\/$/, ""));
-	}
-	return [...names].sort();
-}
-
-function contains(parent: string, name: string) {
+function contains(parent: string, name: string): boolean {
 	return parent === "." || name === parent || name.startsWith(`${parent}/`);
 }
 
-async function hasGit(dir: string) {
+async function gitMarkerKind(dir: string): Promise<"none" | "dir" | "file"> {
 	const marker = await ignoreNotFound(lstat(join(dir, ".git")), undefined);
-	if (!marker) return false;
-	if (!marker.isFile() && !marker.isDirectory()) throw new Error("Unsupported Git metadata entry.");
-	return true;
+	if (!marker) return "none";
+	if (marker.isDirectory()) return "dir";
+	if (marker.isFile()) return "file";
+	throw new Error("Unsupported Git metadata entry.");
 }
 
-async function gitRoot(cwd: string) {
+async function gitRoot(cwd: string): Promise<string | undefined> {
 	for (let dir = cwd; ; dir = dirname(dir)) {
-		if (await hasGit(dir)) return dir;
+		if ((await gitMarkerKind(dir)) !== "none") return dir;
 		if (dir === dirname(dir)) return undefined;
 	}
 }
 
-async function git(cwd: string, ...args: string[]) {
+async function git(cwd: string, ...args: string[]): Promise<string> {
 	const { stdout, stderr } = await exec(
 		"git",
 		["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", ...args],
@@ -78,7 +59,6 @@ async function git(cwd: string, ...args: string[]) {
 			maxBuffer: MAX_LISTING,
 		},
 	);
-	// Git can skip unreadable directories with a warning and exit successfully.
 	if (stderr) throw new Error("Git reported a warning during revision inspection.");
 	return stdout;
 }
@@ -90,28 +70,37 @@ async function inventory(cwd: string, scope?: string[]) {
 	const missing = new Set(selected);
 	const repos: string[] = [];
 	const files: Entry[] = [];
-	const parents = new Set<string>();
+	const staged: string[] = [];
+	const verifiedParents = new Map<string, Promise<boolean>>();
 	let total = 0;
 	let count = 0;
 	let listingBytes = 0;
 
-	async function add(name: string, tracked: boolean) {
-		const file = join(root, name);
-		// A tracked directory may have been replaced by a link since it was staged.
-		const parent = dirname(file);
-		if (!parents.has(parent)) {
-			const actual = await ignoreNotFound(realpath(parent), undefined);
-			if (!actual && tracked) return;
-			if (actual !== parent) throw new Error("Unsafe revision path through a symlink.");
-			parents.add(parent);
+	const checkParent = (parent: string, tracked: boolean): Promise<boolean> => {
+		let pending = verifiedParents.get(parent);
+		if (!pending) {
+			pending = ignoreNotFound(realpath(parent), undefined).then((actual) => {
+				if (!actual) return false;
+				if (actual !== parent) throw new Error("Unsafe revision path through a symlink.");
+				return true;
+			});
+			verifiedParents.set(parent, pending);
 		}
+		return pending.then((exists) => {
+			if (!exists && !tracked) throw new Error("File disappeared during revision inspection.");
+			return exists;
+		});
+	};
+
+	const inspectCandidate = async (name: string, tracked: boolean): Promise<Entry | undefined> => {
+		const file = join(root, name);
+		const parentOk = await checkParent(dirname(file), tracked);
+		if (!parentOk) return undefined;
 		const stat = await ignoreNotFound(lstat(file, { bigint: true }), undefined);
-		if (!stat && tracked) return;
+		if (!stat && tracked) return undefined;
 		if (!stat) throw new Error("File disappeared during revision inspection.");
 		if (!(stat.isFile() || stat.isSymbolicLink())) throw new Error("Unsupported revision file type.");
 		if (stat.size > BigInt(MAX_FILE)) throw new Error("File exceeds 32 MiB revision limit.");
-		total += Number(stat.size);
-		if (total > MAX_BYTES) throw new Error("Revision exceeds 1 GiB.");
 		for (const path of missing) {
 			if (contains(path, name)) {
 				if (path === name && stat.isSymbolicLink()) throw new Error("Cannot select a symlink as a revision path.");
@@ -119,10 +108,23 @@ async function inventory(cwd: string, scope?: string[]) {
 			}
 		}
 		const mode = stat.isSymbolicLink() ? "120000" : stat.mode & 0o100n ? "100755" : "100644";
-		// Do not reuse bytes on filesystems with coarse change times or no inode identity.
 		const cacheable = stat.ino !== 0n && stat.ctimeNs % 1_000_000n !== 0n;
-		files.push({ name, stamp: stamp(stat), cacheable, size: Number(stat.size), mode });
-	}
+		return { name, stamp: stamp(stat), cacheable, size: Number(stat.size), mode };
+	};
+
+	const addBatch = async (items: ReadonlyArray<{ name: string; tracked: boolean }>): Promise<void> => {
+		for (let i = 0; i < items.length; i += IO_BATCH) {
+			const resolved = await Promise.all(
+				items.slice(i, i + IO_BATCH).map(({ name, tracked }) => inspectCandidate(name, tracked)),
+			);
+			for (const entry of resolved) {
+				if (!entry) continue;
+				total += entry.size;
+				if (total > MAX_BYTES) throw new Error("Revision exceeds 1 GiB.");
+				files.push(entry);
+			}
+		}
+	};
 
 	async function repository(prefix: string) {
 		const paths = selected
@@ -132,7 +134,12 @@ async function inventory(cwd: string, scope?: string[]) {
 		if (repos.length >= MAX_REPOS) throw new Error("Too many Git repositories for revision inspection.");
 		repos.push(prefix);
 		const dir = join(root, prefix);
-		if ((await git(dir, "rev-parse", "--show-toplevel")).slice(0, -1) !== dir) throw new Error("Unexpected Git root.");
+		const markerKind = await gitMarkerKind(dir);
+		if (markerKind === "file" || (await realpath(dir)) !== dir) {
+			if ((await git(dir, "rev-parse", "--show-toplevel")).slice(0, -1) !== dir) {
+				throw new Error("Unexpected Git root.");
+			}
+		}
 		const listing = await git(
 			dir,
 			"ls-files",
@@ -146,6 +153,8 @@ async function inventory(cwd: string, scope?: string[]) {
 		listingBytes += Buffer.byteLength(listing);
 		if (listingBytes > MAX_LISTING) throw new Error("Git listing exceeds 16 MiB.");
 		if (listing.includes("\uFFFD")) throw new Error("Invalid Git listing.");
+
+		const pendingItems: Array<{ name: string; tracked: boolean }> = [];
 		for (let offset = 0; offset < listing.length; ) {
 			const end = listing.indexOf("\0", offset);
 			if (end <= offset) throw new Error("Incomplete Git listing.");
@@ -153,25 +162,29 @@ async function inventory(cwd: string, scope?: string[]) {
 			offset = end + 1;
 			if (++count > MAX_PATHS) throw new Error("Too many revision paths.");
 			const tracked = !line.startsWith("? ");
-			if (tracked && !/^H (100644|100755|120000) [0-9a-f]+ 0\t/.test(line))
+			if (tracked && !/^H (100644|100755|120000) [0-9a-f]+ 0\t/.test(line)) {
 				throw new Error("Unsupported Git index entry.");
+			}
 			const path = line.slice(tracked ? line.indexOf("\t") + 1 : 2);
 			if (path.split("/").some((part) => !part || part === "." || part === ".." || part === ".git")) {
 				throw new Error("Unsupported Git path or nested repository.");
 			}
-			await add(prefix === "." ? path : `${prefix}/${path}`, tracked);
+			if (tracked) staged.push(`${prefix}\0${line}`);
+			pendingItems.push({ name: prefix === "." ? path : `${prefix}/${path}`, tracked });
 		}
+		await addBatch(pendingItems);
 	}
 
 	async function walkUmbrella() {
 		const dirs = [""];
 		let found = false;
+		const loosePending: Array<{ name: string; tracked: boolean }> = [];
 		for (const dir of dirs) {
 			for await (const entry of await opendir(join(root, dir))) {
 				if (++count > MAX_PATHS) throw new Error("Too many revision paths.");
 				if (entry.name.includes("\uFFFD")) throw new Error("Unsupported umbrella filename.");
 				const name = dir ? `${dir}/${entry.name}` : entry.name;
-				if (!dir && entry.isDirectory() && (await hasGit(join(root, name)))) {
+				if (!dir && entry.isDirectory() && (await gitMarkerKind(join(root, name))) !== "none") {
 					found = true;
 					await repository(name);
 					continue;
@@ -182,23 +195,30 @@ async function inventory(cwd: string, scope?: string[]) {
 				if (entry.isDirectory()) {
 					if (name.split("/").length > 32) throw new Error("Umbrella directory is too deep.");
 					dirs.push(name);
-				} else await add(name, false);
+				} else {
+					loosePending.push({ name, tracked: false });
+				}
 			}
 			if (!found) throw new Error("Expected a Git checkout or direct child repositories.");
 		}
+		await addBatch(loosePending);
 	}
+
 	if (enclosing) await repository(".");
 	else await walkUmbrella();
 	if (missing.size) throw new Error("Revision path is missing, empty, or ignored.");
+	repos.sort();
 	files.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 	const legacy = enclosing && !scope && files.length <= 2048 && total <= MAX_FILE;
-	const header = legacy ? undefined : `${JSON.stringify(["revision-v2", repos.sort(), selected])}\0`;
-	return { root, files, header };
+	const header = legacy ? undefined : `${JSON.stringify(["revision-v2", repos, selected])}\0`;
+	const indexHash = createHash("sha256").update(`${JSON.stringify(["index-v1", repos, selected])}\0`);
+	for (const entry of staged.sort()) indexHash.update(entry).update("\0");
+	return { root, files, header, indexRevision: indexHash.digest("hex") };
 }
 
 const digests = new Map<string, Buffer>();
 
-async function readEntry(file: string, entry: Entry) {
+async function readEntry(file: string, entry: Entry): Promise<Buffer> {
 	if (entry.mode === "120000") {
 		const data = await readlink(file, { encoding: "buffer" });
 		if (data.length !== entry.size) throw new Error("Symlink changed during revision inspection.");
@@ -206,8 +226,9 @@ async function readEntry(file: string, entry: Entry) {
 	}
 	const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
-		if (stamp(await handle.stat({ bigint: true })) !== entry.stamp)
+		if (stamp(await handle.stat({ bigint: true })) !== entry.stamp) {
 			throw new Error("File changed before revision read.");
+		}
 		const data = Buffer.allocUnsafe(entry.size);
 		let offset = 0;
 		while (offset < data.length) {
@@ -215,8 +236,9 @@ async function readEntry(file: string, entry: Entry) {
 			if (!bytesRead) throw new Error("Short revision read.");
 			offset += bytesRead;
 		}
-		if (stamp(await handle.stat({ bigint: true })) !== entry.stamp)
+		if (stamp(await handle.stat({ bigint: true })) !== entry.stamp) {
 			throw new Error("File changed during revision read.");
+		}
 		return data;
 	} finally {
 		await handle.close();
@@ -226,39 +248,60 @@ async function readEntry(file: string, entry: Entry) {
 export async function inspectRevision(
 	cwd: string,
 	paths?: readonly string[],
-): Promise<{ revision?: string; reason?: string; partial: boolean }> {
+): Promise<{ revision?: string; indexRevision?: string; reason?: string; partial: boolean }> {
 	const partial = paths !== undefined;
 	try {
-		const scope = paths === undefined ? undefined : scopes(paths);
+		const scope = paths === undefined ? undefined : normalizeRevisionScopes(paths);
 		const dir = await realpath(cwd);
-		const { root, files, header } = await inventory(dir, scope);
+		const { root, files, header, indexRevision } = await inventory(dir, scope);
 		const hash = createHash("sha256");
 		if (header !== undefined) hash.update(header);
 		const pending = new Map<string, Buffer>();
-		for (const entry of files) {
-			const file = join(root, entry.name);
-			hash.update(`${entry.mode} ${entry.name}\0${entry.size}:`);
-			if (header === undefined) {
-				hash.update(await readEntry(file, entry));
-				continue;
+
+		if (header === undefined) {
+			for (let i = 0; i < files.length; i += IO_BATCH) {
+				const slice = files.slice(i, i + IO_BATCH);
+				const chunks = await Promise.all(slice.map((entry) => readEntry(join(root, entry.name), entry)));
+				for (let j = 0; j < slice.length; j++) {
+					const entry = slice[j];
+					const chunk = chunks[j];
+					if (!entry || !chunk) continue;
+					hash.update(`${entry.mode} ${entry.name}\0${entry.size}:`);
+					hash.update(chunk);
+				}
 			}
-			const key = `${file}\0${entry.stamp}`;
-			let digest = digests.get(key);
-			if (!digest) {
-				digest = createHash("sha256")
-					.update(await readEntry(file, entry))
-					.digest();
-				if (entry.cacheable) pending.set(key, digest);
+		} else {
+			for (let i = 0; i < files.length; i += IO_BATCH) {
+				const slice = files.slice(i, i + IO_BATCH);
+				const sliceDigests = await Promise.all(
+					slice.map(async (entry) => {
+						const file = join(root, entry.name);
+						const key = `${file}\0${entry.stamp}`;
+						const cached = digests.get(key);
+						if (cached) return { key, digest: cached, newlyComputed: false, cacheable: entry.cacheable };
+						const data = await readEntry(file, entry);
+						const digest = createHash("sha256").update(data).digest();
+						return { key, digest, newlyComputed: true, cacheable: entry.cacheable };
+					}),
+				);
+				for (let j = 0; j < slice.length; j++) {
+					const entry = slice[j];
+					const res = sliceDigests[j];
+					if (!entry || !res) continue;
+					hash.update(`${entry.mode} ${entry.name}\0${entry.size}:`);
+					hash.update(res.digest);
+					if (res.newlyComputed && res.cacheable) pending.set(res.key, res.digest);
+				}
 			}
-			hash.update(digest);
 		}
 
 		const after = await inventory(await realpath(cwd), scope);
 		if (
 			root !== after.root ||
 			header !== after.header ||
+			indexRevision !== after.indexRevision ||
 			files.length !== after.files.length ||
-			files.some(({ name, stamp }, i) => after.files[i].name !== name || after.files[i].stamp !== stamp)
+			files.some(({ name, stamp: s }, i) => after.files[i]?.name !== name || after.files[i]?.stamp !== s)
 		) {
 			throw new Error("Checkout changed during revision inspection.");
 		}
@@ -266,7 +309,7 @@ export async function inspectRevision(
 			digests.set(key, digest);
 			if (digests.size > MAX_PATHS) digests.delete(digests.keys().next().value as string);
 		}
-		return { revision: hash.digest("hex"), partial };
+		return { revision: hash.digest("hex"), indexRevision, partial };
 	} catch (error) {
 		const code = isPlainRecord(error) ? error.code : undefined;
 		if (typeof code === "number") return { partial, reason: `Git failed during revision inspection (exit ${code}).` };

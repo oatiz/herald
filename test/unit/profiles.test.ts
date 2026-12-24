@@ -44,6 +44,72 @@ test("personal prompts are opt-in and resolve beside the real config", async () 
 	});
 });
 
+test("the packaged strategy examples work without model, profile or extension dependencies", async () => {
+	const config = await loadHeraldConfig(join(import.meta.dir, "../../strategies.example.json"));
+	assert.equal(config.mode, "lead");
+	assert.equal(config.strategy, "feature");
+	assert.deepEqual(Object.keys(config.strategies ?? {}), ["feature", "diagnose", "arena", "research"]);
+	assert.deepEqual(config.profiles, {});
+});
+
+test("named Lead strategies resolve beside the real config and never become worker profiles", async () => {
+	const file = await setup({});
+	await writeFile(
+		file,
+		JSON.stringify({
+			strategy: "careful",
+			strategies: {
+				careful: {
+					description: "Inspect results first",
+					promptFile: "prompts/lead.md",
+					prefer: { readyPair: "manual", failedCheck: "draft", passedCheck: "inspect" },
+				},
+				fast: { description: "Coordinate contributors", prompt: "Use parallel slices." },
+			},
+		}),
+	);
+	const cfg = await loadHeraldConfig(file);
+	assert.equal(cfg.strategy, "careful");
+	assert.equal(cfg.strategies?.careful.prompt, "Lead\n");
+	assert.equal(cfg.strategies?.fast.prompt, "Use parallel slices.");
+	assert.deepEqual(cfg.strategies?.careful.prefer, {
+		readyPair: "manual",
+		failedCheck: "draft",
+		passedCheck: "inspect",
+	});
+	assert.equal(cfg.mode, "auto");
+	assert.deepEqual(cfg.profiles, {});
+	assert.equal(cfg.sharedPrompt, undefined);
+});
+
+test("reject broken strategies rather than guessing an alternate name, prompt or operation", async () => {
+	const file = await setup({});
+	const valid = { description: "Coordinate contributors", prompt: "Private strategy body" };
+	for (const bad of [
+		{ strategy: "missing", strategies: { safe: valid } },
+		{ strategy: "constructor" },
+		...["off", "reset", "show", "bad name", "constructor"].map((name) => ({ strategies: { [name]: valid } })),
+		...[
+			{ description: "Missing body" },
+			{ ...valid, promptFile: "prompts/lead.md" },
+			{ ...valid, description: "first\nsecond" },
+			{ description: "Empty", promptFile: "prompts/empty.md" },
+			{ description: "Missing", promptFile: "missing.md" },
+			{ ...valid, prefer: { readyPair: "apply" } },
+			{ ...valid, prefer: { failedCheck: "retry" } },
+			{ ...valid, prefer: { passedCheck: "preview" } },
+			{ ...valid, prefer: { unknown: true } },
+			{ ...valid, tools: { allow: ["bash"] } },
+		].map((def) => ({ strategies: { safe: def } })),
+	]) {
+		await writeFile(file, JSON.stringify(bad));
+		await assert.rejects(
+			loadHeraldConfig(file),
+			(error) => error instanceof Error && /strateg/i.test(error.message) && !error.message.includes(valid.prompt),
+		);
+	}
+});
+
 test("personal prompt errors identify the field for blank paths, missing files and empty text", async () => {
 	const file = await setup({});
 	for (const field of ["sharedPromptFile", "leadPromptFile"]) {

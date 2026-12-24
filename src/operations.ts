@@ -1,8 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { heraldUsage } from "./command-spec.ts";
 import { compareCandidates } from "./compare.ts";
+import { parseDetachedArgs } from "./detached.ts";
+import { parseGrantArgs } from "./grant.ts";
 import type { HeraldManager } from "./manager.ts";
 import { recoveryReport } from "./recover.ts";
-import { describePlan } from "./verification.ts";
+import { type CheckExecutor, describePlan } from "./verification.ts";
 import { type WatchLimits, WorkWatch } from "./watch.ts";
 
 const watchKeys = {
@@ -19,7 +22,7 @@ function parseLimits(input: string): WatchLimits {
 	const limits: WatchLimits = {};
 	for (const pair of input.split(/\s+/)) {
 		const match = /^(idle|repeat|agent|work|session)=(\d+(?:\.\d+)?)$/.exec(pair);
-		if (!match) throw new Error("Usage: /herald watch [off | idle=10 repeat=4 agent=1 work=3 session=5]");
+		if (!match) throw new Error(heraldUsage("watch"));
 		const key = watchKeys[match[1] as keyof typeof watchKeys];
 		const n = Number(match[2]);
 		if (!Number.isFinite(n) || n <= 0 || (key === "repeat" && (!Number.isInteger(n) || n < 2 || n > 4)))
@@ -117,6 +120,26 @@ export function parseCompetition(input: string) {
 	return { remaining, options: { ...(fork && { fork }), ...(checks.length && { checks }) } };
 }
 
+export function checkExecutor(pi: ExtensionAPI): CheckExecutor {
+	return (cmd, cwd, signal) =>
+		pi.exec("bash", ["-c", cmd], { cwd, signal, timeout: 600000, maxBuffer: 8 * 1024 * 1024 });
+}
+
+export async function runMainChecks(
+	manager: HeraldManager,
+	ctx: ExtensionContext,
+	execute: CheckExecutor,
+	workId: string | undefined,
+	paths?: string[],
+	ask = (title: string, body: string) => ctx.ui.confirm(title, body),
+) {
+	if (ctx.mode !== "tui" || !ctx.isProjectTrusted()) throw new Error("Run checks only from the trusted project TUI.");
+	const plan = manager.verificationPlan(workId, paths);
+	if (!(await ask("Run these Bash commands in your checkout?", describePlan(plan))))
+		return "Cancelled. No commands ran.";
+	return manager.verify(plan, execute);
+}
+
 export async function workCommand(
 	command: string,
 	input: string,
@@ -127,13 +150,50 @@ export async function workCommand(
 	watch: BranchWatch,
 ): Promise<string> {
 	const tokens = input.trim() ? input.trim().split(/\s+/) : [];
+	const execute = checkExecutor(pi);
+	if (command === "revision") {
+		if (ctx.mode !== "tui" || !ctx.isProjectTrusted())
+			throw new Error("Use revisions only from the trusted project TUI.");
+		const [action = "list", target, side = "result"] = tokens;
+		if (action === "preview" && target && (tokens.length === 2 || (tokens.length === 3 && side === "--review")))
+			return manager.writeback({ action, ref: target, review: side === "--review" }, ctx);
+		if (action === "status" && tokens.length <= 2) return manager.writeback({ action, preview: target }, ctx);
+		if ((action === "apply" || action === "cancel") && tokens.length === 2)
+			return manager.writeback({ action, preview: target }, ctx);
+		if (
+			action === "reconcile" &&
+			target &&
+			(tokens.length === 2 || (tokens.length === 3 && side === "--accept-current"))
+		)
+			return manager.writeback({ action, preview: target, accept: side === "--accept-current" }, ctx);
+		const confirm = (title: string, body: string, signal?: AbortSignal) => ctx.ui.confirm(title, body, { signal });
+		if (action === "list" && tokens.length <= 1) return manager.revision({ action }, confirm);
+		if (action === "save" && target && tokens.length === 2) return manager.revision({ action, agent: target }, confirm);
+		if (action === "compose" && tokens.length >= 3 && tokens.length <= 17)
+			return manager.revision({ action, refs: tokens.slice(1) }, confirm);
+		if (action === "verify" && tokens.length === 2) return manager.revision({ action, ref: target }, confirm);
+		if (action === "check" && tokens.length === 2) return manager.revision({ action, ref: target, execute }, confirm);
+		if (action === "diff" && side === "--step" && tokens.length === 3)
+			return manager.revision({ action, ref: target, step: true }, confirm);
+		if ((action === "diff" || action === "release") && target && tokens.length === 2)
+			return manager.revision({ action, ref: target }, confirm);
+		if (action === "export" && target && tokens.length <= 3 && (side === "base" || side === "result"))
+			return manager.revision({ action, ref: target, side }, confirm);
+		throw new Error(heraldUsage("revision"));
+	}
+	if (command === "grant") return manager.grant(parseGrantArgs(input), ctx);
+	if (command === "detach") return manager.detach(parseDetachedArgs(input), ctx);
+	if (command === "peers") {
+		if (tokens.length > 1) throw new Error(heraldUsage("peers"));
+		return manager.peersReport(tokens[0]);
+	}
 	if (command === "watch") return watch.configure(input.trim(), pi, ctx, manager);
 	if (command === "recover") {
-		if (tokens.length) throw new Error("Usage: /herald recover");
+		if (tokens.length) throw new Error(heraldUsage("recover"));
 		return recoveryReport(root, ctx, manager);
 	}
 	if (command === "report") {
-		if (tokens.length !== 1) throw new Error("Usage: /herald report <workId>");
+		if (tokens.length !== 1) throw new Error(heraldUsage("report"));
 		return manager.report(tokens[0], true);
 	}
 	if (command === "verify") {
@@ -142,21 +202,14 @@ export async function workCommand(
 		const id = tokens[0]?.startsWith("--") ? undefined : tokens.shift();
 		const { paths, hunks } = selectionArgs(tokens);
 		if (hunks) throw new Error("Verification accepts files, not hunks.");
-		const plan = manager.verificationPlan(id, paths);
-		if (!run) return manager.verify(plan);
-		if (ctx.mode !== "tui" || !ctx.isProjectTrusted()) throw new Error("Run checks only from the trusted project TUI.");
-		if (!(await ctx.ui.confirm("Run these Bash commands in your checkout?", describePlan(plan))))
-			return "Cancelled. No commands ran.";
-		return manager.verify(plan, (cmd, cwd, signal) =>
-			pi.exec("bash", ["-c", cmd], { cwd, signal, timeout: 600000, maxBuffer: 8 * 1024 * 1024 }),
-		);
+		if (!run) return manager.inspectWork(id, paths);
+		return runMainChecks(manager, ctx, execute, id, paths);
 	}
 	const target = tokens.shift();
 	if (!target) throw new Error(`Specify an agent for /herald ${command}.`);
 	const job = manager.lookup(target);
 	if (command === "compare") {
-		if (tokens.some((t) => !["--blind", "--diff", "--review"].includes(t)))
-			throw new Error("Usage: /herald compare <agent> [--blind] [--diff] [--review]");
+		if (tokens.some((t) => !["--blind", "--diff", "--review"].includes(t))) throw new Error(heraldUsage("compare"));
 		const review = tokens.includes("--review");
 		if (review) {
 			const group = job.entry.candidateGroupId;
@@ -194,7 +247,7 @@ export async function workCommand(
 			(action !== "save" && action !== "restore" && action !== "list" && action !== "diff" && action !== "fork") ||
 			(action === "list" ? !!name : !name)
 		)
-			throw new Error("Usage: /herald checkpoint <agent> [list | save|diff|restore|fork <name>]");
+			throw new Error(heraldUsage("checkpoint"));
 		if (
 			action === "restore" &&
 			(ctx.mode !== "tui" ||

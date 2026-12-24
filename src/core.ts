@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { realpath, writeFile } from "node:fs/promises";
+import { existsSync, type FSWatcher, watch } from "node:fs";
+import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { allowsMcpTools, CHILD_EXCLUDED_TOOLS, modelChoice } from "./config.ts";
@@ -12,8 +12,10 @@ import {
 	localAddress,
 	type RpcClient,
 } from "./core-rpc.ts";
+import { DETACHED_REF, type DetachedWorkRecord } from "./detached.ts";
 import { type EmacsExecRunner, splitHandoffTerminalInEmacs } from "./emacs.ts";
 import { errorMessage, readJson, readOptional, WakeSignal, writeJsonAtomic } from "./io.ts";
+import type { PeerChildConfig } from "./peer.ts";
 import {
 	applyReport,
 	type ChildPreview,
@@ -22,6 +24,7 @@ import {
 	readChildPreview,
 	readChildResult,
 } from "./protocol.ts";
+import { validateRepairPath } from "./repair.ts";
 import { scopeBrief } from "./scope.ts";
 import {
 	type HeraldLaunchConfig,
@@ -37,7 +40,7 @@ import {
 import { childWorktreeEnv } from "./worktree.ts";
 
 // Re-export RPC primitives to preserve the public core module facade.
-export { CoreClient, CoreError, core, LaunchUncertain, localAddress } from "./core-rpc.ts";
+export { CoreClient, CoreError, core, LaunchUncertain, localAddress, type RpcClient } from "./core-rpc.ts";
 
 // ---------------------------------------------------------------------------
 // Terminal & launch types
@@ -86,6 +89,7 @@ export interface CoreLaunch {
 	sessionFile?: string;
 	forked?: boolean;
 	handoff?: boolean;
+	outliveParent?: boolean;
 	split?: boolean;
 	task: string;
 	checks?: string[];
@@ -93,7 +97,10 @@ export interface CoreLaunch {
 	scope?: TaskScope;
 	workspace?: Workspace;
 	isolated?: boolean;
+	reviewTarget?: string;
 	exclusiveGroup?: string;
+	repairPath?: string;
+	peerConfig?: PeerChildConfig;
 	selection: ModelChoice & {
 		allowedTools?: string[];
 		systemPrompt?: string;
@@ -113,6 +120,33 @@ interface HostEnvironment {
 	agentDir: string;
 }
 
+export interface DetachedCoordinatorLaunchInput {
+	detachedId: string;
+	token: string;
+	runnerParentId: string;
+	runnerDir: string;
+	workId: string;
+	origin: string;
+	task: string;
+	selection: ModelChoice;
+	extensionPath: string;
+	configPath: string;
+	client?: Pick<CoreClient, "call" | "identity" | "socket">;
+	host?: HostEnvironment;
+	signal?: AbortSignal;
+}
+
+export interface DetachedCoordinatorLaunchResult {
+	coreId: string;
+	socket: string;
+	terminalId: string;
+	createdMs: number;
+}
+
+export type DetachedCoordinatorLauncher = (
+	input: DetachedCoordinatorLaunchInput,
+) => Promise<DetachedCoordinatorLaunchResult>;
+
 // ---------------------------------------------------------------------------
 // Terminal ownership, reconciliation & crash exit recovery
 // ---------------------------------------------------------------------------
@@ -121,7 +155,6 @@ const CORE_UNAVAILABLE_LIMIT_MS = 10_000;
 const FINALIZING_EXIT_TIMEOUT_MS = 10_000;
 const FORWARDED_ENV_VARS = ["PATH", "SHELL", "LANG", "LC_CTYPE", "PI_OFFLINE"] as const;
 const INTENT_MATCH_FIELDS = ["agentId", "coreId", "socket", "parentTerminalId", "cwd"] as const;
-
 function isAbsolutePath(value: unknown): value is string {
 	return typeof value === "string" && path.isAbsolute(value);
 }
@@ -363,19 +396,28 @@ function buildChildEnvironment(
 	}
 
 	const { runDir, sessionFile, selection } = launch;
+	const childChecks = launch.repairPath !== undefined ? [] : (launch.checks ?? []);
 	const env: Record<string, string> = {
 		PI_HERALD_CHILD: "1",
 		PI_HERALD_PURPOSE: launch.purpose ?? "execute",
-		PI_HERALD_CHECKS: JSON.stringify(launch.checks ?? []),
+		PI_HERALD_CHECKS: JSON.stringify(childChecks),
 		PI_HERALD_OWNER_PID: String(process.pid),
 		PI_CODING_AGENT_DIR: host.agentDir,
 		PI_HERALD_RESULT: path.join(runDir, "result.json"),
 		PI_HERALD_SYSTEM_PROMPT_FILE: systemPromptFile ?? "",
 		PI_HERALD_ALLOWED_TOOLS: selection.allowedTools ? JSON.stringify(selection.allowedTools) : "",
 	};
+	if (launch.repairPath !== undefined) {
+		env.PI_HERALD_REPAIR_PATH = launch.repairPath;
+	}
+	if (launch.peerConfig && launch.repairPath === undefined) {
+		env.PI_HERALD_PEERS = JSON.stringify(launch.peerConfig);
+	}
 
 	const requiresStrictModelCheck =
-		Boolean(sessionFile) || Object.values(selection.sources).some((source) => source !== "parent");
+		launch.repairPath !== undefined ||
+		Boolean(sessionFile) ||
+		Object.values(selection.sources).some((source) => source !== "parent");
 	if (requiresStrictModelCheck) {
 		env.PI_HERALD_LAUNCH_MODEL = JSON.stringify({
 			target: modelChoice(selection),
@@ -423,7 +465,7 @@ function buildTerminalRunParams(
 	} else {
 		cliFlags.push(["--exclude-tools", CHILD_EXCLUDED_TOOLS], ["--extension", extensionPath]);
 	}
-	if (!allowsMcpTools(selection.allowedTools)) {
+	if (launch.repairPath !== undefined || !allowsMcpTools(selection.allowedTools)) {
 		cliFlags.push(["--no-mcp"]);
 	}
 
@@ -438,12 +480,12 @@ function buildTerminalRunParams(
 		env: buildChildEnvironment(launch, systemPromptFile, host),
 		name: `h-${slug}-${intent.runId.slice(0, 8)}`,
 		parent: intent.parentTerminalId,
-		no_parent: !intent.parentTerminalId,
+		no_parent: !intent.parentTerminalId || launch.outliveParent === true,
 		wait: false,
 		no_notify: true,
 		rm: false,
 		keep: false,
-		outlive_parent: launch.handoff === true,
+		outlive_parent: launch.handoff === true || launch.outliveParent === true,
 		labels: {
 			...coreLabels(intent),
 			"herald.profile": agent.profile ?? "worker",
@@ -534,6 +576,38 @@ async function monitorTerminal(
 		typeof client.subscribe === "function"
 			? eventsFor(client).watch(target.coreId, parentSessionId, target.terminalId, () => wakeSignal.wake())
 			: undefined;
+	let dirWatcher: FSWatcher | undefined;
+	try {
+		dirWatcher = watch(runDir, () => wakeSignal.wake());
+		dirWatcher.on("error", () => {});
+		dirWatcher.unref?.();
+	} catch {
+		dirWatcher = undefined;
+	}
+
+	let cachedPreview: ChildPreview | undefined;
+	let cachedPreviewStat: { mtimeMs: number; size: number; ino: number } | undefined;
+	const readCachedPreview = async (): Promise<ChildPreview | undefined> => {
+		try {
+			const info = await stat(previewPath);
+			if (
+				cachedPreviewStat &&
+				cachedPreviewStat.mtimeMs === info.mtimeMs &&
+				cachedPreviewStat.size === info.size &&
+				cachedPreviewStat.ino === info.ino
+			) {
+				return cachedPreview;
+			}
+			const nextPreview = await readChildPreview(previewPath);
+			cachedPreview = nextPreview;
+			cachedPreviewStat = { mtimeMs: info.mtimeMs, size: info.size, ino: info.ino };
+			return nextPreview;
+		} catch {
+			cachedPreview = undefined;
+			cachedPreviewStat = undefined;
+			return undefined;
+		}
+	};
 
 	try {
 		let report: ChildResult | undefined;
@@ -560,7 +634,7 @@ async function monitorTerminal(
 
 			const [nextReport, preview] = await Promise.all([
 				report ? Promise.resolve(report) : readChildResult(resultPath),
-				readChildPreview(previewPath),
+				readCachedPreview(),
 			]);
 			report = nextReport;
 
@@ -581,6 +655,9 @@ async function monitorTerminal(
 			await wakeSignal.wait(POLL_INTERVAL_MS, signal);
 		}
 	} finally {
+		try {
+			dirWatcher?.close();
+		} catch {}
 		stopWatching?.();
 	}
 }
@@ -618,13 +695,17 @@ export function coreExecutor(
 		const { agent, task, runDir, selection } = launch;
 		const { provider, model, thinking, allowedTools, sources, systemPrompt } = selection;
 		signal.throwIfAborted();
+		if (launch.repairPath !== undefined && launch.handoff) {
+			throw new Error("Cannot combine repairPath with handoff.");
+		}
 
 		const systemPromptFile = systemPrompt !== undefined ? path.join(runDir, "system-prompt.md") : undefined;
 		const header = launch.handoff ? "# Handed-off task" : "# Delegated task";
-		const checks = launch.checks?.length
-			? `\n## Declared checks\n\nAfter edits, run each exact command separately with foreground bash. Report any missing evidence.\n${JSON.stringify(launch.checks)}\n`
-			: "";
-		const taskDocument = `${header}\n\n${task}\n${scopeBrief(launch.scope, launch.isolated === true)}${checks}`;
+		const checks =
+			launch.repairPath === undefined && launch.checks?.length
+				? `\n## Declared checks\n\nAfter edits, run each exact command separately with foreground bash. Report any missing evidence.\n${JSON.stringify(launch.checks)}\n`
+				: "";
+		const taskDocument = `${header}\n\n${task}\n${scopeBrief(launch.scope, launch.isolated === true, launch.reviewTarget)}${checks}`;
 
 		const taskWrite = writeFile(path.join(runDir, "task.md"), taskDocument, { mode: 0o600 });
 		const promptWrite =
@@ -634,9 +715,12 @@ export function coreExecutor(
 		const [realCwd, coreId] = await Promise.all([realpath(agent.cwd), client.identity(), taskWrite, promptWrite]);
 
 		if (realCwd !== agent.cwd) throw new Error(`Working directory changed: ${agent.cwd}`);
+		if (launch.repairPath !== undefined) {
+			await validateRepairPath(realCwd, launch.repairPath);
+		}
 		signal.throwIfAborted();
 
-		const parentTerminalId = client.parent;
+		const parentTerminalId = launch.outliveParent ? undefined : client.parent;
 		if (parentTerminalId) {
 			const parentTerminal = await client.call<CoreTerminal>("terminal.get", { terminal: parentTerminalId }, coreId);
 			if (parentTerminal.address !== parentTerminalId || parentTerminal.state !== "live") {
@@ -759,4 +843,173 @@ export function coreExecutor(
 			throw new Error(`${message}\nRun files: ${runDir}`);
 		}
 	};
+}
+
+export async function launchDetachedCoordinator(
+	input: DetachedCoordinatorLaunchInput,
+): Promise<DetachedCoordinatorLaunchResult> {
+	const { detachedId, token, runnerParentId, runnerDir, workId, origin, task, selection, extensionPath, signal } =
+		input;
+	if (!DETACHED_REF.test(detachedId) || !token || !uuid.test(runnerParentId)) {
+		throw new Error("Invalid detached coordinator launch parameters.");
+	}
+	signal?.throwIfAborted();
+	const sessionDir = path.join(runnerDir, "coordinator-session");
+	const taskFile = path.join(runnerDir, "detached-task.md");
+	await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+	await writeFile(
+		taskFile,
+		`# Detached background work\n\nWork ID: ${workId}\nDetached ID: ${detachedId}\n\n${task}\n`,
+		{ mode: 0o600 },
+	);
+
+	const rpcClient = input.client ?? core;
+	const hostEnv = input.host ?? { invocation: defaultPiInvocation(), agentDir: getAgentDir() };
+	const coreId = await rpcClient.identity();
+	signal?.throwIfAborted();
+
+	const forwardedEnv: Record<string, string> = {};
+	for (const key of FORWARDED_ENV_VARS) {
+		const value = process.env[key];
+		if (value && (key !== "PI_OFFLINE" || value === "1")) forwardedEnv[key] = value;
+	}
+	const slug =
+		workId
+			.toLowerCase()
+			.replace(/[^a-z0-9_-]/g, "")
+			.slice(0, 18) || "work";
+
+	const started = await rpcClient.call<CoreTerminal>(
+		"terminal.run",
+		{
+			argv: [
+				...hostEnv.invocation,
+				"--provider",
+				selection.provider,
+				"--model",
+				selection.model,
+				"--thinking",
+				selection.thinking,
+				"--session-dir",
+				sessionDir,
+				"--session-id",
+				runnerParentId,
+				"--name",
+				`detached-${workId}`,
+				"--extension",
+				extensionPath,
+				"--approve",
+				"-p",
+				`@${taskFile}`,
+			],
+			cwd: origin,
+			env: {
+				...forwardedEnv,
+				PI_CODING_AGENT_DIR: hostEnv.agentDir,
+				PI_HERALD_DETACHED_ID: detachedId,
+				PI_HERALD_DETACHED_TOKEN: token,
+			},
+			name: `hd-${slug}-${detachedId.slice(2, 10)}`,
+			no_parent: true,
+			outlive_parent: true,
+			wait: false,
+			no_notify: true,
+			rm: false,
+			keep: false,
+			labels: {
+				"herald.detached": detachedId,
+				"herald.work": workId,
+				"herald.session": runnerParentId,
+			},
+		},
+		coreId,
+	);
+
+	if (!localAddress.test(started.address) || !Number.isSafeInteger(started.created_ms)) {
+		throw new Error("Invalid hc terminal.run identity for detached coordinator.");
+	}
+	return {
+		coreId,
+		socket: rpcClient.socket,
+		terminalId: started.address,
+		createdMs: started.created_ms,
+	};
+}
+
+export async function inspectDetachedTerminal(
+	record: Pick<DetachedWorkRecord, "id" | "coreId" | "socket" | "terminalId">,
+	client: RpcClient = core,
+): Promise<CoreTerminal | undefined> {
+	if (!record.terminalId || record.socket !== client.socket || !localAddress.test(record.terminalId)) {
+		return undefined;
+	}
+	const terminal = await client
+		.call<CoreTerminal>("terminal.get", { terminal: record.terminalId }, record.coreId || undefined)
+		.catch((error) => {
+			if (error instanceof CoreError && error.kind === "not_found") return undefined;
+			return Promise.reject(error);
+		});
+	if (!terminal || terminal.labels?.["herald.detached"] !== record.id) return undefined;
+	return terminal;
+}
+
+export async function stopDetachedCoordinator(
+	record: Pick<DetachedWorkRecord, "id" | "coreId" | "socket" | "terminalId" | "runnerParentId">,
+	client: RpcClient = core,
+): Promise<{ coordinatorStopped: boolean; childrenKilled: number }> {
+	let coordinatorStopped = false;
+	let childrenKilled = 0;
+
+	if (record.socket !== client.socket) {
+		return { coordinatorStopped, childrenKilled };
+	}
+
+	if (record.terminalId && localAddress.test(record.terminalId)) {
+		try {
+			const terminal = await client.call<CoreTerminal>(
+				"terminal.get",
+				{ terminal: record.terminalId },
+				record.coreId || undefined,
+			);
+			if (terminal.labels?.["herald.detached"] === record.id) {
+				if (terminal.state === "finished") {
+					coordinatorStopped = true;
+				} else if (terminal.state === "live") {
+					const killed = await client.call<CoreTerminal>(
+						"terminal.kill",
+						{ terminal: record.terminalId },
+						record.coreId || undefined,
+					);
+					if (killed.state === "finished") {
+						coordinatorStopped = true;
+					}
+				}
+			}
+		} catch (error) {
+			if (error instanceof CoreError && error.kind === "not_found") {
+				coordinatorStopped = true;
+			}
+		}
+	}
+
+	const listed = await client
+		.call<{ terminals: CoreTerminal[] }>(
+			"terminal.list",
+			{ all: false, labels: { "herald.session": record.runnerParentId } },
+			record.coreId || undefined,
+		)
+		.catch(() => ({ terminals: [] as CoreTerminal[] }));
+	for (const terminal of listed.terminals) {
+		if (terminal.state !== "live" || !localAddress.test(terminal.address) || terminal.address === record.terminalId) {
+			continue;
+		}
+		const killed = await client
+			.call<CoreTerminal>("terminal.kill", { terminal: terminal.address }, record.coreId || undefined)
+			.catch(() => undefined);
+		if (killed?.state === "finished") {
+			childrenKilled++;
+		}
+	}
+
+	return { coordinatorStopped, childrenKilled };
 }

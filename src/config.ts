@@ -12,7 +12,7 @@ import {
 import type { ExtensionAPI, ExtensionContext, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
-import { errorMessage } from "./io.ts";
+import { errorMessage, isPlainRecord } from "./io.ts";
 import {
 	type HeraldConfigSource,
 	type HeraldLaunchConfig,
@@ -310,10 +310,31 @@ const worktreeConfigSchema = strictObject({
 	maxAutoRepos: optional(Type.Integer({ minimum: 1, maximum: 64 })),
 });
 
+const strategyPreferences = strictObject({
+	readyPair: optional(Type.Union([Type.Literal("joint"), Type.Literal("manual")])),
+	failedCheck: optional(Type.Union([Type.Literal("repair"), Type.Literal("draft")])),
+	passedCheck: optional(Type.Union([Type.Literal("review"), Type.Literal("inspect")])),
+});
+
+const strategySchema = strictObject({
+	description: Type.String({ pattern: "\\S", maxLength: 160 }),
+	prompt: optional(nonBlankString),
+	promptFile: optional(nonBlankString),
+	prefer: optional(strategyPreferences),
+});
+
+export interface LeadStrategy {
+	description: string;
+	prompt: string;
+	prefer?: Static<typeof strategyPreferences>;
+}
+
 export const configSchema = strictObject({
 	profiles: optional(profilesSchema),
 	sharedPromptFile: optional(nonBlankString),
 	leadPromptFile: optional(nonBlankString),
+	strategy: optional(presetAlias),
+	strategies: optional(Type.Record(presetAlias, strategySchema, { additionalProperties: false })),
 	modelPresets: optional(
 		Type.Record(presetAlias, strictObject({ model: exactModelId, thinking: thinkingLevel }), {
 			additionalProperties: false,
@@ -362,6 +383,8 @@ export interface HeraldConfig {
 	modelPresets?: ModelPresets;
 	sharedPrompt?: string;
 	leadPrompt?: string;
+	strategy?: string;
+	strategies?: Record<string, LeadStrategy>;
 	allowCrossProviderResume?: boolean;
 	mode: HeraldMode;
 	maxConcurrent: number;
@@ -379,6 +402,21 @@ async function readPromptFile(baseDir: string, fieldName: string, relativePath: 
 	}
 	if (!/\S/.test(content)) throw new Error(`${fieldName} ${relativePath} is empty`);
 	return content;
+}
+
+async function loadStrategies(baseDir: string, raw: NonNullable<RawHeraldConfig["strategies"]>) {
+	const result: Record<string, LeadStrategy> = {};
+	for (const [name, { description, prompt, promptFile, prefer }] of Object.entries(raw)) {
+		const field = `/strategies/${name}`;
+		if (["show", "off", "reset", "constructor"].includes(name)) throw new Error(`${field}: reserved strategy name`);
+		if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(description)) throw new Error(`${field}: description must be a single line`);
+		if (prompt !== undefined && promptFile !== undefined)
+			throw new Error(`${field}: specify exactly one of prompt or promptFile`);
+		const body = promptFile === undefined ? prompt : await readPromptFile(baseDir, `${field}/promptFile`, promptFile);
+		if (body === undefined) throw new Error(`${field}: missing prompt or promptFile`);
+		result[name] = { description, prompt: body, ...(prefer && { prefer }) };
+	}
+	return result;
 }
 
 function validateRelativeWorktreePaths(fieldName: string, paths: readonly string[] | undefined): void {
@@ -407,7 +445,9 @@ export async function decodeConfigFile(filePath: string, text: string, configDir
 			throw new Error(issues);
 		}
 
-		const { sharedPromptFile, leadPromptFile, profiles = {}, ...rest } = rawValue;
+		const { sharedPromptFile, leadPromptFile, strategies, profiles = {}, ...rest } = rawValue;
+		if (rest.strategy && (!strategies || !Object.hasOwn(strategies, rest.strategy)))
+			throw new Error(`/strategy: unknown strategy ${rest.strategy}`);
 		validateRelativeWorktreePaths("/worktree/copyFiles", rawValue.worktree?.copyFiles);
 		validateRelativeWorktreePaths("/worktree/symlinkDirs", rawValue.worktree?.symlinkDirs);
 		const resolvedDir = configDir ?? dirname(await realpath(filePath));
@@ -431,9 +471,10 @@ export async function decodeConfigFile(filePath: string, text: string, configDir
 			profiles[name] = profile;
 		}
 
-		const [sharedPrompt, leadPrompt] = await Promise.all([
+		const [sharedPrompt, leadPrompt, resolvedStrategies] = await Promise.all([
 			sharedPromptFile ? readPromptFile(resolvedDir, "/sharedPromptFile", sharedPromptFile) : undefined,
 			leadPromptFile ? readPromptFile(resolvedDir, "/leadPromptFile", leadPromptFile) : undefined,
+			strategies ? loadStrategies(resolvedDir, strategies) : undefined,
 			...profilePromptReads,
 		]);
 
@@ -444,6 +485,7 @@ export async function decodeConfigFile(filePath: string, text: string, configDir
 			maxConcurrent: rawValue.maxConcurrent ?? DEFAULT_CONFIG.maxConcurrent,
 			...(sharedPrompt !== undefined && { sharedPrompt }),
 			...(leadPrompt !== undefined && { leadPrompt }),
+			...(resolvedStrategies && { strategies: resolvedStrategies }),
 		};
 	} catch (error) {
 		throw new Error(`Invalid Herald config in ${filePath}: ${errorMessage(error)}`);
@@ -756,6 +798,10 @@ export function isChoice(value: unknown): value is ModelChoice {
 export interface OrchestratorPairHint {
 	planner: ModelChoice;
 	executor: ModelChoice;
+}
+
+export function orchestratorPlanning(payload: unknown): boolean {
+	return isPlainRecord(payload) && payload.enabled === true && payload.phase === "planning";
 }
 
 export function parseOrchestratorStatePair(payload: unknown): OrchestratorPairHint | undefined {

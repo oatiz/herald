@@ -20,6 +20,8 @@ For fresh tasks, explicit arguments take precedence over the branch profile defa
 | `mode` | `"auto"` | Delegation guidance for the parent |
 | `sharedPromptFile` | none | Markdown instructions for the parent in every mode and all workers, including those without a profile. |
 | `leadPromptFile` | none | Additional parent instructions only while the current branch is in `lead` mode. |
+| `strategies` | none | Named [Lead strategies](#lead-strategies) with instructions and optional Work preferences. |
+| `strategy` | off | Name of the default strategy. Must exist in `strategies`. |
 | `maxConcurrent` | `3` | Shared foreground and background slots per parent, from 1 to 16 |
 | `allowCrossProviderResume` | `false` | Explicitly authorize sending existing child history to another provider on resume. Prefer a fresh agent when in doubt. |
 | `modelPresets` | none | Named pairs of model and thinking level. See [model presets](models.md#model-presets). |
@@ -43,6 +45,51 @@ Configure optional defaults under the top-level `worktree` object when using `wo
 To opt in, add `"sharedPromptFile": "shared.md"` or `"leadPromptFile": "lead.md"` at the top level of `config.json`. No files are discovered by name. Paths resolve beside the real config file, even through symlinks. Configured files must be readable and nonblank. Only share instructions suitable for every worker and provider.
 
 Reload Pi after changing configuration or prompts. Profiles-only files remain valid. A worker receives shared text before its role, not the Lead instructions. Resumes load the updated prompt files without invalidating the existing worker session. Prompts do not grant tools or permissions.
+
+## Lead strategies
+
+Mode guides when to delegate. A strategy tells the Lead how to approach the work. A profile describes one worker. Strategies do not replace the built-in delegation policy, `sharedPromptFile` or `leadPromptFile`.
+
+Start with [four examples](../strategies.example.json) or add your own to `herald/config.json` in the Pi agent directory:
+
+```json
+{
+  "mode": "lead",
+  "strategy": "feature",
+  "strategies": {
+    "feature": {
+      "description": "Agree on the API and check the combined result.",
+      "prompt": "Clarify the interface first. Split independent changes. Include a client test against the API."
+    },
+    "diagnose": {
+      "description": "Reproduce the failure before proposing a fix.",
+      "promptFile": "strategies/diagnose.md",
+      "prefer": { "readyPair": "manual", "failedCheck": "draft", "passedCheck": "inspect" }
+    }
+  }
+}
+```
+
+Create `strategies/diagnose.md` beside the real config before loading this example. Write ordinary instructions such as “Reproduce the error first. List the observed facts, then explain the smallest change that would fix it.” Each entry needs a single-line `description` of up to 160 characters and exactly one nonblank `prompt` or `promptFile`. All files must be readable, even for inactive strategies. Use 1 to 64 lowercase letters, digits, `_` or `-`, starting with a letter. `show`, `off`, `reset` and `constructor` are reserved.
+
+### Choose a strategy
+
+- `/herald strategy` shows the selection, its source and available names. `/herald strategy show diagnose` displays the guidance without selecting it.
+- `/herald strategy diagnose` overrides the default on this Pi branch. You can also use Lead strategy in `/herald config session`. Switches apply to the next parent request and the next Work assessment. They do not change existing runs.
+- `/herald strategy off` explicitly disables the strategy on this branch. `/herald strategy reset` or `R` on the settings row restores inheritance. In `auto` and `solo`, a selection is paused. Selecting a strategy never changes the mode.
+- Reload Pi after editing files, or press `r` in Global settings. A saved selection uses the latest definition of that name. If the selected name disappears, the strategy stays inactive instead of silently switching to the default. Choose another name or reset it.
+
+### Work preferences
+
+| Optional `prefer` key | Default | Alternative |
+| --- | --- | --- |
+| `readyPair` | `joint`: propose one joint check | `manual`: save inputs separately, then combine |
+| `failedCheck` | `repair`: offer a one-file repair when eligible | `draft`: prepare a request in the editor first |
+| `passedCheck` | `review`: draft a review request | `inspect`: open the checked version for inspection first |
+
+These preferences rank available actions. They cannot replace a blocker, pick a winner, run a command, change a tool allowlist, renew a repair attempt or authorize a write. The parent model interprets the prompt. It is not guaranteed to choose a particular team or sequence.
+
+Only the active strategy is added to the Lead's system prompt. The selection record stores the name, not the text. Pi can retain the actual system messages in its session history. Switching or disabling a strategy does not erase earlier messages or undo data already shared. Keep secrets out of prompts.
 
 ## Delegation modes
 

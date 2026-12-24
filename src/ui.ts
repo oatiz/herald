@@ -1,3 +1,5 @@
+import { stat } from "node:fs/promises";
+import * as path from "node:path";
 import {
 	type AgentToolResult,
 	CustomEditor,
@@ -42,6 +44,17 @@ import type { HeraldManager, Job } from "./manager.ts";
 import { attentionText, readSteerAck, reviewNeedsAttention, reviewText, validBatchDetails } from "./protocol.ts";
 import { readSessionMetrics, readTranscript } from "./storage.ts";
 import {
+	alignRight,
+	BRACKETED_PASTE_END,
+	BRACKETED_PASTE_START,
+	type ClickableSegment,
+	createBoxFrame,
+	layoutClickableSegments,
+	padVisible,
+	type SegmentHit,
+	sanitizeDraftInput,
+} from "./tui-kit.ts";
+import {
 	type BatchDetails,
 	type BatchEntry,
 	checkStatus,
@@ -69,8 +82,11 @@ import {
 	textPrefix,
 } from "./types.ts";
 import { projectWork, type WorkGroup } from "./work.ts";
+import { WorkDesk } from "./work-desk.ts";
 
 export interface PolicyControl {
+	strategy?(): string | null | undefined;
+	setStrategy?(value: string | null | undefined): void;
 	mode(): HeraldMode;
 	setMode(mode: HeraldMode): void;
 	hasOverride?(): boolean;
@@ -107,14 +123,6 @@ function inboxBucketColor(bucket: InboxBucket): DetailColor {
 	return "dim";
 }
 
-function sanitizeDraftChunk(data: string): string {
-	return data
-		.replaceAll(BRACKETED_PASTE_START, "")
-		.replaceAll(BRACKETED_PASTE_END, "")
-		.replace(/[\r\n]+/g, " ")
-		.replace(/[\x00-\x1f\x7f]/g, "");
-}
-
 // ---------------------------------------------------------------------------
 // Icons, task row & detail pane formatters
 // ---------------------------------------------------------------------------
@@ -140,8 +148,6 @@ export const DOCK_LINGER_MS = 10_000;
 const DOCK_MAX_ROWS = 4;
 
 const ALLOWED_DOWN_ACTIONS = new Set(["tui.editor.cursorDown", "tui.select.down"]);
-const BRACKETED_PASTE_START = "\x1b[200~";
-const BRACKETED_PASTE_END = "\x1b[201~";
 const LEGACY_NOTIFICATION_HEADER_RE =
 	/^(.+?) · (.+?) · ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
@@ -165,7 +171,7 @@ function statusIndicator(entry: BatchEntry): StatusIndicator {
 	if (entry.status === "stopped") return { icon: "■", color: "muted" };
 
 	const outcome = entryOutcome(entry);
-	const reviewFlagged = reviewNeedsAttention(entry.details?.handback?.review?.verdict);
+	const reviewFlagged = reviewNeedsAttention(entryReview(entry)?.verdict);
 	if (outcome === "done" && !reviewFlagged) return { icon: "✓", color: "success" };
 	return { icon: outcome === "partial" ? "◐" : "!", color: "warning" };
 }
@@ -227,16 +233,6 @@ function transcriptLinePrefix(line: TranscriptLine): string {
 	if (line.kind === "user") return "You: ";
 	if (line.kind === "assistant") return "Agent: ";
 	return `[${stepStatusIcon(line.state)}] `;
-}
-
-function alignRight(left: string, right: string, width: number): string {
-	if (!right) return truncateToWidth(left, width);
-	const rightWidth = visibleWidth(right);
-	if (rightWidth >= width) return truncateToWidth(right, width);
-	const maxLeft = Math.max(0, width - rightWidth - 1);
-	const leftTrunc = truncateToWidth(left, maxLeft);
-	const gap = Math.max(1, width - visibleWidth(leftTrunc) - rightWidth);
-	return `${leftTrunc}${" ".repeat(gap)}${right}`;
 }
 
 function conciseStatus(entry: BatchEntry): { text: string; color: DetailColor } {
@@ -303,12 +299,6 @@ function computeAttemptNumbers(list: readonly Job[]): Map<string, number> {
 interface OverlayColumnWidths {
 	nameCol: number;
 	profileCol: number;
-}
-
-function padVisible(styled: string, targetWidth: number): string {
-	const clipped = truncateToWidth(styled, targetWidth);
-	const pad = Math.max(0, targetWidth - visibleWidth(clipped));
-	return `${clipped}${" ".repeat(pad)}`;
 }
 
 function formatOverlayListRow(
@@ -489,6 +479,11 @@ function formatDetailHeaderLines(
 		lines.push(truncateToWidth(theme.fg("error", `Error: ${sanitizeInline(entry.error)}`), width));
 	}
 
+	if (entry.base) {
+		lines.push(truncateToWidth(theme.fg("muted", `Base: ${entry.base}`), width));
+		if (entry.revision) lines.push(truncateToWidth(theme.fg("accent", `Isolated result: ${entry.revision}`), width));
+	}
+
 	if (details?.postEditCheck) {
 		const check = details.postEditCheck;
 		const color = checkStatus(check) === "passed" ? "success" : "warning";
@@ -528,7 +523,14 @@ function formatSummaryBodyLines(
 	if (!job.ready && entry.status === "blocked") {
 		const promptText = details?.prompt?.message ?? "Waiting for terminal input";
 		lines.push(...wrap(`Blocked on terminal prompt: ${promptText}`, "warning"));
-		lines.push(...wrap("Press r to send input, R to dismiss/deny, or Enter for chat.", "dim"));
+		lines.push(
+			...wrap(
+				entry.approvedRepair
+					? "Instructions are fixed. Inspect the repair or press x to stop."
+					: "Press r to send input, R to dismiss/deny, or Enter for chat.",
+				"dim",
+			),
+		);
 		lines.push("");
 	}
 	if (entry.candidateGroupId && entry.workId) {
@@ -649,12 +651,13 @@ function formatTranscriptBodyLines(job: Job, transcript: TranscriptLine[], theme
 // Interactive agents overlay (switcher, live chat & full panel)
 // ---------------------------------------------------------------------------
 
-export type OverlayView = "switcher" | "chat" | "panel" | "config";
+export type OverlayView = "switcher" | "chat" | "panel" | "config" | "work";
 
 const STEER_RESULT_RE = /^Steer (\S+) (queued|delivered|undelivered)(?::\s*(.*))?$/;
 
 function defaultOverlayOptions(view: OverlayView): OverlayOptions {
-	if (view === "panel" || view === "config") return { anchor: "center", width: "94%", maxHeight: "86%" };
+	if (view === "panel" || view === "config" || view === "work")
+		return { anchor: "center", width: "94%", maxHeight: "86%" };
 	return { anchor: "bottom-center", width: "100%", maxHeight: "100%" };
 }
 
@@ -666,12 +669,37 @@ interface PendingSteer {
 	sentAt: number;
 }
 
+interface TranscriptStat {
+	mtimeMs: number;
+	size: number;
+}
+
+async function readTranscriptIfChanged(
+	runDir: string,
+	prevStat: TranscriptStat | undefined,
+	hasLoaded: boolean,
+): Promise<{ changed: boolean; lines?: TranscriptLine[]; stat?: TranscriptStat }> {
+	let nextStat: TranscriptStat | undefined;
+	try {
+		const info = await stat(path.join(runDir, "transcript.json"));
+		if (info.isFile()) nextStat = { mtimeMs: info.mtimeMs, size: info.size };
+	} catch {
+		nextStat = undefined;
+	}
+	if (hasLoaded && nextStat?.mtimeMs === prevStat?.mtimeMs && nextStat?.size === prevStat?.size) {
+		return { changed: false, stat: prevStat };
+	}
+	const lines = nextStat ? await readTranscript(runDir) : [];
+	return { changed: true, lines, stat: nextStat };
+}
+
 interface LiveConversation {
 	jobId: string;
 	editor: Editor;
 	scrollOffset: number;
 	following: boolean;
 	transcript: TranscriptLine[];
+	lastStat?: TranscriptStat;
 	loadedTranscript: boolean;
 	loadingTranscript: boolean;
 	pendingSteers: PendingSteer[];
@@ -758,6 +786,7 @@ function formatChatTranscriptLines(job: Job, conv: LiveConversation, theme: Them
 
 interface AgentsOverlayHost {
 	workGroups(): WorkGroup[];
+	openWork(id: string, back: () => void, agent: (id?: string) => void): WorkDesk;
 	orderedJobs(): Job[];
 	liveJobs(): Job[];
 	isLatestForAgent(job: Job): boolean;
@@ -792,29 +821,11 @@ interface AgentsOverlayHost {
 	onDispose(): void;
 }
 
-interface FooterActionHit {
-	startX: number;
-	endX: number;
-	run: () => void;
-}
-
-interface TabHit {
-	startX: number;
-	endX: number;
-	tab: "summary" | "transcript";
-}
-
 interface SwitcherRowEntry {
 	kind: "main" | "job";
 	slot: number;
 	key: string;
 	job?: Job;
-}
-
-interface ChatStripHit {
-	startX: number;
-	endX: number;
-	target: "main" | string;
 }
 
 class AgentsOverlay implements Component, Focusable {
@@ -823,7 +834,7 @@ class AgentsOverlay implements Component, Focusable {
 	private configView?: HeraldConfigView;
 	private configReturnToPanel = false;
 	private selectedId?: string;
-	private work?: { key?: string };
+	private work?: { key?: string; desk?: WorkDesk };
 	private chatJobId?: string;
 	private switcherSelectedKey = "main";
 	private readonly switcherPinMap = new Map<string, number>();
@@ -834,6 +845,7 @@ class AgentsOverlay implements Component, Focusable {
 	private dispatchDraft?: { text: string; profileIndex: number; worktree: boolean; fork: boolean };
 	private replyDraft?: { mode: "reply" | "reject"; text: string; optionIndex: number; options: string[] };
 	private transcript: TranscriptLine[] = [];
+	private readonly transcriptCache = new Map<string, { lines: TranscriptLine[]; lastStat?: TranscriptStat }>();
 	private readonly metricsCache = new Map<string, SessionMetrics | undefined>();
 	private loadedTranscriptFor = "";
 	private loadingTranscript = false;
@@ -842,20 +854,20 @@ class AgentsOverlay implements Component, Focusable {
 	private listStartY = 0;
 	private listEndY = 0;
 	private listRowTargets: Array<number | string | undefined> = [];
-	private panelSwitch?: FooterActionHit;
+	private panelSwitch?: SegmentHit<() => void>;
 	private switcherRows: SwitcherRowEntry[] = [];
 	private tabBarY = -1;
-	private tabHits: TabHit[] = [];
+	private tabHits: SegmentHit<"summary" | "transcript">[] = [];
 	private lastMaxScroll = 0;
 	private footerY = -1;
-	private footerHits: FooterActionHit[] = [];
+	private footerHits: SegmentHit<() => void>[] = [];
 
 	// Chat layout geometry
 	private chatTranscriptStartY = 0;
 	private chatTranscriptEndY = 0;
 	private chatMaxScroll = 0;
 	private chatStripY = -1;
-	private chatStripHits: ChatStripHit[] = [];
+	private chatStripHits: SegmentHit<"main" | string>[] = [];
 	private chatEditorStartY = -1;
 	private chatEditorEndY = -1;
 	private chatEditorOffsetX = 0;
@@ -872,7 +884,10 @@ class AgentsOverlay implements Component, Focusable {
 	) {
 		this.view = initialView;
 		this.selectedId = initialJob?.id ?? this.host.orderedJobs()[0]?.id;
-		if (initialView === "switcher") {
+		if (initialView === "work") {
+			this.view = "panel";
+			this.work = {};
+		} else if (initialView === "switcher") {
 			this.initSwitcher(initialJob);
 		} else if (initialView === "config") {
 			this.enterConfig(initialConfigScope, false);
@@ -904,7 +919,9 @@ class AgentsOverlay implements Component, Focusable {
 		return defaultOverlayOptions(this.view);
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		this.work?.desk?.screen.invalidate();
+	}
 
 	refresh(): void {
 		if (this.view === "chat") {
@@ -926,6 +943,7 @@ class AgentsOverlay implements Component, Focusable {
 	dispose(): void {
 		const conv = this.activeConversation();
 		if (conv) conv.editor.focused = false;
+		this.work?.desk?.dispose();
 		this.configView?.dispose();
 		this.configView = undefined;
 		this.host.onDispose();
@@ -958,6 +976,7 @@ class AgentsOverlay implements Component, Focusable {
 		if (this.view === "config") return this.configView?.render(width) ?? [];
 		if (this.view === "switcher") return this.renderSwitcher(width);
 		if (this.view === "chat") return this.renderChat(width);
+		if (this.work?.desk) return this.work.desk.screen.render(width);
 		return this.renderPanel(width);
 	}
 
@@ -1170,7 +1189,7 @@ class AgentsOverlay implements Component, Focusable {
 			if (event.y === this.footerY) {
 				const hit = this.footerHits.find((item) => event.x >= item.startX && event.x < item.endX);
 				if (hit) {
-					hit.run();
+					hit.value();
 					this.tui.requestRender();
 				}
 				return { handled: true, focus: true };
@@ -1183,20 +1202,9 @@ class AgentsOverlay implements Component, Focusable {
 	private renderSwitcher(width: number): string[] {
 		const rows = this.resolveSwitcherRows();
 		this.switcherRows = rows;
-		const innerWidth = Math.max(1, width - 2);
-		const contentWidth = Math.max(1, width - 4);
+		const { contentWidth, borderLine, frameRow } = createBoxFrame(this.theme, width);
 		const frame = this.host.spinnerFrame();
 		const now = Date.now();
-
-		const borderV = this.theme.fg("border", "│");
-		const borderLine = (left: string, right: string) =>
-			this.theme.fg("border", `${left}${"─".repeat(innerWidth)}${right}`);
-		const frameRow = (content: string) => {
-			if (width < 4) return truncateToWidth(`${borderV}${content}${borderV}`, width);
-			const clipped = truncateToWidth(content, contentWidth);
-			const pad = Math.max(0, contentWidth - visibleWidth(clipped));
-			return `${borderV} ${clipped}${" ".repeat(pad)} ${borderV}`;
-		};
 
 		const activeCount = rows.length - 1;
 		const header = `${this.theme.bold("Switch Agent")} ${this.theme.fg("dim", `· ${activeCount} active`)}`;
@@ -1249,24 +1257,24 @@ class AgentsOverlay implements Component, Focusable {
 		if (this.notice) {
 			return truncateToWidth(this.theme.fg("accent", sanitizeInline(this.notice)), contentWidth);
 		}
-		const segments: Array<{ label: string; run?: () => void }> = [
+		const segments: Array<ClickableSegment<() => void>> = [
 			{ label: "↑↓ Select" },
 			{
 				label: "Enter/1-9 Chat",
-				run: selectedJob ? () => this.enterChat(selectedJob) : () => this.close(),
+				value: selectedJob ? () => this.enterChat(selectedJob) : () => this.close(),
 			},
-			{ label: "0/Esc Main", run: () => this.close() },
+			{ label: "0/Esc Main", value: () => this.close() },
 		];
 		if (selectedJob && !selectedJob.ready) {
 			segments.push({
 				label: "x Stop",
-				run: () => {
+				value: () => {
 					this.host.requestStop(selectedJob);
 					this.notice = `Stop requested for ${displayAgentName(selectedJob.entry)}.`;
 				},
 			});
 		}
-		segments.push({ label: "Alt+H/m Panel", run: () => this.enterPanel(selectedJob) });
+		segments.push({ label: "Alt+H/m Panel", value: () => this.enterPanel(selectedJob) });
 		return this.formatClickableFooter(segments, contentWidth);
 	}
 
@@ -1294,16 +1302,26 @@ class AgentsOverlay implements Component, Focusable {
 		const queuedSteers = conv.pendingSteers.filter((s) => s.status === "queued" && s.ackId);
 		const ackPromises = queuedSteers.map((s) => readSteerAck(job.dir, s.ackId as string));
 
-		void Promise.all([readTranscript(job.dir), metricsPromise, Promise.all(ackPromises)])
-			.then(([lines, loadedMetrics, acks]) => {
+		void Promise.all([
+			readTranscriptIfChanged(job.dir, conv.lastStat, conv.loadedTranscript),
+			metricsPromise,
+			Promise.all(ackPromises),
+		])
+			.then(([transcriptRes, loadedMetrics, acks]) => {
 				if (needsMetricsBackfill) this.metricsCache.set(requestedId, loadedMetrics);
-				conv.transcript = lines;
+				let updated = needsMetricsBackfill || !conv.loadedTranscript;
+				if (transcriptRes.changed) {
+					conv.transcript = transcriptRes.lines ?? [];
+					conv.lastStat = transcriptRes.stat;
+					updated = true;
+				}
 				conv.loadedTranscript = true;
 				for (let i = 0; i < queuedSteers.length; i++) {
 					const steer = queuedSteers[i];
 					const ack = acks[i];
 					if (!steer || !ack || ack.state === "queued") continue;
 					steer.status = ack.state;
+					updated = true;
 					if (ack.state === "delivered") {
 						conv.statusLine = "Delivered";
 						conv.statusColor = "success";
@@ -1314,7 +1332,7 @@ class AgentsOverlay implements Component, Focusable {
 						if (!conv.editor.getText()) conv.editor.setText(steer.text);
 					}
 				}
-				if (this.view === "chat" && this.chatJobId === requestedId) {
+				if (updated && this.view === "chat" && this.chatJobId === requestedId) {
 					this.tui.requestRender();
 				}
 			})
@@ -1330,6 +1348,13 @@ class AgentsOverlay implements Component, Focusable {
 		const text = rawText.trim();
 		if (!text) return;
 
+		if (job.entry.approvedRepair) {
+			conv.editor.setText(rawText);
+			conv.statusLine = "Repair instructions are fixed. Stop the worker to change plans.";
+			conv.statusColor = "warning";
+			this.tui.requestRender();
+			return;
+		}
 		if (job.entry.status === "blocked") {
 			conv.editor.setText(rawText);
 			conv.statusLine = "Waiting for terminal input — press c in Alt+H panel to copy attach command";
@@ -1507,10 +1532,10 @@ class AgentsOverlay implements Component, Focusable {
 			if (event.y === this.chatStripY) {
 				const hit = this.chatStripHits.find((item) => event.x >= item.startX && event.x < item.endX);
 				if (hit) {
-					if (hit.target === "main") {
+					if (hit.value === "main") {
 						this.close();
 					} else {
-						const targetJob = this.host.orderedJobs().find((j) => j.id === hit.target);
+						const targetJob = this.host.orderedJobs().find((j) => j.id === hit.value);
 						if (targetJob) this.enterChat(targetJob);
 					}
 				}
@@ -1528,23 +1553,13 @@ class AgentsOverlay implements Component, Focusable {
 		const conv = this.host.getConversation(job, this.tui, this.theme);
 		conv.editor.focused = this._focused;
 
-		const innerWidth = Math.max(1, width - 2);
-		const contentWidth = Math.max(1, width - 4);
+		const { contentWidth, borderLine, frameRow } = createBoxFrame(this.theme, width);
+		const borderV = this.theme.fg("border", "│");
 		const frame = this.host.spinnerFrame();
 		const { entry } = job;
 		const details = entry.details;
 		const name = displayAgentName(entry);
 		const now = Date.now();
-
-		const borderV = this.theme.fg("border", "│");
-		const borderLine = (left: string, right: string) =>
-			this.theme.fg("border", `${left}${"─".repeat(innerWidth)}${right}`);
-		const frameRow = (content: string) => {
-			if (width < 4) return truncateToWidth(`${borderV}${content}${borderV}`, width);
-			const clipped = truncateToWidth(content, contentWidth);
-			const pad = Math.max(0, contentWidth - visibleWidth(clipped));
-			return `${borderV} ${clipped}${" ".repeat(pad)} ${borderV}`;
-		};
 
 		// 1. Header bar
 		const profile = entry.profile ?? details?.profile;
@@ -1661,8 +1676,8 @@ class AgentsOverlay implements Component, Focusable {
 			}
 		}
 
-		const items: Array<{ label: string; styled: string; target: "main" | string }> = [
-			{ label: "Main", styled: this.theme.fg("muted", "Main"), target: "main" },
+		const items: Array<ClickableSegment<"main" | string>> = [
+			{ label: "Main", styled: this.theme.fg("muted", "Main"), value: "main" },
 		];
 		for (const item of shown) {
 			const itemName = displayAgentName(item.entry);
@@ -1671,7 +1686,7 @@ class AgentsOverlay implements Component, Focusable {
 				items.push({
 					label,
 					styled: this.theme.fg("accent", this.theme.bold(label)),
-					target: item.id,
+					value: item.id,
 				});
 			} else {
 				const { icon, color } = overlayStatusIndicator(item.entry, spinnerFrame);
@@ -1679,24 +1694,17 @@ class AgentsOverlay implements Component, Focusable {
 				items.push({
 					label,
 					styled: `${this.theme.fg(color, icon)} ${this.theme.fg("muted", itemName)}`,
-					target: item.id,
+					value: item.id,
 				});
 			}
 		}
 
-		const sep = "  ·  ";
-		let cursorX = 2; // "│ " frame prefix
-		const parts: string[] = [];
-		for (let i = 0; i < items.length; i++) {
-			const item = items[i];
-			if (!item) continue;
-			if (i > 0) cursorX += sep.length;
-			const w = visibleWidth(item.label);
-			this.chatStripHits.push({ startX: cursorX, endX: cursorX + w, target: item.target });
-			cursorX += w;
-			parts.push(item.styled);
-		}
-		return truncateToWidth(parts.join(this.theme.fg("dim", sep)), contentWidth);
+		const strip = layoutClickableSegments(items, contentWidth, {
+			separator: "  ·  ",
+			styledSeparator: this.theme.fg("dim", "  ·  "),
+		});
+		this.chatStripHits = strip.hits;
+		return strip.text;
 	}
 
 	// -----------------------------------------------------------------------
@@ -1709,6 +1717,7 @@ class AgentsOverlay implements Component, Focusable {
 		this.listEndY = 0;
 		this.panelSwitch = undefined;
 		if (this.work) {
+			this.work.desk?.dispose();
 			this.work = undefined;
 			if (runId) {
 				this.selectedId = runId;
@@ -1747,6 +1756,12 @@ class AgentsOverlay implements Component, Focusable {
 			return;
 		}
 		if (isKeyRelease(data)) return;
+		if (this.work?.desk) {
+			if (data === "r" && !isKeyRepeat(data)) this.work.desk.refresh();
+			else if (data === "q" || matchesKey(data, "alt+h")) this.close();
+			else this.work.desk.screen.handleInput(data);
+			return;
+		}
 		if (data === "w" || (this.work && matchesKey(data, "escape"))) {
 			this.switchPanel();
 			return;
@@ -1758,7 +1773,22 @@ class AgentsOverlay implements Component, Focusable {
 		if (this.work) {
 			const { groups, index, group } = this.workSelection();
 			if (!group) return;
-			if (matchesKey(data, "enter") && group.focus.runId) {
+			if (matchesKey(data, "enter") && group.key.startsWith("work:") && group.focus.workId) {
+				if (isKeyRepeat(data)) return;
+				const work = this.work;
+				work.desk = this.host.openWork(
+					group.focus.workId,
+					() => {
+						work.desk?.dispose();
+						work.desk = undefined;
+						this.tui.requestRender();
+					},
+					(id) => this.switchPanel(id ?? group.focus.runId),
+				);
+				this.tui.requestRender();
+				return;
+			}
+			if ((matchesKey(data, "enter") || matchesKey(data, "tab")) && group.focus.runId) {
 				this.switchPanel(group.focus.runId);
 				return;
 			}
@@ -1802,7 +1832,8 @@ class AgentsOverlay implements Component, Focusable {
 		} else if (data === "R" && job && this.canDenyJob(job)) {
 			this.openReplyDraft(job, "reject");
 		} else if (data === "s" && job) {
-			if (job.entry.status !== "running") this.notice = `Cannot steer: ${job.entry.status}.`;
+			if (job.entry.approvedRepair) this.notice = "Fixed repair. Press x to stop.";
+			else if (job.entry.status !== "running") this.notice = `Cannot steer: ${job.entry.status}.`;
 			else this.steerDraft = "";
 		} else if (data === "x" && job && !job.ready) {
 			this.host.requestStop(job);
@@ -1831,6 +1862,7 @@ class AgentsOverlay implements Component, Focusable {
 	}
 
 	private handlePanelMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.work?.desk) return this.work.desk.screen.handleMouse(event);
 		if (this.work && event.type === "wheel") {
 			if (event.wheelDelta) this.handlePanelInput(event.wheelDelta > 0 ? "j" : "k");
 			return { handled: true, focus: true };
@@ -1856,7 +1888,7 @@ class AgentsOverlay implements Component, Focusable {
 
 		if (event.type === "click" && event.button === "left") {
 			if (event.y === 1 && this.panelSwitch && event.x >= this.panelSwitch.startX && event.x < this.panelSwitch.endX) {
-				this.panelSwitch.run();
+				this.panelSwitch.value();
 				return { handled: true, focus: true };
 			}
 			if (event.y >= this.listStartY && event.y < this.listEndY) {
@@ -1870,7 +1902,7 @@ class AgentsOverlay implements Component, Focusable {
 			if (event.y === this.tabBarY) {
 				const hit = this.tabHits.find((item) => event.x >= item.startX && event.x < item.endX);
 				if (hit) {
-					this.detailTab = hit.tab;
+					this.detailTab = hit.value;
 					this.scrollOffset = 0;
 					this.tui.requestRender();
 				}
@@ -1880,7 +1912,7 @@ class AgentsOverlay implements Component, Focusable {
 			if (event.y === this.footerY) {
 				const hit = this.footerHits.find((item) => event.x >= item.startX && event.x < item.endX);
 				if (hit) {
-					hit.run();
+					hit.value();
 					this.tui.requestRender();
 				}
 				return { handled: true, focus: true };
@@ -1895,7 +1927,7 @@ class AgentsOverlay implements Component, Focusable {
 	private renderWorkPanel(maxRows: number, contentWidth: number) {
 		const { groups, index, group } = this.workSelection();
 		const count = group && contentWidth >= 32 ? this.theme.fg("dim", ` · ${index + 1}/${groups.length}`) : "";
-		const title = this.theme.bold("Herald Work") + count;
+		const title = this.theme.bold("Herald Work history") + count;
 		const availableRows = maxRows - 8;
 		const cap = Math.min(availableRows - 3, Math.floor(maxRows * 0.34));
 		const start = Math.max(0, Math.min(index - Math.floor(cap / 2), groups.length - cap));
@@ -1905,7 +1937,7 @@ class AgentsOverlay implements Component, Focusable {
 			const selected = item === group;
 			const pointer = selected ? this.theme.fg("accent", "› ") : "  ";
 			const hotkey = start + offset < 9 ? `${start + offset + 1} ` : "  ";
-			const label = sanitizeInline(item.label);
+			const label = sanitizeInline(item.goal ?? item.label);
 			const left = `${pointer}${this.theme.fg("dim", hotkey)}${selected ? this.theme.bold(label) : label}`;
 			const state = truncateToWidth(sanitizeInline(item.state), Math.floor(contentWidth / 2));
 			return alignRight(left, this.theme.fg(selected ? "accent" : "muted", state), contentWidth);
@@ -1914,10 +1946,15 @@ class AgentsOverlay implements Component, Focusable {
 		const bodyRows: string[] = [];
 		let tabBarLine = "";
 		if (group) {
-			headerRows.push(...wrapTextWithAnsi(`Next: ${sanitizeInline(group.next)}`, contentWidth).slice(0, 2));
+			const hint = group.goal
+				? `Work ${group.label} · ${group.runs.length} ${group.runs.length === 1 ? "run" : "runs"} · Enter to inspect`
+				: group.key.startsWith("work:")
+					? "Enter to inspect current evidence and choose an action."
+					: sanitizeInline(group.next);
+			headerRows.push(...wrapTextWithAnsi(hint, contentWidth).slice(0, 2));
 			const recent = group.runs.slice(-(availableRows - listRows.length - headerRows.length));
 			const history = contentWidth < 36 ? "Recent runs" : `Recent runs · ${recent.length}/${group.runs.length}`;
-			const focus = group.focus.runId ? `Enter: ${displayAgentName(group.focus)}` : "";
+			const focus = group.focus.runId ? `Tab: ${displayAgentName(group.focus)}` : "";
 			tabBarLine = this.theme.fg("dim", alignRight(history, focus, contentWidth));
 			for (const run of recent) {
 				const color = run.runId === group.focus.runId ? "accent" : "text";
@@ -1927,8 +1964,15 @@ class AgentsOverlay implements Component, Focusable {
 			listRows.push(this.theme.fg("dim", "No work on this branch."));
 		}
 		this.footerHits = [];
-		const segments = [{ label: "Esc Agents", run: () => this.switchPanel() }];
-		if (group?.focus.runId) segments.unshift({ label: "Enter Agent", run: () => this.handlePanelInput("\r") });
+		const segments: Array<ClickableSegment<() => void>> = [{ label: "Esc Agents", value: () => this.switchPanel() }];
+		if (group?.focus.runId) {
+			if (group.key.startsWith("work:"))
+				segments.unshift({ label: "Tab Agent", value: () => this.handlePanelInput("\t") });
+			segments.unshift({
+				label: group.key.startsWith("work:") ? "Enter Inspect" : "Enter Agent",
+				value: () => this.handlePanelInput("\r"),
+			});
+		}
 		const footerLine = this.formatClickableFooter(
 			group ? [...segments, { label: "↑↓/1-9 Select" }] : segments,
 			contentWidth,
@@ -1974,17 +2018,8 @@ class AgentsOverlay implements Component, Focusable {
 	}
 
 	private renderPanel(width: number): string[] {
-		const innerWidth = Math.max(0, width - 2);
-		const contentWidth = Math.max(1, width - 4);
+		const { contentWidth, borderLine, frameRow } = createBoxFrame(this.theme, width);
 		const maxRows = Math.max(12, Math.floor((this.tui.terminal.rows || 28) * 0.78));
-
-		const borderV = this.theme.fg("border", "│");
-		const borderLine = (left: string, right: string) =>
-			this.theme.fg("border", width < 2 ? left.slice(0, width) : `${left}${"─".repeat(innerWidth)}${right}`);
-		const frameRow = (content: string) => {
-			if (width <= 4) return this.theme.fg("border", `│${" ".repeat(innerWidth)}│`.slice(0, width));
-			return `${borderV} ${padVisible(content, contentWidth)} ${borderV}`;
-		};
 		const { title, listRows, rowTargets, headerRows, tabBarLine, bodyRows, footerLine } = this.work
 			? this.renderWorkPanel(maxRows, contentWidth)
 			: this.renderAgentsPanel(maxRows, contentWidth);
@@ -1996,7 +2031,7 @@ class AgentsOverlay implements Component, Focusable {
 				: {
 						startX: width - 2 - shortcut.length,
 						endX: width - 2,
-						run: () => this.switchPanel(),
+						value: () => this.switchPanel(),
 					};
 
 		const out: string[] = [];
@@ -2088,13 +2123,21 @@ class AgentsOverlay implements Component, Focusable {
 			? readSessionMetrics(job.entry.details?.sessionFile)
 			: Promise.resolve(undefined);
 
-		void Promise.all([readTranscript(job.dir), metricsPromise])
-			.then(([lines, loadedMetrics]) => {
+		const cached = this.transcriptCache.get(requestedId);
+		void Promise.all([readTranscriptIfChanged(job.dir, cached?.lastStat, cached !== undefined), metricsPromise])
+			.then(([transcriptRes, loadedMetrics]) => {
 				if (needsMetricsBackfill) this.metricsCache.set(requestedId, loadedMetrics);
+				const lines = transcriptRes.changed ? (transcriptRes.lines ?? []) : (cached?.lines ?? []);
+				if (transcriptRes.changed) {
+					this.transcriptCache.set(requestedId, { lines, lastStat: transcriptRes.stat });
+				}
 				if (this.selectedId !== requestedId) return;
+				const switchedJob = this.loadedTranscriptFor !== requestedId;
 				this.transcript = lines;
 				this.loadedTranscriptFor = requestedId;
-				this.tui.requestRender();
+				if (transcriptRes.changed || switchedJob || needsMetricsBackfill) {
+					this.tui.requestRender();
+				}
 			})
 			.finally(() => {
 				this.loadingTranscript = false;
@@ -2133,13 +2176,12 @@ class AgentsOverlay implements Component, Focusable {
 	}
 
 	private canReplyJob(job?: Job): boolean {
-		if (!job) return false;
+		if (!job || job.entry.approvedRepair) return false;
 		return (!job.ready && job.entry.status === "blocked") || this.host.canResumeJob(job);
 	}
 
 	private canDenyJob(job?: Job): boolean {
-		if (!job) return false;
-		return (!job.ready && job.entry.status === "blocked") || this.host.canResumeJob(job);
+		return this.canReplyJob(job);
 	}
 
 	private openDispatchDraft(): void {
@@ -2172,7 +2214,7 @@ class AgentsOverlay implements Component, Focusable {
 		} else if (matchesKey(data, "backspace")) {
 			draft.text = draft.text.slice(0, -1);
 		} else {
-			const cleaned = sanitizeDraftChunk(data);
+			const cleaned = sanitizeDraftInput(data);
 			if (cleaned) draft.text += cleaned;
 		}
 		this.tui.requestRender();
@@ -2231,7 +2273,7 @@ class AgentsOverlay implements Component, Focusable {
 		} else if (matchesKey(data, "backspace")) {
 			draft.text = draft.text.slice(0, -1);
 		} else {
-			const cleaned = sanitizeDraftChunk(data);
+			const cleaned = sanitizeDraftInput(data);
 			if (cleaned) {
 				if (hasOptions) draft.optionIndex = draft.options.length;
 				draft.text += cleaned;
@@ -2449,25 +2491,25 @@ class AgentsOverlay implements Component, Focusable {
 		} else {
 			const summaryLabel = activeTab === "summary" ? "[Summary]" : "Summary";
 			const transcriptLabel = activeTab === "transcript" ? "[Transcript]" : "Transcript";
-			const xOffset = 2 + leadRule.length; // "│ " frame prefix + "── "
 			const summaryStyled =
 				activeTab === "summary"
 					? this.theme.fg("accent", this.theme.bold(summaryLabel))
 					: this.theme.fg("dim", summaryLabel);
-			const sep = "  ";
 			const transcriptStyled =
 				activeTab === "transcript"
 					? this.theme.fg("accent", this.theme.bold(transcriptLabel))
 					: this.theme.fg("dim", transcriptLabel);
 
-			const summaryWidth = visibleWidth(summaryLabel);
-			const transcriptStart = xOffset + summaryWidth + sep.length;
-			const transcriptWidth = visibleWidth(transcriptLabel);
-			this.tabHits = [
-				{ startX: xOffset, endX: xOffset + summaryWidth, tab: "summary" },
-				{ startX: transcriptStart, endX: transcriptStart + transcriptWidth, tab: "transcript" },
-			];
-			leftTabText = `${this.theme.fg("dim", leadRule)}${summaryStyled}${sep}${transcriptStyled}`;
+			const tabs = layoutClickableSegments<"summary" | "transcript">(
+				[
+					{ label: summaryLabel, styled: summaryStyled, value: "summary" },
+					{ label: transcriptLabel, styled: transcriptStyled, value: "transcript" },
+				],
+				contentWidth,
+				{ separator: "  ", startX: 2 + leadRule.length },
+			);
+			this.tabHits = tabs.hits;
+			leftTabText = `${this.theme.fg("dim", leadRule)}${tabs.text}`;
 		}
 
 		const rightLabel =
@@ -2534,83 +2576,68 @@ class AgentsOverlay implements Component, Focusable {
 			return truncateToWidth(this.theme.fg("accent", sanitizeInline(this.notice)), contentWidth);
 		}
 
-		const segments: Array<{ label: string; run?: () => void }> = [
+		const segments: Array<ClickableSegment<() => void>> = [
 			{ label: "↑↓/1-9 Select" },
 			{ label: "PgUp/Dn Scroll" },
-			{ label: "n New", run: () => this.openDispatchDraft() },
+			{ label: "n New", value: () => this.openDispatchDraft() },
 		];
 		if (job && !job.ready) {
-			segments.push({ label: "Enter Chat", run: () => this.enterChat(job) });
+			segments.push({ label: "Enter Chat", value: () => this.enterChat(job) });
 		}
 		if (job && this.canReplyJob(job)) {
-			segments.push({ label: "r Reply", run: () => this.openReplyDraft(job, "reply") });
+			segments.push({ label: "r Reply", value: () => this.openReplyDraft(job, "reply") });
 		}
 		if (job && this.canDenyJob(job)) {
-			segments.push({ label: "R Deny", run: () => this.openReplyDraft(job, "reject") });
+			segments.push({ label: "R Deny", value: () => this.openReplyDraft(job, "reject") });
 		}
 		if (job && (isTerminal(job.entry.status) || job.entry.details?.handback)) {
-			segments.push({ label: "t View", run: () => this.toggleDetailTab(job) });
+			segments.push({ label: "t View", value: () => this.toggleDetailTab(job) });
 		}
 		if (job && !job.ready) {
-			segments.push({
-				label: "s Steer",
-				run: () => {
-					if (job.entry.status !== "running") this.notice = `Cannot steer: ${job.entry.status}.`;
-					else this.steerDraft = "";
-				},
-			});
+			if (!job.entry.approvedRepair)
+				segments.push({
+					label: "s Steer",
+					value: () => {
+						if (job.entry.status !== "running") this.notice = `Cannot steer: ${job.entry.status}.`;
+						else this.steerDraft = "";
+					},
+				});
 			segments.push({
 				label: "x Stop",
-				run: () => {
+				value: () => {
 					this.host.requestStop(job);
 					this.notice = `Stop requested for ${displayAgentName(job.entry)}.`;
 				},
 			});
 		}
 		if (job && this.canOpenWorktreeDiff(job)) {
-			segments.push({ label: "d Diff", run: () => void this.runOpenDiff(job) });
+			segments.push({ label: "d Diff", value: () => void this.runOpenDiff(job) });
 		}
 		if (job && this.canApplyOrDiscardWorktree(job)) {
-			segments.push({ label: "a Apply", run: () => void this.runWorkspaceAction(job, "apply") });
+			segments.push({ label: "a Apply", value: () => void this.runWorkspaceAction(job, "apply") });
 			if (job.entry.details?.worktree?.state === "ready" && this.host.siblingReadyCount(job) > 0) {
-				segments.push({ label: "A Pick&Clean", run: () => void this.runWorkspaceAction(job, "apply-clean") });
+				segments.push({ label: "A Pick&Clean", value: () => void this.runWorkspaceAction(job, "apply-clean") });
 			}
-			segments.push({ label: "D Discard", run: () => void this.runWorkspaceAction(job, "discard") });
+			segments.push({ label: "D Discard", value: () => void this.runWorkspaceAction(job, "discard") });
 		} else if (job?.entry.details?.worktree?.state === "applied" && this.host.siblingReadyCount(job) > 0) {
-			segments.push({ label: "C Clean Others", run: () => void this.runWorkspaceAction(job, "discard-siblings") });
+			segments.push({ label: "C Clean Others", value: () => void this.runWorkspaceAction(job, "discard-siblings") });
 		}
 		if (job) {
-			segments.push({ label: "c Copy", run: () => void this.copyJobReference(job) });
+			segments.push({ label: "c Copy", value: () => void this.copyJobReference(job) });
 		}
-		segments.push({ label: "g Settings", run: () => this.enterConfig("session", true) });
-		segments.push({ label: "Esc Close", run: () => this.close() });
+		segments.push({ label: "g Settings", value: () => this.enterConfig("session", true) });
+		segments.push({ label: "Esc Close", value: () => this.close() });
 
 		return this.formatClickableFooter(segments, contentWidth);
 	}
 
-	private formatClickableFooter(segments: Array<{ label: string; run?: () => void }>, contentWidth: number): string {
-		const sep = " · ";
-		let activeSegments = segments;
-		const trimOrder = ["PgUp/Dn Scroll", "↑↓/1-9 Select", "c Copy", "t View", "g Settings"];
-		for (const label of trimOrder) {
-			if (visibleWidth(activeSegments.map((seg) => seg.label).join(sep)) <= contentWidth) break;
-			activeSegments = activeSegments.filter((seg) => seg.label !== label);
-		}
-		let cursorX = 2; // "│ " frame prefix
-		const labels: string[] = [];
-		for (let i = 0; i < activeSegments.length; i++) {
-			const seg = activeSegments[i];
-			if (!seg) continue;
-			if (i > 0) cursorX += sep.length;
-			const segWidth = visibleWidth(seg.label);
-			if (seg.run) {
-				this.footerHits.push({ startX: cursorX, endX: cursorX + segWidth, run: seg.run });
-			}
-			cursorX += segWidth;
-			labels.push(seg.label);
-		}
-
-		return truncateToWidth(this.theme.fg("dim", labels.join(sep)), contentWidth);
+	private formatClickableFooter(segments: Array<ClickableSegment<() => void>>, contentWidth: number): string {
+		const { text, hits } = layoutClickableSegments(segments, contentWidth, {
+			trimOrder: ["PgUp/Dn Scroll", "↑↓/1-9 Select", "c Copy", "t View", "g Settings"],
+			styleText: (joined) => this.theme.fg("dim", joined),
+		});
+		this.footerHits = hits;
+		return text;
 	}
 }
 
@@ -2633,7 +2660,7 @@ function dockSettledIndicator(entry: BatchEntry): StatusIndicator {
 	if (entry.status === "failed") return { icon: "✗", color: "error" };
 	if (entry.status === "stopped") return { icon: "■", color: "muted" };
 	const outcome = entryOutcome(entry);
-	const reviewFlagged = reviewNeedsAttention(entry.details?.handback?.review?.verdict);
+	const reviewFlagged = reviewNeedsAttention(entryReview(entry)?.verdict);
 	const hasAttention = Boolean(entry.details?.handback?.attention);
 	if (outcome === "done" && !reviewFlagged && !hasAttention) return { icon: "✓", color: "success" };
 	return { icon: "!", color: "warning" };
@@ -2746,6 +2773,8 @@ export class HeraldUI {
 					const overlay = new AgentsOverlay(
 						{
 							workGroups: () => projectWork(this.manager.jobs().map((job) => job.entry)),
+							openWork: (id, back, agent) =>
+								new WorkDesk(tui, theme, id, this.manager, this.ctx, this.pi, back, agent, done),
 							orderedJobs: () => this.orderedJobs(),
 							liveJobs: () => this.liveJobs(),
 							isLatestForAgent: (job) => this.manager.isLatestRunForAgent(job),
@@ -2785,6 +2814,8 @@ export class HeraldUI {
 								setMode: (mode) => this.policy.setMode(mode),
 								hasModeOverride: () => this.policy.hasOverride?.() ?? false,
 								resetMode: () => this.policy.resetMode?.(),
+								strategy: this.policy.strategy,
+								setStrategy: this.policy.setStrategy,
 								getBranchOverride: (profile) => this.manager.getBranchModelOverride(profile),
 								setBranchOverride: (profile, choice) => this.manager.setBranchModelOverride(profile, choice),
 								parentChoice: () => selectedChoice(this.pi, this.ctx),

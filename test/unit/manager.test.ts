@@ -1,5 +1,6 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -478,6 +479,39 @@ test("Lead wait returns early on a live terminal prompt without completing the r
 		exit.release();
 		await f.cleanup();
 	}
+});
+
+test("forked history keeps project context but does not copy parent delegation or strategy sections", () => {
+	const session = SessionManager.inMemory();
+	session.appendMessage({
+		role: "system",
+		content: "Keep instructions",
+		timestamp: 1,
+		sections: {
+			herald_strategy: "private strategy",
+			herald_policy: "Mode: lead",
+			herald_lead: "private lead",
+			herald_shared: "old agreements",
+			project: "retained",
+		},
+	});
+	session.appendCustomEntry("herald:strategy-v1", { selection: "diagnose", parentId: session.getSessionId() });
+	session.appendMessage({
+		role: "system",
+		content: "",
+		timestamp: 2,
+		sections: { herald_strategy: "updated strategy" },
+	});
+	session.appendMessage({ role: "user", content: "Implement order pagination", timestamp: 3 });
+	const branch = session.getBranch();
+	const fork = extractForkEntries(branch);
+	assert.doesNotMatch(
+		JSON.stringify(fork),
+		/herald_strategy|private lead|old agreements|Mode: lead|updated strategy|diagnose/,
+	);
+	assert.match(JSON.stringify(fork), /Keep instructions.*retained.*Implement order pagination/);
+	assert.match(JSON.stringify(branch), /private strategy.*updated strategy/);
+	assert.equal(fork[1].parentId, fork[0].id);
 });
 
 test("fork clones parent branch, trims incomplete mid-turn toolCall, protects history, and allows resume", async () => {
@@ -1130,6 +1164,16 @@ test("orchestrator:state:changed routes unpinned execute/review tasks to executo
 
 		const heraldTool = tools.get("herald");
 		assert.ok(heraldTool);
+		for (const workspace of [undefined, "worktree"]) {
+			const result = await heraldTool.execute(
+				"planning",
+				{ tasks: [{ task: "version review", purpose: "review", base: `v:${"a".repeat(24)}`, workspace }] },
+				undefined,
+				undefined,
+				{ ...ctx, mode: "tui" },
+			);
+			assert.match(JSON.stringify(result), /planning/i);
+		}
 		await heraldTool.execute(
 			"call-1",
 			{
@@ -1327,3 +1371,253 @@ test("a fork stopped before acquiring a slot cannot resume as an existing sessio
 		await f.cleanup();
 	}
 });
+
+test("herald_manage supports save without popup, 3-way compose, overlay-gated check, parameter checks, and planning guards", async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "herald-manage-rev-"));
+	const repo = path.join(dir, "repo");
+	const configPath = path.join(dir, "config.json");
+	await mkdir(repo, { recursive: true });
+	await writeFile(configPath, JSON.stringify({ mode: "lead", worktree: { backend: "git" } }));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+	git("init", "-q");
+	git("config", "user.name", "Herald Test");
+	git("config", "user.email", "test@example.invalid");
+	await writeFile(path.join(repo, "a"), "old");
+	await writeFile(path.join(repo, "b"), "old");
+	await writeFile(path.join(repo, "c"), "old");
+	await writeFile(
+		path.join(repo, "check.mjs"),
+		"import { readFileSync } from 'node:fs'; if (readFileSync('a','utf8') !== '1' || readFileSync('b','utf8') !== '2' || readFileSync('c','utf8') !== '3') process.exit(1);\n",
+	);
+	git("add", "-A");
+	git("commit", "-qm", "init");
+
+	const session = SessionManager.inMemory(repo);
+	const eventHandlers = new Map<string, Array<(payload: unknown) => void>>();
+	const lifecycleHandlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => Promise<void>>>();
+	const tools = new Map<
+		string,
+		{
+			execute: (
+				id: string,
+				params: Record<string, unknown>,
+				signal: AbortSignal | undefined,
+				onUpdate: unknown,
+				ctx: ExtensionContext,
+			) => Promise<{ content: Array<{ type: string; text: string }> }>;
+		}
+	>();
+	const execCalls: string[] = [];
+
+	const pi = {
+		events: {
+			on(channel: string, handler: (payload: unknown) => void) {
+				eventHandlers.set(channel, [...(eventHandlers.get(channel) ?? []), handler]);
+				return () => {};
+			},
+			emit(channel: string, payload: unknown) {
+				for (const handler of eventHandlers.get(channel) ?? []) handler(payload);
+			},
+		},
+		on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) {
+			lifecycleHandlers.set(name, [...(lifecycleHandlers.get(name) ?? []), handler]);
+		},
+		registerTool(def: { name: string; execute: (...args: any[]) => Promise<any> }) {
+			tools.set(def.name, def);
+		},
+		registerCommand() {},
+		registerShortcut() {},
+		registerMessageRenderer() {},
+		sendMessage() {},
+		appendEntry: (name: string, data: unknown) => session.appendCustomEntry(name, data),
+		getThinkingLevel: () => "off",
+		getAllTools: () => [],
+		async exec(bin: string, args: string[], options?: { cwd?: string }) {
+			assert.equal(bin, "bash");
+			assert.ok(options?.cwd && options.cwd !== repo);
+			execCalls.push(options.cwd);
+			const r = spawnSync(bin, args, { cwd: options.cwd, encoding: "utf8" });
+			return { code: r.status ?? 1, killed: !!r.signal, stdout: r.stdout, stderr: r.stderr, truncated: false };
+		},
+	} as unknown as ExtensionAPI;
+
+	let confirmCalls = 0;
+	let overlayCalls = 0;
+	let approveOverlay = false;
+	const overlayTui = { terminal: { rows: 24, columns: 90 }, requestRender() {} };
+	const overlayTheme = { bold: (s: string) => s, fg: (_c: string, s: string) => s };
+	const model = { provider: "offline", id: "mock", reasoning: false };
+	const ctx = {
+		cwd: repo,
+		mode: "tui",
+		hasUI: true,
+		sessionManager: session,
+		model,
+		modelRegistry: { find: () => model, getAvailable: () => [model] },
+		isProjectTrusted: () => true,
+		isIdle: () => false,
+		ui: {
+			notify() {},
+			setStatus() {},
+			setWidget() {},
+			onTerminalInput: () => () => {},
+			confirm: async () => {
+				confirmCalls++;
+				return true;
+			},
+			custom: async (
+				factory: (
+					tui: unknown,
+					theme: unknown,
+					kb: unknown,
+					done: (value: boolean) => void,
+				) => { render: (w: number) => string[]; handleInput: (data: string) => void },
+			) => {
+				overlayCalls++;
+				let resolved = false;
+				let outcome = false;
+				const comp = factory(overlayTui, overlayTheme, {}, (value) => {
+					resolved = true;
+					outcome = value;
+				});
+				const rendered = comp.render(90).join("\n");
+				assert.match(rendered, /Check isolated candidate\?/);
+				assert.match(rendered, /node check\.mjs/);
+				if (approveOverlay) {
+					comp.handleInput("\x1b[C");
+					comp.render(90);
+					comp.handleInput("\r");
+				} else {
+					comp.handleInput("\x1b");
+				}
+				assert.equal(resolved, true);
+				return outcome;
+			},
+		},
+	} as unknown as ExtensionContext;
+
+	const textOf = (res: { content: Array<{ type: string; text: string }> }) => res.content[0]?.text ?? "";
+	const refOf = (text: string) => {
+		const m = text.match(/v:[a-f0-9]{24}/);
+		assert.ok(m, text);
+		return m[0];
+	};
+
+	try {
+		await registerParent(pi, configPath, dir, async (launch) => {
+			const [file, value] = launch.task.split(":");
+			await writeFile(path.join(launch.agent.cwd, file), value);
+			return details(launch);
+		});
+		for (const handler of lifecycleHandlers.get("session_start") ?? []) await handler({}, ctx);
+
+		const herald = tools.get("herald")!;
+		const manage = tools.get("herald_manage")!;
+		assert.ok(herald && manage);
+
+		await herald.execute(
+			"dispatch-3",
+			{
+				tasks: [
+					{ name: "slice-a", workId: "bundle", workspace: "worktree", task: "a:1", checks: ["node check.mjs"] },
+					{ name: "slice-b", workId: "bundle", workspace: "worktree", task: "b:2", checks: ["node check.mjs"] },
+					{ name: "slice-c", workId: "bundle", workspace: "worktree", task: "c:3", checks: ["node check.mjs"] },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		const refA = refOf(
+			textOf(await manage.execute("s1", { action: "save", agent: "slice-a" }, undefined, undefined, ctx)),
+		);
+		const refB = refOf(
+			textOf(await manage.execute("s2", { action: "save", agent: "slice-b" }, undefined, undefined, ctx)),
+		);
+		const refC = refOf(
+			textOf(await manage.execute("s3", { action: "save", agent: "slice-c" }, undefined, undefined, ctx)),
+		);
+		assert.equal(confirmCalls, 0);
+		assert.equal(overlayCalls, 0);
+
+		const combined = refOf(
+			textOf(
+				await manage.execute("cmp", { action: "compose", revisions: [refA, refB, refC] }, undefined, undefined, ctx),
+			),
+		);
+		assert.equal(confirmCalls, 0);
+		assert.equal(overlayCalls, 0);
+
+		approveOverlay = false;
+		const declined = textOf(
+			await manage.execute("chk-no", { action: "check", revision: combined }, undefined, undefined, ctx),
+		);
+		assert.match(declined, /cancelled/i);
+		assert.equal(overlayCalls, 1);
+		assert.equal(execCalls.length, 0);
+
+		approveOverlay = true;
+		const passed = textOf(
+			await manage.execute("chk-ok", { action: "check", revision: combined }, undefined, undefined, ctx),
+		);
+		assert.match(passed, /checks passed/i);
+		assert.equal(overlayCalls, 2);
+		assert.equal(execCalls.length, 1);
+
+		await assert.rejects(
+			manage.execute("bad1", { action: "save" }, undefined, undefined, ctx),
+			/save with agent only/i,
+		);
+		await assert.rejects(
+			manage.execute("bad2", { action: "save", agent: "slice-a", revision: refA }, undefined, undefined, ctx),
+			/save with agent only/i,
+		);
+		await assert.rejects(
+			manage.execute("bad3", { action: "compose", agent: "slice-a" }, undefined, undefined, ctx),
+			/compose with revisions only/i,
+		);
+		await assert.rejects(
+			manage.execute("bad4", { action: "diff", revisions: [refA, refB] }, undefined, undefined, ctx),
+			/compose with revisions only/i,
+		);
+		await assert.rejects(
+			manage.execute("bad5", { action: "check" }, undefined, undefined, ctx),
+			/one revision or preview/i,
+		);
+		await assert.rejects(
+			manage.execute("bad6", { action: "check", revision: combined, agent: "slice-a" }, undefined, undefined, ctx),
+			/one revision or preview/i,
+		);
+		await assert.rejects(
+			manage.execute("bad7", { action: "save", agent: "slice-a" }, undefined, undefined, { ...ctx, mode: "print" }),
+			/trusted project TUI/i,
+		);
+
+		pi.events.emit("orchestrator:state:changed", { enabled: true, phase: "planning" });
+		await assert.rejects(
+			manage.execute("p1", { action: "save", agent: "slice-a" }, undefined, undefined, ctx),
+			/planning/i,
+		);
+		await assert.rejects(
+			manage.execute("p2", { action: "compose", revisions: [refA, refB] }, undefined, undefined, ctx),
+			/planning/i,
+		);
+		await assert.rejects(
+			manage.execute("p3", { action: "check", revision: combined }, undefined, undefined, ctx),
+			/planning/i,
+		);
+		assert.match(
+			textOf(await manage.execute("p4", { action: "diff", revision: combined }, undefined, undefined, ctx)),
+			/\+1/,
+		);
+		assert.match(
+			textOf(await manage.execute("p5", { action: "verify", revision: combined }, undefined, undefined, ctx)),
+			/checks passed/i,
+		);
+
+		for (const handler of lifecycleHandlers.get("session_shutdown") ?? []) await handler({}, ctx);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 30000);

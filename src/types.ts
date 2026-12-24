@@ -248,11 +248,26 @@ export interface RunDetails extends ModelTrace {
 	reviewRevision?: string;
 }
 
+export const REVISION_REF = /^v:[0-9a-f]{24}$/;
+
+export interface RevisionReviewProof {
+	ref: string;
+	runId: string;
+	revision: string;
+	indexRevision: string;
+}
+
 export interface BatchEntry {
+	approvedRepair?: true;
+	reviewProof?: RevisionReviewProof;
+	base?: string;
+	revision?: string;
 	checks?: string[];
+	peers?: string[];
 	task: string;
 	status: RunStatus;
 	workId?: string;
+	workGoal?: string;
 	candidateGroupId?: string;
 	originCwd?: string;
 	purpose?: TaskPurpose;
@@ -286,6 +301,13 @@ export const workIdSchema = Type.String({
 	description: "Optional outcome alias.",
 });
 
+const WORK_GOAL_MAX_CODE_POINTS = 160;
+
+export const workGoalSchema = Type.String({
+	minLength: 1,
+	description: "Short public one-line goal for this workId (1–160 chars). Give once per workId.",
+});
+
 // ---------------------------------------------------------------------------
 // Domain errors
 // ---------------------------------------------------------------------------
@@ -312,6 +334,7 @@ export class RequestRejected extends Error {
 // ---------------------------------------------------------------------------
 
 const WORK_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const WORK_GOAL_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 const DISPLAY_CONTROL_TEST = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
 const DISPLAY_CONTROL_STRIP = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const INLINE_CONTROL_TEST = /[\x00-\x1f\x7f-\x9f]/;
@@ -479,6 +502,32 @@ export function outcomeLabel(outcome?: TaskOutcome): string {
 export function entryReview(entry: BatchEntry): Review | undefined {
 	if (entry.status !== "completed" || reportTruncated(entry.details)) return undefined;
 	const review = entry.details?.handback?.review;
+	if (entry.base && review) {
+		const proof = entry.reviewProof;
+		if (
+			entry.purpose !== "review" ||
+			entry.scope?.access !== "read" ||
+			entry.scope.paths ||
+			entry.forkedFrom ||
+			entry.handoff ||
+			entry.checks ||
+			!proof ||
+			proof.ref !== entry.base ||
+			proof.runId !== entry.runId ||
+			entry.details?.runId !== proof.runId ||
+			entry.details?.status !== "completed" ||
+			proof.revision !== entry.details?.reviewRevision ||
+			!proof.indexRevision ||
+			entry.details?.postEditCheck?.edited ||
+			(review.reviewedRevision && review.reviewedRevision !== entry.base)
+		)
+			return {
+				...review,
+				verdict: "inconclusive",
+				missingEvidence: "The review could not be bound to this exact revision.",
+			};
+		if (review.verdict === "pass" && review.missingEvidence) return { ...review, verdict: "inconclusive" };
+	}
 	if (review?.verdict === "pass" && (entryOutcome(entry) !== "done" || review.findings?.some((f) => f.blocking))) {
 		return { ...review, verdict: "inconclusive" };
 	}
@@ -597,25 +646,52 @@ export function formatUsage(usage?: TaskUsage): string | undefined {
 // Work identity & branch work summary
 // ---------------------------------------------------------------------------
 
-export function validWork(value: { workId?: unknown }): boolean {
+function normalizedGoal(value: unknown) {
+	if (typeof value !== "string" || WORK_GOAL_FORBIDDEN.test(value)) return;
+	const goal = value.trim();
+	if (goal && goal.length <= WORK_GOAL_MAX_CODE_POINTS * 2 && Array.from(goal).length <= WORK_GOAL_MAX_CODE_POINTS)
+		return goal;
+}
+
+export function workGoalFor(entries: readonly BatchEntry[], workId: string) {
+	return entries.find((entry) => admitted(entry) && entry.workId === workId && entry.workGoal)?.workGoal;
+}
+
+export function validWork(value: { workId?: unknown; workGoal?: unknown }): boolean {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	if (value.workId === undefined) return true;
-	return typeof value.workId === "string" && WORK_ID_PATTERN.test(value.workId) && !uuid.test(value.workId);
+	if (value.workId === undefined) return value.workGoal === undefined;
+	if (typeof value.workId !== "string" || !WORK_ID_PATTERN.test(value.workId) || uuid.test(value.workId)) {
+		return false;
+	}
+	return value.workGoal === undefined || normalizedGoal(value.workGoal) === value.workGoal;
 }
 
 export function admitted(entry: BatchEntry): entry is BatchEntry & { agentId: string; runId: string } {
 	return Boolean(entry.agentId && entry.runId && entry.failureKind !== "rejected");
 }
 
-export function resolveWork(request: { workId?: string }, prior?: BatchEntry): { workId?: string } {
+export function resolveWork(
+	request: { workId?: string; workGoal?: string },
+	prior?: BatchEntry,
+	existingEntries: readonly BatchEntry[] = [],
+): { workId?: string; workGoal?: string } {
 	if (prior && request.workId !== undefined && request.workId !== prior.workId) {
 		throw new Error("Resume cannot change workId. Start a fresh agent.");
 	}
 	const workId = request.workId === undefined ? prior?.workId : request.workId;
-	if (!validWork({ workId })) {
-		throw new Error("Use a short workId alias, not a UUID.");
+	if (!validWork({ workId })) throw new Error("Use a short workId alias, not a UUID.");
+	if (request.workGoal !== undefined && !workId) throw new Error("workGoal requires a workId.");
+	if (!workId) return {};
+	const requestedGoal = normalizedGoal(request.workGoal);
+	if (request.workGoal !== undefined && !requestedGoal)
+		throw new Error("workGoal must be a single line of 1–160 characters without controls or bidi overrides.");
+	const existingGoal = prior?.workGoal ?? workGoalFor(existingEntries, workId);
+
+	if (existingGoal !== undefined && requestedGoal !== undefined && requestedGoal !== existingGoal) {
+		throw new Error(`Work ${workId} already has workGoal set. Keep the same goal or omit it.`);
 	}
-	return workId ? { workId } : {};
+	const workGoal = requestedGoal ?? existingGoal;
+	return workGoal !== undefined ? { workId, workGoal } : { workId };
 }
 
 export function workLabel(entry: { workId?: string }): string {

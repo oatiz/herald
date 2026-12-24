@@ -163,6 +163,9 @@ test("reports declared check coverage and only reviews linked by a recorded revi
 	const hidden = await compareCandidates(manager, red, { blind: true });
 	assert.doesNotMatch(hidden, /private|reviewer|lint/);
 	assert.match(hidden, /blocking reviews: 1/i);
+	reviewer.entry.base = `v:${"b".repeat(24)}`;
+	assert.doesNotMatch(await compareCandidates(manager, red), /blocking reviews: 1/i);
+	delete reviewer.entry.base;
 	delete reviewer.entry.details!.reviewRevision;
 	assert.doesNotMatch(await compareCandidates(manager, red), /blocking reviews: 1/i);
 });

@@ -19,6 +19,7 @@
     "index.ts",
     "src/",
     "profiles.example.json",
+    "strategies.example.json",
     "CONTRIBUTING.md",
     "docs/*.md",
     "README.md",

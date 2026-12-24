@@ -1,0 +1,24 @@
+{
+  "mode": "lead",
+  "strategy": "feature",
+  "strategies": {
+    "feature": {
+      "description": "Split independent changes and check the combined result.",
+      "prompt": "Agree on the interface and acceptance checks first. Give independent writers one workId and separate worktrees. Include a check that exercises their shared interface. Inspect Work when they settle. Propose a joint check before delivery.",
+      "prefer": { "readyPair": "joint", "failedCheck": "repair", "passedCheck": "review" }
+    },
+    "diagnose": {
+      "description": "Reproduce the failure and inspect evidence before making changes.",
+      "prompt": "Start with a minimal reproduction. Separate observations from hypotheses. Prefer read-only investigation until you can explain the failure. Propose the smallest fix and a regression test. Show the evidence before starting another attempt.",
+      "prefer": { "readyPair": "manual", "failedCheck": "draft", "passedCheck": "inspect" }
+    },
+    "arena": {
+      "description": "Compare alternatives for the same goal without combining them.",
+      "prompt": "For genuinely different approaches, agree on evaluation criteria and a budget first. Use candidates with the same checks. Compare their diffs and evidence blind before revealing models. Recommend one result and explain the trade-offs; do not combine competitors."
+    },
+    "research": {
+      "description": "Compare primary sources and report unresolved questions.",
+      "prompt": "Split independent research questions only when useful. Use read-only scope for delegated investigation. Reconcile claims against primary sources, cite decisive evidence and identify gaps. Return one synthesis, not a bundle of worker reports."
+    }
+  }
+}

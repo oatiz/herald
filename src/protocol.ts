@@ -20,6 +20,7 @@ import {
 	handbackOutcome,
 	type ModelTrace,
 	type PostEditCheck,
+	REVISION_REF,
 	type Review,
 	RUN_STATUS_SET,
 	type RunDetails,
@@ -199,6 +200,35 @@ export function validBatchEntry(entry: unknown): boolean {
 		typeof entry.status === "string" &&
 		RUN_STATUS_SET.has(entry.status) &&
 		validWork(entry) &&
+		(entry.base === undefined ||
+			(typeof entry.base === "string" &&
+				REVISION_REF.test(entry.base) &&
+				entry.workspaceMode === "worktree" &&
+				isNonBlankString(entry.originCwd))) &&
+		(entry.approvedRepair === undefined ||
+			(entry.approvedRepair === true &&
+				entry.base !== undefined &&
+				entry.purpose !== "review" &&
+				isValidScope(entry.scope) &&
+				entry.scope.access === "write" &&
+				entry.scope.paths?.length === 1)) &&
+		(entry.reviewProof === undefined ||
+			(isPlainRecord(entry.reviewProof) &&
+				entry.purpose === "review" &&
+				entry.status === "completed" &&
+				typeof entry.base === "string" &&
+				entry.reviewProof.ref === entry.base &&
+				entry.reviewProof.runId === entry.runId &&
+				typeof entry.reviewProof.revision === "string" &&
+				/^[a-f0-9]{64}$/.test(entry.reviewProof.revision) &&
+				typeof entry.reviewProof.indexRevision === "string" &&
+				/^[a-f0-9]{64}$/.test(entry.reviewProof.indexRevision))) &&
+		(entry.revision === undefined ||
+			(entry.base !== undefined &&
+				entry.purpose !== "review" &&
+				typeof entry.revision === "string" &&
+				REVISION_REF.test(entry.revision) &&
+				entry.status === "completed")) &&
 		isOptionalNonBlankString(entry.originCwd) &&
 		(entry.candidateGroupId === undefined ||
 			(typeof entry.candidateGroupId === "string" && uuid.test(entry.candidateGroupId))) &&
@@ -206,6 +236,7 @@ export function validBatchEntry(entry: unknown): boolean {
 		(entry.details === undefined ||
 			(isPlainRecord(entry.details) &&
 				isValidPostEditCheck(entry.details.postEditCheck) &&
+				(!entry.base || entry.purpose !== "review" || validHandback(entry.details.handback)) &&
 				isOptionalNonBlankString(entry.details.reviewRevision))) &&
 		(entry.scope === undefined || isValidScope(entry.scope)) &&
 		isOptionalNonBlankString(entry.exclusiveGroup) &&
@@ -218,6 +249,7 @@ export function validBatchEntry(entry: unknown): boolean {
 				))) &&
 		(entry.workspaceMode === undefined || entry.workspaceMode === "inherit" || entry.workspaceMode === "worktree") &&
 		isOptionalNonBlankString(entry.forkedFrom) &&
+		isOptionalStringArray(entry.peers) &&
 		(entry.handoff === undefined || typeof entry.handoff === "boolean")
 	);
 }

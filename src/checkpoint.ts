@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, unlink, writeFile }
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { errorMessage, ignoreNotFound, isPlainRecord, isWithinDirectory } from "./io.ts";
+import { validateSnapshotPath } from "./safe-path.ts";
 import {
 	type AgentWorkspaceRecord,
 	markAgentWorkspaceActive as invalidateSettledPatch,
@@ -44,7 +45,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 	).stdout;
 }
 
-async function workspace(agentDir: string) {
+async function isolatedWorkspace(agentDir: string) {
 	const record = await readWorkspaceRecord(agentDir);
 	const member = record?.members[0];
 	if (
@@ -93,6 +94,11 @@ async function workspace(agentDir: string) {
 	) {
 		throw new Error("The isolated worktree or its base changed.");
 	}
+	return { record, member };
+}
+
+async function workspace(agentDir: string) {
+	const { record, member } = await isolatedWorkspace(agentDir);
 	const store = join(agentDir, "checkpoints");
 	await mkdir(store, { recursive: true, mode: 0o700 });
 	if ((await realpath(store)) !== store || (await lstat(store)).mode & 0o077)
@@ -100,23 +106,7 @@ async function workspace(agentDir: string) {
 	return { store, member, excluded: new Set(record.symlinkedPaths) };
 }
 
-function validatePath(path: string) {
-	if (
-		path.includes("\\") ||
-		path.includes("\uFFFD") ||
-		path.includes("\0") ||
-		path.split("/").some((part) => !part || /^(?:\.|\.\.|\.git|\.jj|\.aws|\.ssh|\.gnupg)$/i.test(part))
-	)
-		throw new Error("Unsafe checkpoint path.");
-	if (
-		/^(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.dev\.vars|mise\.local\.toml|id_rsa|id_ed25519|.*\.(?:key|p12|pem))$/i.test(
-			basename(path),
-		) &&
-		!/\.env\.(example|sample|template)$/.test(path)
-	) {
-		throw new Error("Refusing to copy a potential secret. Exclude it from the worktree first.");
-	}
-}
+export { validateSnapshotPath } from "./safe-path.ts";
 
 async function bytes(file: string, limit: number) {
 	const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -148,7 +138,7 @@ async function capture(
 		const path = entry.slice(match[0].length);
 		const file = join(root, path);
 		if (excluded.has(file)) continue;
-		validatePath(path);
+		validateSnapshotPath(path);
 		const stat = await ignoreNotFound(lstat(file), undefined);
 		if (!stat) continue;
 		if (!stat.isFile() || (await realpath(file)) !== file || files.size >= MAX_FILES)
@@ -173,6 +163,38 @@ async function capture(
 		}
 	}
 	return files;
+}
+
+export async function revisionSource(agentDir: string, runId: string, origin: string) {
+	const { record, member } = await isolatedWorkspace(agentDir);
+	const resultRef = `refs/herald/results/${runId}-root`;
+	if (
+		record.version !== 1 ||
+		record.originRoot !== origin ||
+		record.subpath ||
+		member.backend !== "git" ||
+		record.symlinkedPaths.length ||
+		member.resultRefName !== resultRef ||
+		!member.resultCommitId ||
+		record.latestPatchPath !== resolve(agentDir, "../../runs", runId, "changes.patch")
+	) {
+		throw new Error(
+			"A revision requires the exact settled run at a single Git repository root without linked directories.",
+		);
+	}
+	const refs = await git(
+		member.wsRepoPath,
+		"rev-parse",
+		resultRef,
+		`${resultRef}^`,
+		`${resultRef}^{tree}`,
+		"HEAD^{tree}",
+	);
+	const [result, base, resultTree, baseTree] = refs.trimEnd().split("\n");
+	if (result !== member.resultCommitId || base !== member.baseCommitId || baseTree === resultTree)
+		throw new Error("The settled result or its base changed.");
+	await capture(member, new Set(), true);
+	return { cwd: member.wsRepoPath, baseCommit: base, resultCommit: result, base: baseTree, result: resultTree };
 }
 
 async function save(store: string, name: string, base: string, files: Snapshot) {
@@ -208,7 +230,7 @@ async function load(store: string, name: string, base: string): Promise<Snapshot
 		)
 			throw new Error("Invalid checkpoint entry.");
 		const { path, executable, data } = file;
-		validatePath(path);
+		validateSnapshotPath(path);
 		files.set(path, { path, executable, data });
 	}
 	return files;

@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import * as path from "node:path";
 import { type Api, type Model, StringEnum } from "@earendil-works/pi-ai";
 import {
 	type AgentToolResult,
@@ -7,6 +9,13 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+	buildHeraldCompletions,
+	formatHeraldCommandHelp,
+	heraldUsage,
+	parseHeraldCommand,
+	WORK_SUBCOMMANDS,
+} from "./command-spec.ts";
 import { compareCandidates } from "./compare.ts";
 import {
 	formatChoice,
@@ -16,23 +25,21 @@ import {
 	loadHeraldConfig,
 	type ModelPresets,
 	type OrchestratorPairHint,
+	orchestratorPlanning,
 	parseOrchestratorStatePair,
 	TASK_THINKING_LEVELS,
 	type TaskThinkingLevel,
 } from "./config.ts";
-import {
-	buildHeraldCompletions,
-	formatHeraldCommandHelp,
-	type HeraldConfigScope,
-	listAvailableCatalogModels,
-} from "./config-ui.ts";
+import { type HeraldConfigScope, listAvailableCatalogModels } from "./config-ui.ts";
 import { contextSchema } from "./context.ts";
-import type { Executor } from "./core.ts";
+import type { DetachedCoordinatorLauncher, Executor, RpcClient } from "./core.ts";
 import { createReceipt, registerDelivery } from "./delivery.ts";
-import { HeraldManager, type Job, type Receipt } from "./manager.ts";
-import { BranchWatch, parseCompetition, workCommand } from "./operations.ts";
+import { DetachedJournal } from "./detached.ts";
+import { type DetachedModeContext, HeraldManager, type Job, type Receipt } from "./manager.ts";
+import { BranchWatch, checkExecutor, parseCompetition, workCommand } from "./operations.ts";
 import { attentionText, reviewText, TRUNCATED_OUTPUT, TRUNCATION_WARNING, truncateToolText } from "./protocol.ts";
 import { scopeSchema } from "./scope.ts";
+import { branchStrategy } from "./strategy.ts";
 import {
 	type BatchEntry,
 	checkSummary,
@@ -52,10 +59,12 @@ import {
 	WORKSPACE_MODES,
 	type WorkspaceMode,
 	type WorkspaceReport,
+	workGoalSchema,
 	workIdSchema,
 	workLabel,
 } from "./types.ts";
 import { HeraldUI, renderHeraldCall, renderHeraldNotification, renderHeraldResult } from "./ui.ts";
+import { confirmWriteback } from "./writeback-ui.ts";
 
 export { registerDelivery } from "./delivery.ts";
 
@@ -68,7 +77,7 @@ export const HERALD_POLICY_ENTRY_TYPE = "herald:mode";
 const MODE_POLICIES: Record<HeraldMode, string> = {
 	solo: "Mode: solo. Work alone unless the user explicitly requests delegation, then stay within that scope. Parallel tool calls and background commands are fine.",
 	auto: "Mode: auto. Work directly by default. Delegate for parallel work, context isolation or independent review.",
-	lead: "Mode: lead. Own architecture, integration and final verification. Handle fast lookups, single-file edits, docs and final checks directly when faster than briefing a worker; delegate parallel slices, context-heavy investigations or independent reviews.",
+	lead: "Mode: lead. Own architecture, integration and final verification. Handle fast lookups, single-file edits, docs and final checks directly when faster than briefing a worker; delegate parallel slices, context-heavy investigations or independent reviews. Give a shared workId one short public workGoal. When related runs settle, inspect work by ID and propose the next step with exact inputs. Advice is not approval.",
 };
 
 const CODEMODE_SOLO_HINT =
@@ -86,26 +95,37 @@ export function buildHeraldPolicyPrompt(mode: HeraldMode, codemode = false, resu
 		"Respect user limits on delegation. No nested delegation.",
 		"- Workers lack parent history unless fork is set: put the goal and context in task. Set task.scope (read or write cwd-relative paths) when coordinating shared-checkout work. For writable tasks, declare exact verification commands in checks.",
 		"- Use background: true when you have independent work. Steer running workers, or resume settled workers when their profile permits.",
-		'- Set workspace: "worktree" to isolate parallel file edits in a temporary checkout, then inspect or land changes with herald_manage (diff, apply, discard).',
+		'- Set workspace: "worktree" to isolate parallel file edits in a temporary checkout, then inspect or land changes with herald_manage (diff, apply, discard, or save, compose, check and preview revisions).',
 		'- Reserve purpose: "review" for risky changes that benefit from a fresh read-only check. Read scope and review disable shell and write tools even for named profiles.',
 		"- If a worker fails twice on the same approach, stop repeating it: adjust the plan or finish the change directly.",
 		...(resumeRule ? [`- ${resumeRule}`] : []),
 	].join("\n");
 }
 
-export function registerPolicy(
-	pi: ExtensionAPI,
-	defaultMode: HeraldMode,
-	resumeRule = "",
-	prompts: Pick<HeraldConfig, "sharedPrompt" | "leadPrompt"> = {},
-) {
+type PolicyConfig = Pick<HeraldConfig, "sharedPrompt" | "leadPrompt" | "strategy" | "strategies">;
+
+function buildDetachedPrompt(detached: DetachedModeContext): string {
+	return [
+		`Detached background coordinator (${detached.id}) for work ${detached.workId}.`,
+		`- Execute the assigned task using isolated worktree workers under workId "${detached.workId}".`,
+		"- Save finished Git worktrees with herald_manage save, combine multiple inputs with herald_manage compose, run isolated checks with herald_manage check, and dispatch any needed base repair or independent review within the active grant.",
+		"- Never call preview or apply to modify Main. When finished, summarize the latest verified revision and evidence.",
+	].join("\n");
+}
+
+export function registerPolicy(pi: ExtensionAPI, defaultMode: HeraldMode, resumeRule = "", prompts: PolicyConfig = {}) {
 	let activeDefaultMode = defaultMode;
 	let activeResumeRule = resumeRule;
-	let sharedPrompt = prompts.sharedPrompt;
-	let leadPrompt = prompts.leadPrompt;
+	let currentPrompts = prompts;
 	let overrideMode: HeraldMode | undefined;
+	let detachedMode: DetachedModeContext | undefined;
 	let parentSessionId: string | undefined;
 	let currentMode: HeraldMode = activeDefaultMode;
+	const strategies = branchStrategy(
+		pi,
+		() => currentMode,
+		() => currentPrompts,
+	);
 
 	const setMode = (mode: HeraldMode) => {
 		pi.appendEntry(HERALD_POLICY_ENTRY_TYPE, { mode, ...(parentSessionId && { parentId: parentSessionId }) });
@@ -121,14 +141,16 @@ export function registerPolicy(
 
 	const restoreFromBranch = (ctx: ExtensionContext) => {
 		parentSessionId = ctx.sessionManager.getSessionId?.();
-		const entry = ctx.sessionManager.getBranch().findLast((candidate) => {
+		const branch = ctx.sessionManager.getBranch();
+		strategies.restore(branch, parentSessionId);
+		const entry = branch.findLast((candidate) => {
 			if (candidate.type !== "custom" || candidate.customType !== HERALD_POLICY_ENTRY_TYPE) return false;
 			const data = candidate.data as { mode?: unknown; parentId?: unknown } | undefined;
 			return data?.parentId === parentSessionId && (data?.mode === null || isHeraldMode(data?.mode));
 		});
 		const savedMode = entry?.type === "custom" ? (entry.data as { mode?: unknown } | undefined)?.mode : undefined;
 		overrideMode = isHeraldMode(savedMode) ? savedMode : undefined;
-		currentMode = overrideMode ?? activeDefaultMode;
+		currentMode = detachedMode ? "lead" : (overrideMode ?? activeDefaultMode);
 	};
 
 	pi.on("session_start", (_event, ctx) => restoreFromBranch(ctx));
@@ -136,6 +158,7 @@ export function registerPolicy(
 	pi.on("before_agent_start", ({ systemPromptOptions }) => {
 		if (!systemPromptOptions?.sections) return;
 		const { sections, selectedTools } = systemPromptOptions;
+		const { sharedPrompt, leadPrompt } = currentPrompts;
 
 		if (sharedPrompt !== undefined) sections.herald_shared = sharedPrompt;
 		else delete sections.herald_shared;
@@ -148,19 +171,32 @@ export function registerPolicy(
 
 		if (currentMode === "lead" && leadPrompt !== undefined) sections.herald_lead = leadPrompt;
 		else delete sections.herald_lead;
+		const strategy = strategies.prompt();
+		if (strategy) sections.herald_strategy = strategy;
+		else delete sections.herald_strategy;
+		if (detachedMode) sections.herald_detached = buildDetachedPrompt(detachedMode);
+		else delete sections.herald_detached;
 	});
 
 	return {
 		mode: () => currentMode,
+		setDetachedMode(next?: DetachedModeContext): void {
+			detachedMode = next;
+			currentMode = detachedMode ? "lead" : (overrideMode ?? activeDefaultMode);
+		},
+		strategy: strategies.strategy,
+		setStrategy: strategies.setStrategy,
+		workStrategy: strategies.workStrategy,
+		handleStrategy: strategies.handleStrategy,
 		setMode,
 		hasOverride: () => overrideMode !== undefined,
 		resetMode,
-		updateConfig(nextConfig: Pick<HeraldConfig, "mode" | "sharedPrompt" | "leadPrompt">, nextResumeRule: string): void {
+		updateConfig(nextConfig: PolicyConfig & Pick<HeraldConfig, "mode">, nextResumeRule: string): void {
 			activeDefaultMode = nextConfig.mode;
 			activeResumeRule = nextResumeRule;
-			sharedPrompt = nextConfig.sharedPrompt;
-			leadPrompt = nextConfig.leadPrompt;
-			if (overrideMode === undefined) currentMode = activeDefaultMode;
+			currentPrompts = nextConfig;
+			if (detachedMode) currentMode = "lead";
+			else if (overrideMode === undefined) currentMode = activeDefaultMode;
 		},
 		handleMode(args: string, ctx: ExtensionContext): void {
 			const requested = args.trim().toLowerCase();
@@ -218,7 +254,16 @@ function formatReportBody(entry: BatchEntry): string {
 	const postEditLine = entry.details?.postEditCheck
 		? formatPostEditCheckSummary(entry.details.postEditCheck)
 		: undefined;
-	const metaLines = [worktreeLine, postEditLine].filter((line): line is string => Boolean(line));
+	const baseLine =
+		entry.base &&
+		(entry.purpose === "review"
+			? `Isolated review target: ${entry.base}. Not a review of Main.`
+			: entry.scope?.access === "read"
+				? `Isolated read-only target: ${entry.base}.`
+				: entry.revision
+					? `Isolated revision: ${entry.revision}${entry.revision === entry.base ? " (unchanged)" : ` from ${entry.base}`}. This run did not write to Main.`
+					: `Base: ${entry.base}. No confirmed revision.${entry.details?.cwd ? ` Inspect: ${sanitizeInline(entry.details.cwd)}` : ""}`);
+	const metaLines = [baseLine, worktreeLine, postEditLine].filter((line): line is string => Boolean(line));
 
 	const parts = entry.error ? [`Error: ${entry.error}`] : [];
 	if (entry.status !== "completed") {
@@ -387,6 +432,13 @@ function buildTaskSchema(descriptions: string, resumeRule: string, modelPresets?
 	return strictObject({
 		task: stringSchema("Assignment, or follow-up when resuming"),
 		context: optional(contextSchema),
+		base: optional(
+			Type.String({
+				pattern: "^v:[0-9a-f]{24}$",
+				description:
+					"Start from an exact saved revision. Fresh writer or full read-only review. Requires trusted TUI confirmation. No resume, fork, cwd, inherit, candidates, after, checkpoint or handoff. No applicable patch.",
+			}),
+		),
 		fromCheckpoint: optional(
 			strictObject({
 				agent: stringSchema("Source agent with a ready worktree"),
@@ -410,10 +462,19 @@ function buildTaskSchema(descriptions: string, resumeRule: string, modelPresets?
 					"Exact foreground bash commands to verify on a writable task. Observed, never auto-run. Resume inherits these.",
 			}),
 		),
+		peers: optional(
+			Type.Array(stringSchema("Allowed peer agent name in the same workId"), {
+				minItems: 1,
+				maxItems: 16,
+				uniqueItems: true,
+				description: "Directional peer targets in the same workId that this worker may message via herald_send.",
+			}),
+		),
 		purpose: optional(
 			Type.Unsafe<TaskPurpose>(StringEnum(TASK_PURPOSES, { description: "Use review for a fresh read-only review." })),
 		),
 		workId: optional(workIdSchema),
+		workGoal: optional(workGoalSchema),
 		name: optional(stringSchema("Unique agent alias on this branch")),
 		resume: optional(stringSchema(resumeDescription)),
 		fork: optional(
@@ -471,11 +532,19 @@ function parseDurationMs(raw: string): number {
 	return value * mult;
 }
 
+export interface RegisterParentOptions {
+	extensionPath?: string;
+	detachedLauncher?: DetachedCoordinatorLauncher;
+	detachedClient?: RpcClient;
+	env?: NodeJS.ProcessEnv;
+}
+
 export async function registerParent(
 	pi: ExtensionAPI,
 	configPath: string,
 	root: string,
 	execute: Executor,
+	options?: RegisterParentOptions,
 ): Promise<void> {
 	let currentConfig = await loadHeraldConfig(configPath);
 	const initialGuidance = profileGuidance(currentConfig.profiles);
@@ -485,10 +554,12 @@ export async function registerParent(
 	let activeUi: HeraldUI | undefined;
 	const watch = new BranchWatch();
 	let activeOrchestratorPair: OrchestratorPairHint | undefined;
+	let planning = false;
 	let cachedCatalogModels: Model<Api>[] = [];
 	const unsubscribeOrchestrator = pi.events?.on?.("orchestrator:state:changed", (snapshot) => {
 		activeOrchestratorPair = parseOrchestratorStatePair(snapshot);
-		activeManager?.setOrchestratorPair(activeOrchestratorPair);
+		planning = orchestratorPlanning(snapshot);
+		activeManager?.setOrchestratorState(activeOrchestratorPair, planning);
 	});
 
 	const requireManager = (): HeraldManager => {
@@ -525,11 +596,49 @@ export async function registerParent(
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
-		activeManager = new HeraldManager(pi, ctx, root, currentConfig, configPath, execute, () => {
-			delivery.changed();
-			activeUi?.changed();
-		});
-		activeManager.setOrchestratorPair(activeOrchestratorPair);
+		const env = options?.env ?? process.env;
+		const detachedId = env.PI_HERALD_DETACHED_ID;
+		const detachedToken = env.PI_HERALD_DETACHED_TOKEN;
+		let detachedMode: DetachedModeContext | undefined;
+		if (detachedId && detachedToken) {
+			try {
+				const journal = new DetachedJournal(path.join(root, "probe"));
+				const authenticated = journal.authenticate(
+					detachedId,
+					detachedToken,
+					ctx.sessionManager.getSessionId(),
+					realpathSync(ctx.cwd),
+				);
+				journal.close();
+				if (authenticated) {
+					detachedMode = { id: authenticated.id, workId: authenticated.workId, origin: authenticated.origin };
+				}
+			} catch {
+				detachedMode = undefined;
+			}
+		}
+		policy.setDetachedMode(detachedMode);
+		activeManager = new HeraldManager(
+			pi,
+			ctx,
+			root,
+			currentConfig,
+			configPath,
+			execute,
+			() => {
+				delivery.changed();
+				activeUi?.changed();
+			},
+			confirmWriteback,
+			policy.workStrategy,
+			{
+				detachedMode,
+				extensionPath: options?.extensionPath,
+				detachedLauncher: options?.detachedLauncher,
+				detachedClient: options?.detachedClient,
+			},
+		);
+		activeManager.setOrchestratorState(activeOrchestratorPair, planning);
 		await attachSessionContext(ctx);
 	});
 
@@ -542,6 +651,12 @@ export async function registerParent(
 		cachedCatalogModels = listAvailableCatalogModels(ctx);
 	});
 
+	pi.on("agent_settled", async (event) => {
+		if (!activeManager?.isDetachedMode()) return;
+		const status = event.aborted ? "failed" : "completed";
+		await activeManager.finalizeDetached(status, activeManager.lastAssistantSummary()).catch(() => {});
+	});
+
 	pi.on("session_shutdown", async () => {
 		watch.stop();
 		unsubscribeOrchestrator?.();
@@ -550,10 +665,14 @@ export async function registerParent(
 		const shuttingDown = activeManager;
 		activeUi = undefined;
 		activeManager = undefined;
+		if (shuttingDown?.isDetachedMode()) {
+			await shuttingDown.finalizeDetached("completed", shuttingDown.lastAssistantSummary()).catch(() => {});
+		}
 		await shuttingDown?.shutdown();
 	});
 
 	const agentSelectorSchema = stringSchema("Agent name or ID for its latest run, or a specific run ID");
+	const revisionRefSchema = Type.String({ pattern: "^v:[a-f0-9]{24}$" });
 
 	const registerDispatchTool = (cfg: HeraldConfig) => {
 		const { descriptions, resumeRule } = profileGuidance(cfg.profiles);
@@ -618,7 +737,7 @@ export async function registerParent(
 		name: "herald_manage",
 		label: "Herald manage",
 		description:
-			"Manage runs on this branch. verify inspects integration evidence without running commands. report returns Markdown. compare uses one candidate group. preview checks a merge without applying it.",
+			"Manage visible work. verify reads evidence; report returns Markdown. For revisions use save (with agent), compose (with revisions), diff/verify/check/preview (with revision), then apply/status/stop (with preview). Checks and write-back require trusted TUI confirmation. Agent patch operations are separate.",
 		parameters: strictObject({
 			action: StringEnum([
 				"verify",
@@ -636,9 +755,35 @@ export async function registerParent(
 				"apply",
 				"discard",
 				"cleanup",
+				"save",
+				"compose",
+				"check",
 			] as const),
 			workId: optional(workIdSchema),
 			agent: optional(agentSelectorSchema),
+			revision: optional(
+				Type.String({
+					pattern: "^v:[a-f0-9]{24}$",
+					description: "Exact saved version for diff, verify, check or a complete write-back preview.",
+				}),
+			),
+			revisions: optional(
+				Type.Array(revisionRefSchema, {
+					minItems: 2,
+					maxItems: 16,
+					uniqueItems: true,
+					description: "Ordered saved revisions (2–16) from the same base to combine with action: compose.",
+				}),
+			),
+			preview: optional(
+				Type.String({
+					pattern: "^p:[a-f0-9]{24}$",
+					description: "Exact write-back preview for apply, status or stop. Never an agent or version.",
+				}),
+			),
+			requireReview: optional(
+				Type.Boolean({ description: "Require an independent pass on this revision before delivery." }),
+			),
 			message: optional(stringSchema()),
 			paths: optional(Type.Array(nonBlankString, { minItems: 1 })),
 			hunks: optional(
@@ -658,15 +803,84 @@ export async function registerParent(
 			force: optional(Type.Boolean()),
 			dryRun: optional(Type.Boolean()),
 		}),
-		async execute(_id, params, signal) {
-			const selection = params.action === "apply" || params.action === "preview";
+		async execute(_id, params, signal, _update, ctx) {
+			if (params.action === "save") {
+				const { action: _action, agent, ...other } = params;
+				if (!agent || Object.values(other).some((value) => value !== undefined))
+					throw new Error("Use save with agent only.");
+				const manager = requireManager();
+				if ((ctx?.mode !== "tui" && !manager.isDetachedMode()) || !ctx?.isProjectTrusted())
+					throw new Error("Revision operations require the trusted project TUI.");
+				return textResponse(await manager.revision({ action: "save", agent }, async () => true));
+			}
+			if (params.action === "compose" || params.revisions !== undefined) {
+				const { action, revisions, ...other } = params;
+				if (action !== "compose" || !revisions || Object.values(other).some((value) => value !== undefined))
+					throw new Error("Use compose with revisions only.");
+				const manager = requireManager();
+				if ((ctx?.mode !== "tui" && !manager.isDetachedMode()) || !ctx?.isProjectTrusted())
+					throw new Error("Revision operations require the trusted project TUI.");
+				return textResponse(await manager.revision({ action: "compose", refs: revisions }, async () => false));
+			}
 			if (
-				params.workId !== undefined &&
-				params.action !== "work" &&
-				params.action !== "verify" &&
-				params.action !== "report"
-			)
-				throw new Error("workId requires work, verify or report.");
+				params.revision !== undefined ||
+				params.preview !== undefined ||
+				params.requireReview !== undefined ||
+				params.action === "check"
+			) {
+				const { action, revision, preview, requireReview, ...other } = params;
+				if (
+					Object.values(other).some((value) => value !== undefined) ||
+					Boolean(revision) === Boolean(preview) ||
+					(requireReview !== undefined && (!revision || action !== "preview"))
+				)
+					throw new Error("Use only one revision or preview, without agent, paths, hunks or other patch options.");
+				const manager = requireManager();
+				if (manager.isDetachedMode() && (action === "preview" || action === "apply" || preview !== undefined)) {
+					throw new Error(
+						"Detached background runs cannot preview or apply to Main; use /herald detach adopt in an interactive TUI.",
+					);
+				}
+				if ((ctx?.mode !== "tui" && !manager.isDetachedMode()) || !ctx?.isProjectTrusted())
+					throw new Error("Revision operations require the trusted project TUI.");
+				if (revision && (action === "diff" || action === "verify"))
+					return textResponse(await manager.revision({ action, ref: revision }, async () => false));
+				if (revision && action === "check")
+					return textResponse(
+						await manager.revision(
+							{ action: "check", ref: revision, execute: checkExecutor(pi) },
+							manager.isDetachedMode()
+								? async () => false
+								: (title, body, checkSignal) =>
+										confirmWriteback(
+											ctx,
+											title,
+											body,
+											checkSignal && signal
+												? AbortSignal.any([checkSignal, signal])
+												: (checkSignal ?? signal ?? new AbortController().signal),
+										),
+						),
+					);
+				if (revision && action === "preview")
+					return textResponse(
+						await manager.writeback({ action, ref: revision, review: requireReview, proposed: true }, ctx, {
+							cancel: signal,
+						}),
+					);
+				if (preview && (action === "apply" || action === "status" || action === "stop"))
+					return textResponse(
+						await manager.writeback({ action: action === "stop" ? "cancel" : action, preview }, ctx, {
+							cancel: signal,
+						}),
+					);
+				throw new Error("Use revision for diff, verify, check or preview. Use preview for apply, status or stop.");
+			}
+			const selection = params.action === "apply" || params.action === "preview";
+			const workQuery = params.action === "work" || params.action === "verify" || params.action === "report";
+			if (params.workId !== undefined && !workQuery) throw new Error("workId requires work, verify or report.");
+			if (params.agent !== undefined && workQuery)
+				throw new Error("Use workId instead of agent for work, verify or report.");
 			if (params.paths !== undefined && !selection && params.action !== "diff" && params.action !== "verify")
 				throw new Error("paths requires diff, preview, apply or verify.");
 			if (params.hunks && (!selection || params.paths?.length !== 1))
@@ -690,12 +904,10 @@ export async function registerParent(
 					await requireManager().cleanup({ keep: params.keep, force: params.force, dryRun: params.dryRun }),
 				);
 			}
-			if (params.action === "work") return textResponse(requireManager().work(params.workId));
+			if (params.action === "work") return textResponse(await requireManager().work(params.workId));
 			if (params.action === "watch") return textResponse(watch.status(requireManager()));
 			if (params.action === "verify")
-				return textResponse(
-					await requireManager().verify(requireManager().verificationPlan(params.workId, params.paths)),
-				);
+				return textResponse(await requireManager().inspectWork(params.workId, params.paths));
 			if (params.action === "report") {
 				if (!params.workId) throw new Error("Specify a workId for the report.");
 				return textResponse(await requireManager().report(params.workId));
@@ -785,19 +997,17 @@ export async function registerParent(
 				models: cachedCatalogModels,
 			}),
 		handler: async (args, ctx) => {
-			const match = /^(\S+)?(?:\s+([\s\S]*))?$/.exec(args.trim());
-			const subcommand = match?.[1] ?? (ctx.mode === "tui" ? "agents" : "help");
-			const rest = match?.[2] ?? "";
+			const { raw, canonical: subcommand, rest } = parseHeraldCommand(args, ctx.mode === "tui" ? "agents" : "help");
 
 			try {
-				if (subcommand === "help" || subcommand === "--help") {
+				if (subcommand === "help") {
 					ctx.ui.notify(formatHeraldCommandHelp(), "info");
-				} else if (subcommand === "agents" || subcommand === "details") {
+				} else if (subcommand === "agents") {
 					await openOverlay(rest, ctx);
 				} else if (subcommand === "config") {
 					const requested = rest.trim().toLowerCase();
 					if (requested && requested !== "session" && requested !== "global") {
-						ctx.ui.notify("Usage: /herald config [session|global]", "warning");
+						ctx.ui.notify(heraldUsage("config"), "warning");
 						return;
 					}
 					if (!activeUi) {
@@ -808,10 +1018,12 @@ export async function registerParent(
 					await activeUi.open(undefined, "config", scope);
 				} else if (subcommand === "mode") {
 					policy.handleMode(rest, ctx);
+				} else if (subcommand === "strategy") {
+					policy.handleStrategy(rest, ctx);
 				} else if (subcommand === "fork") {
 					const taskText = rest.trim();
 					if (!taskText) {
-						ctx.ui.notify("Usage: /herald fork <task>", "warning");
+						ctx.ui.notify(heraldUsage("fork"), "warning");
 						return;
 					}
 					const batch = await requireManager().dispatch([{ task: taskText, fork: true }], true, ctx);
@@ -844,7 +1056,7 @@ export async function registerParent(
 						}
 					}
 					if (!remaining) {
-						ctx.ui.notify("Usage: /herald handoff [--worktree|-w] [--no-fork|--fresh] [--no-split] <task>", "warning");
+						ctx.ui.notify(heraldUsage("handoff"), "warning");
 						return;
 					}
 					const useFork = !noFork && ctx.sessionManager.getBranch().length > 0;
@@ -871,7 +1083,7 @@ export async function registerParent(
 							"info",
 						);
 					}
-				} else if (subcommand === "best-of" || subcommand === "compete") {
+				} else if (subcommand === "best-of") {
 					const { remaining, options } = parseCompetition(rest);
 					const pairMatch = /^(\S+)\s+([\s\S]+)$/.exec(remaining);
 					const rawCandidates = pairMatch?.[1] ?? "";
@@ -881,10 +1093,7 @@ export async function registerParent(
 						.map((item) => item.trim())
 						.filter(Boolean);
 					if (candidates.length < 2 || !taskText) {
-						ctx.ui.notify(
-							'Usage: /herald best-of [--fork] [--check "COMMAND"]... <cand1,cand2[,...]> <task>',
-							"warning",
-						);
+						ctx.ui.notify(heraldUsage("best-of"), "warning");
 						return;
 					}
 					const batch = await requireManager().dispatch([{ task: taskText, candidates, ...options }], true, ctx);
@@ -931,12 +1140,7 @@ export async function registerParent(
 					const target = pair?.[1] ?? "";
 					const text = pair?.[2]?.trim() ?? "";
 					if (!target || (subcommand === "reply" && !text)) {
-						ctx.ui.notify(
-							subcommand === "reply"
-								? "Usage: /herald reply <agent> <message>"
-								: "Usage: /herald deny <agent> [reason]",
-							"warning",
-						);
+						ctx.ui.notify(heraldUsage(subcommand), "warning");
 						return;
 					}
 					const manager = requireManager();
@@ -948,10 +1152,7 @@ export async function registerParent(
 					const target = pair?.[1] ?? "";
 					const message = pair?.[2]?.trim() ?? "";
 					if (!target || (subcommand !== "stop" && !message) || (subcommand === "stop" && message)) {
-						ctx.ui.notify(
-							subcommand === "stop" ? "Usage: /herald stop <agent>" : `Usage: /herald ${subcommand} <agent> <message>`,
-							"warning",
-						);
+						ctx.ui.notify(heraldUsage(subcommand), "warning");
 						return;
 					}
 					const manager = requireManager();
@@ -972,16 +1173,25 @@ export async function registerParent(
 				} else if (subcommand === "list") {
 					ctx.ui.notify(formatBranchList(), "info");
 				} else if (subcommand === "work") {
-					ctx.ui.notify(requireManager().work(rest.trim() || undefined), "info");
-				} else if (
-					["verify", "report", "compare", "preview", "apply", "watch", "checkpoint", "recover"].includes(subcommand)
-				) {
+					if (!rest && ctx.mode === "tui" && activeUi) await activeUi.open(undefined, "work");
+					else
+						ctx.ui.notify(
+							await requireManager().work(rest.trim() === "--list" ? undefined : rest.trim() || undefined),
+							"info",
+						);
+				} else if (WORK_SUBCOMMANDS.has(subcommand)) {
 					const result = await workCommand(subcommand, rest, ctx, pi, requireManager(), root, watch);
-					ctx.ui.notify(boundedToolText(displayText(result)), "info");
+					const text = displayText(result);
+					ctx.ui.notify(
+						subcommand === "revision"
+							? truncateToolText(text, "\nOutput truncated. Export the base and result to inspect complete files.")
+							: boundedToolText(text),
+						"info",
+					);
 				} else if (subcommand === "diff" || subcommand === "discard") {
 					const target = rest.trim();
 					if (!target) {
-						ctx.ui.notify(`Usage: /herald ${subcommand} <agent>`, "warning");
+						ctx.ui.notify(heraldUsage(subcommand), "warning");
 						return;
 					}
 					const manager = requireManager();
@@ -1004,7 +1214,7 @@ export async function registerParent(
 				} else if (ctx.mode === "tui") {
 					await openOverlay(args, ctx);
 				} else {
-					ctx.ui.notify(`Unknown Herald subcommand: ${subcommand}\n${formatHeraldCommandHelp()}`, "warning");
+					ctx.ui.notify(`Unknown Herald subcommand: ${raw}\n${formatHeraldCommandHelp()}`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify(displayText(error instanceof Error ? error.message : String(error)), "error");

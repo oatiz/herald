@@ -42,7 +42,13 @@ function blockingReviews(candidate: Job, latest: Job[]): string {
 	let blocking = 0;
 	let findings = 0;
 	for (const { entry } of latest.slice(latest.indexOf(candidate) + 1)) {
-		if (entry.purpose !== "review" || entry.workId !== workId || entry.details?.reviewRevision !== revision) continue;
+		if (
+			entry.base ||
+			entry.purpose !== "review" ||
+			entry.workId !== workId ||
+			entry.details?.reviewRevision !== revision
+		)
+			continue;
 		const review = entryReview(entry);
 		if (!review) continue;
 		linked++;

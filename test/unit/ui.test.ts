@@ -682,7 +682,7 @@ test("AgentsOverlay renders right-bordered concise rows, session metrics, Summar
 	}
 });
 
-test("AgentsOverlay Work shows admission order and keeps runs unseen until Enter opens the focused agent", async () => {
+test("Work inspection preserves unread runs until Tab opens the focused agent", async () => {
 	const f = await fixture(async (launch) => ({
 		...details(launch),
 		handback: {
@@ -749,12 +749,18 @@ test("AgentsOverlay Work shows admission order and keeps runs unseen until Enter
 		key("\r");
 		assert.match(frame(), /Herald Work/);
 
-		await f.manager.dispatch([{ name: "writer", task: "write", workId: "feature" }], false, ctx);
+		await f.manager.dispatch(
+			[{ name: "writer", task: "write", workId: "feature", workGoal: "展示订单运费" }],
+			false,
+			ctx,
+		);
 		await f.manager.dispatch([{ name: "critic", task: "review", purpose: "review", workId: "feature" }], false, ctx);
 		ui.changed();
 		const work = frame();
-		assert.match(work, /feature.*checks failed/);
-		assert.match(work, /Next: Fix the failing checks/);
+		assert.match(work, /展示订单运费.*checks failed/);
+		assert.match(work, /Work feature/);
+		assert.match(work, /Herald Work history/);
+		assert.match(work, /Enter.*[Ii]nspect/);
 		assert.match(work, /writer.*checks: failed.*bun test.*exit 1/);
 		assert.match(work, /critic.*review: pass/);
 		assert.ok(work.indexOf("checks: failed") < work.indexOf("review: pass"));
@@ -775,7 +781,7 @@ test("AgentsOverlay Work shows admission order and keeps runs unseen until Enter
 		}
 		key("\x1b[A");
 		assert.doesNotMatch(frame(), /critic/);
-		click("feature");
+		click("展示订单运费");
 		assert.match(frame(), /critic/);
 		key("1");
 		assert.doesNotMatch(frame(), /critic/);
@@ -801,6 +807,15 @@ test("AgentsOverlay Work shows admission order and keeps runs unseen until Enter
 		assert.match(frame(), /critic/);
 		assert.equal(ui.dockJobs().length, 3);
 		key("\r");
+		assert.match(frame(), /Inspecting work/);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.match(frame(), /Work · feature/);
+		assert.match(frame(), /Goal: 展示订单运费/);
+		assert.match(frame(), /Open focused agent/);
+		assert.equal(ui.dockJobs().length, 3, "reading Work does not mark a worker seen");
+		key("\x1b");
+		assert.match(frame(), /Herald Work/);
+		key("\t");
 		assert.match(frame(), /Herald Agents/);
 		assert.match(frame(), /Summary for write/);
 		assert.equal(ui.dockJobs().length, 2);

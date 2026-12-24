@@ -1,4 +1,4 @@
-import { mkdir, open, readdir, readFile, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, realpath, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
@@ -41,7 +41,16 @@ import {
 } from "./types.ts";
 import { discardAgentWorkspace, readWorkspaceRecord, settleAgentWorkspace } from "./worktree.ts";
 
-export { releaseCoreTerminal, sendCoreTerminalInput } from "./core.ts";
+export {
+	type DetachedCoordinatorLauncher,
+	inspectDetachedTerminal,
+	launchDetachedCoordinator,
+	type RpcClient,
+	releaseCoreTerminal,
+	sendCoreTerminalInput,
+	stopDetachedCoordinator,
+} from "./core.ts";
+export { validBatchEntry } from "./protocol.ts";
 
 // ---------------------------------------------------------------------------
 // Agent & Pi session identity storage
@@ -190,6 +199,15 @@ export function extractForkEntries(branch: readonly SessionEntry[]): SessionEntr
 
 		const cloned = structuredClone(entry);
 		cloned.parentId = pathParentId;
+		// Pi persists section patches. A later deletion does not hide the earlier text from a fork's provider.
+		if (cloned.type === "message" && cloned.message.role === "system" && cloned.message.sections) {
+			const sections = cloned.message.sections;
+			delete sections.herald_policy;
+			delete sections.herald_lead;
+			delete sections.herald_strategy;
+			delete sections.herald_shared;
+			delete sections.herald_detached;
+		}
 		if (cloned.type === "compaction") {
 			cloned.firstKeptEntryId =
 				cloned.firstKeptEntryId === cloned.id
@@ -521,7 +539,8 @@ async function recoverWorkspace(
 	entry: BatchEntry,
 	warn: (message: string) => void,
 ): Promise<void> {
-	if (entry.workspaceMode !== "worktree" || !admitted(entry) || entry.failureKind === "exit-unconfirmed") return;
+	if (entry.base || entry.workspaceMode !== "worktree" || !admitted(entry) || entry.failureKind === "exit-unconfirmed")
+		return;
 	const agentDir = path.join(baseDir, "agents", entry.agentId);
 	const sessionDir = path.join(agentDir, "session");
 	const release = await acquireLease(sessionDir, dir).catch(() => undefined);
@@ -559,11 +578,37 @@ async function restoreRun(baseDir: string, runId: string, background: boolean, w
 
 	try {
 		entry = JSON.parse(await readFile(path.join(dir, "state.json"), "utf8")) as BatchEntry;
+		// Keep a valid target visible when only its review receipt is broken. Dropping the run revives older passes.
+		if (
+			entry?.base &&
+			entry.purpose === "review" &&
+			entry.status === "completed" &&
+			(!validBatchEntry(entry) || entry.details?.runId !== runId)
+		) {
+			entry = {
+				...entry,
+				reviewProof: undefined,
+				details: undefined,
+				status: "failed",
+				failureKind: "recovery",
+				error: "Invalid revision review record. Inspect this run before relying on its verdict.",
+			};
+		}
 		if (!validBatchEntry(entry) || entry.runId !== runId || (entry.details && entry.details.runId !== runId)) {
 			throw new Error("Invalid run state");
 		}
 		if (!isTerminal(entry.status)) {
 			await recover(entry, dir);
+			if (entry.base && entry.status === "completed" && !entry.revision) {
+				entry.status = "failed";
+				entry.failureKind = "recovery";
+				entry.error =
+					entry.purpose === "review"
+						? "Review interrupted before the parent confirmed the input. Review again."
+						: "Worker exited without a confirmed revision. Inspect the run files and /herald revision list.";
+				if (entry.details)
+					entry.details = { ...entry.details, status: "failed", handback: undefined, outcome: undefined };
+			}
 			await recoverWorkspace(baseDir, dir, entry, warn);
 		}
 	} catch (error) {
@@ -592,6 +637,32 @@ export async function restoreBatch(
 	const background = manifest.background === true;
 	const jobs = await Promise.all(manifest.runIds.map((runId) => restoreRun(baseDir, runId, background, warn)));
 	return { id: batchId, background, jobs };
+}
+
+export async function listSessionBatchManifests(
+	baseDir: string,
+	parentId: string,
+): Promise<Array<{ id: string; background: boolean; runIds: string[]; orderMs: number }>> {
+	const batchesDir = path.join(baseDir, "batches");
+	const files = await ignoreNotFound(readdir(batchesDir, { withFileTypes: true }), []);
+	const manifests: Array<{ id: string; background: boolean; runIds: string[]; orderMs: number }> = [];
+	for (const file of files) {
+		if (!file.isFile() || !file.name.endsWith(".json")) continue;
+		const batchId = file.name.slice(0, -5);
+		if (!uuid.test(batchId)) continue;
+		const filePath = path.join(batchesDir, file.name);
+		const manifest = await readJson<BatchManifest>(filePath);
+		if (!isValidBatchManifest(manifest ?? null, batchId, parentId) || !manifest?.runIds) continue;
+		const fileStat = await ignoreNotFound(stat(filePath), undefined);
+		manifests.push({
+			id: batchId,
+			background: manifest.background === true,
+			runIds: manifest.runIds,
+			orderMs: fileStat?.mtimeMs ?? 0,
+		});
+	}
+	manifests.sort((a, b) => a.orderMs - b.orderMs || a.id.localeCompare(b.id));
+	return manifests;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,9 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import type { BatchEntry, Review, RunDetails, WorkspaceReport } from "../../src/types.ts";
-import { projectWork } from "../../src/work.ts";
+import type { CandidateEvidence } from "../../src/verification.ts";
+import { integrationDecision, projectWork, revisionReviewEvidence } from "../../src/work.ts";
+import type { Operation } from "../../src/writeback-store.ts";
 
 function run(id: string, details: Partial<RunDetails> = {}): BatchEntry {
 	return {
@@ -97,10 +99,10 @@ test("a later lookup cannot clear prompts, blockers, failures or incomplete work
 	assert.equal(group(pending, lookup, { ...lookup, agentId: pending.agentId }).state, "read-only");
 });
 
-test("only a later independent review of the checked snapshot points to human review", () => {
+test("only a later independent review counts in history, not as a live recommendation", () => {
 	const result = group(writer(), pass, lookup);
 	assert.equal(result.state, "review passed");
-	assert.match(result.next, /human review/i);
+	assert.match(result.next, /\/herald work api/);
 	assert.equal(result.focus, pass);
 	assert.equal(group(writer(), pass, writer("fix")).state, "needs review");
 	assert.equal(group(writer(), { ...pass, agentId: "writer" }).state, "needs review");
@@ -199,4 +201,295 @@ test("a standalone review does not establish implementation and a later unrelate
 	const failed = { ...lookup, status: "failed" as const, agentId: "other", runId: "other" };
 	assert.equal(group(failed, lookup).state, "failed");
 	assert.equal(group(failed, lookup, { ...lookup, agentId: "other", runId: "repair" }).state, "read-only");
+});
+
+test("an isolated review never certifies Main with equal source bytes, nor another saved reference", () => {
+	const base = `v:${"a".repeat(24)}`,
+		revision = "f".repeat(64);
+	const audit: BatchEntry = {
+		...review("pass", revision),
+		base,
+		originCwd: "/repo",
+		workspaceMode: "worktree",
+		reviewProof: { ref: base, runId: "reviewer", revision, indexRevision: "c".repeat(64) },
+	};
+	audit.details!.handback!.review!.reviewedRevision = base;
+	assert.equal(group(writer("author", revision), audit).state, "needs review");
+	assert.equal(revisionReviewEvidence([audit], base).state, "pass");
+	assert.notEqual(revisionReviewEvidence([writer("reviewer", revision), audit], base).state, "pass");
+	assert.equal(revisionReviewEvidence([audit], `v:${"b".repeat(24)}`).state, "not run");
+	for (const patch of [
+		{ reviewProof: undefined },
+		{ runId: "another" },
+		{ details: { ...audit.details!, runId: "another" } },
+		{ details: { ...audit.details!, reviewRevision: "wrong-source" } },
+		{ details: { ...audit.details!, postEditCheck: { edited: true, verified: false } } },
+		{
+			details: {
+				...audit.details!,
+				handback: { summary: "read", outcome: "done", review: { verdict: "pass", missingEvidence: "No files" } },
+			},
+		},
+		{ forkedFrom: "parent" },
+		{ scope: { access: "read", paths: ["src"] } },
+		{ handoff: true },
+		{ checks: ["test"] },
+	] satisfies Partial<BatchEntry>[]) {
+		assert.notEqual(revisionReviewEvidence([{ ...audit, ...patch }], base).state, "pass");
+	}
+	const objection = structuredClone(audit);
+	objection.runId = "objection";
+	objection.reviewProof!.runId = "objection";
+	objection.details!.runId = "objection";
+	objection.details!.handback!.review!.verdict = "changes-requested";
+	assert.equal(revisionReviewEvidence([objection, audit], base).state, "changes-requested");
+	assert.equal(group(writer("author", revision), objection).state, "needs review");
+});
+
+test("two independent Git ready writers suggest saving and trying compose/check without changing single-task or competition semantics", () => {
+	const gitTree = (path: string, overrides: Partial<WorkspaceReport> = {}): WorkspaceReport => ({
+		state: "ready",
+		kind: "single-repo",
+		backend: "git",
+		path,
+		changedFiles: [],
+		additions: 5,
+		deletions: 1,
+		...overrides,
+	});
+	const readyWriter = (
+		id: string,
+		overrides: Partial<BatchEntry> = {},
+		treeOverrides: Partial<WorkspaceReport> = {},
+	) => {
+		const entry = writer(id);
+		entry.originCwd = "/repo";
+		entry.details!.worktree = gitTree(`/wt/${id}`, treeOverrides);
+		return { ...entry, ...overrides };
+	};
+	const a = readyWriter("a");
+	const b = readyWriter("b");
+	const pair = group(a, b);
+	assert.equal(pair.state, "worktree ready");
+	assert.match(pair.next, /revision save/i);
+	assert.match(pair.next, /revision compose/i);
+	assert.match(pair.next, /revision check/i);
+	assert.match(pair.next, /if they share a base/i);
+	assert.doesNotMatch(pair.next, /apply or discard/i);
+
+	const decision = integrationDecision([a, b], "api", {
+		state: "unavailable",
+		text: "Integration unavailable: Apply or discard outstanding worktrees first.",
+	}).text;
+	assert.doesNotMatch(decision, /apply or discard/i);
+	assert.match(decision, /revision save/i);
+	assert.match(decision, /Patch ready · prior partial writes unknown · \/repo/);
+
+	// Single ready writer keeps apply/discard semantics.
+	assert.match(group(a).next, /apply or discard/i);
+	// Same competition keeps competition semantics.
+	assert.match(
+		group(readyWriter("c1", { candidateGroupId: "g1" }), readyWriter("c2", { candidateGroupId: "g1" })).next,
+		/apply or discard/i,
+	);
+	// Partial alternatives (competition + independent, or single alternative + independent) do not suggest compose.
+	assert.match(
+		group(readyWriter("c1", { candidateGroupId: "g1" }), readyWriter("c2", { candidateGroupId: "g1" }), b).next,
+		/apply or discard/i,
+	);
+	assert.match(group(readyWriter("c1", { candidateGroupId: "g1" }), b).next, /apply or discard/i);
+	// Non-Git, multi-repo, or different originCwds do not suggest compose.
+	assert.match(group(a, readyWriter("jj", {}, { backend: "jj" })).next, /apply or discard/i);
+	assert.match(group(a, readyWriter("multi", {}, { kind: "multi-repo" })).next, /apply or discard/i);
+	assert.match(group(a, readyWriter("other", { originCwd: "/other" })).next, /apply or discard/i);
+});
+
+test("failed isolated candidates guide repairing from the exact ref and positive evidence suggests diff or preview without claiming authorization", () => {
+	const ref = `v:${"1".repeat(24)}`;
+	const nextRef = `v:${"2".repeat(24)}`;
+	const gitTree = (path: string): WorkspaceReport => ({
+		state: "ready",
+		kind: "single-repo",
+		backend: "git",
+		path,
+		changedFiles: [],
+		additions: 1,
+		deletions: 0,
+	});
+	const a = writer("a");
+	a.originCwd = "/repo";
+	a.details!.worktree = gitTree("/wt/a");
+	const b = writer("b");
+	b.originCwd = "/repo";
+	b.details!.worktree = gitTree("/wt/b");
+	const failedCandidate: CandidateEvidence = {
+		ref,
+		state: "failed",
+		writers: ["a", "b"],
+		text: `Isolated candidate ${ref} · checks failed\nexit 1 · test`,
+	};
+	const failed = integrationDecision([a, b], "api", { state: "unavailable", text: "Integration unavailable" }, [
+		failedCandidate,
+	]).text;
+	const failedFirst = failed.split("\n")[0];
+	assert.match(failedFirst, new RegExp(`base ${ref}`));
+	assert.doesNotMatch(failedFirst, /apply/i);
+
+	const passedCandidate: CandidateEvidence = {
+		ref,
+		state: "passed",
+		writers: ["a", "b"],
+		text: `Isolated candidate ${ref} · checks passed\nexit 0 · test`,
+	};
+	const passed = integrationDecision([a, b], "api", { state: "unavailable", text: "Integration unavailable" }, [
+		passedCandidate,
+	]).text;
+	const passedFirst = passed.split("\n")[0];
+	assert.match(passedFirst, /Isolated checks passed/);
+	assert.match(passedFirst, new RegExp(`revision diff ${ref}`));
+	assert.match(passedFirst, new RegExp(`revision preview ${ref}`));
+	assert.doesNotMatch(passedFirst, /authorized|approved/i);
+
+	const derived: BatchEntry = { ...writer("fix"), base: ref, revision: nextRef, originCwd: "/repo" };
+	const audit: BatchEntry = {
+		...review("pass", "f".repeat(64)),
+		base: nextRef,
+		originCwd: "/repo",
+		workspaceMode: "worktree",
+		reviewProof: { ref: nextRef, runId: "reviewer", revision: "f".repeat(64), indexRevision: "c".repeat(64) },
+	};
+	audit.details!.handback!.review!.reviewedRevision = nextRef;
+	const derivedPass: CandidateEvidence = {
+		ref: nextRef,
+		state: "passed",
+		writers: ["a", "b"],
+		text: `Isolated candidate ${nextRef} · checks passed\nexit 0 · test`,
+	};
+	const isolatedOk = integrationDecision(
+		[a, b, derived, audit],
+		"api",
+		{ state: "unavailable", text: "Integration unavailable" },
+		[derivedPass, failedCandidate],
+		[{ ref: nextRef }],
+	).text;
+	const isolatedFirst = isolatedOk.split("\n")[0];
+	assert.match(isolatedFirst, /checks passed.*independent review: pass/i);
+	assert.match(isolatedFirst, new RegExp(`revision preview ${nextRef} --review`));
+	assert.doesNotMatch(isolatedFirst, /authorized|approved/i);
+});
+
+test("delivered work places Main Integration ahead of historical candidates and avoids suggesting re-applying old patches", () => {
+	const v1 = `v:${"1".repeat(24)}`;
+	const v2 = `v:${"2".repeat(24)}`;
+	const a = writer("a");
+	a.originCwd = "/repo";
+	a.details!.worktree = {
+		state: "ready",
+		kind: "single-repo",
+		backend: "git",
+		path: "/wt/a",
+		changedFiles: [],
+		additions: 1,
+		deletions: 0,
+	};
+	const extra = writer("extra");
+	extra.originCwd = "/repo";
+	extra.details!.worktree = {
+		state: "ready",
+		kind: "single-repo",
+		backend: "git",
+		path: "/wt/extra",
+		changedFiles: [],
+		additions: 1,
+		deletions: 0,
+	};
+	const derived: BatchEntry = { ...writer("fix"), base: v1, revision: v2, originCwd: "/repo" };
+	const audit: BatchEntry = {
+		...review("pass", "f".repeat(64)),
+		base: v2,
+		originCwd: "/repo",
+		workspaceMode: "worktree",
+		reviewProof: { ref: v2, runId: "reviewer", revision: "f".repeat(64), indexRevision: "c".repeat(64) },
+	};
+	audit.details!.handback!.review!.reviewedRevision = v2;
+	const delivered: Operation = {
+		phase: "applied",
+		updated: 1,
+		pid: 1,
+		stopped: false,
+		note: "",
+		request: {
+			kind: "revision",
+			id: `p:${"a".repeat(24)}`,
+			parent: "/session",
+			origin: "/repo",
+			workId: "api",
+			runIds: ["00000000-0000-4000-8000-000000000001"],
+			session: "0".repeat(64),
+			presentation: "0".repeat(64),
+			covered: ["a"],
+			ref: v2,
+			review: true,
+			target: { identity: "id", head: "HEAD", branch: "main", source: "0".repeat(64), index: "0".repeat(64) },
+			expected: "0".repeat(64),
+			changes: [{ path: "x", before: "a", after: "b" }],
+			diff: "0".repeat(64),
+			evidence: "0".repeat(64),
+		},
+	};
+	const candidates: CandidateEvidence[] = [
+		{ ref: v2, state: "passed", writers: ["a"], text: `Isolated candidate ${v2} · checks passed` },
+		{ ref: v1, state: "failed", writers: ["a"], text: `Isolated candidate ${v1} · checks failed` },
+	];
+	for (const phase of ["reserved", "armed", "uncertain", "preview"] as const) {
+		const locked = integrationDecision(
+			[a, extra, derived, audit],
+			"api",
+			{ state: "unavailable", text: "Integration unavailable" },
+			candidates,
+			[{ ref: v2 }],
+			[{ ...delivered, phase }],
+			{
+				ready: [],
+				saved: [],
+				joint: true,
+				previewProblem: "Target changed since preview",
+				strategy: { name: "manual", prefer: { readyPair: "manual", failedCheck: "draft", passedCheck: "inspect" } },
+			},
+		);
+		assert.equal(
+			locked.guide.next.kind,
+			phase === "reserved" ? "evidence" : phase === "preview" ? "cancel" : "reconcile",
+		);
+		assert.deepEqual(locked.shortcuts, {});
+	}
+	const output = integrationDecision(
+		[a, extra, derived, audit],
+		"api",
+		{
+			state: "passed",
+			passed: true,
+			errors: [],
+			text: "Integration: passed · api\nCheckout: /repo\nRecorded full check · same source",
+			record: {
+				plan: { workId: "api", cwd: "/repo", writers: ["a"], commands: ["test"] },
+				revision: "r1",
+				codes: [0],
+				finishedAt: 10,
+			},
+		},
+		candidates,
+		[{ ref: v2 }],
+		[delivered],
+	).text;
+	const firstLine = output.split("\n")[0];
+	assert.match(firstLine, /does not cover all current writers/);
+	assert.doesNotMatch(firstLine, /revision preview/);
+	assert.doesNotMatch(firstLine, /applying another patch|apply.*patch/i);
+	assert.doesNotMatch(output, /Integrated work: review passed/);
+	assert.ok(output.indexOf("Integration: passed · api") < output.indexOf(`Isolated candidate ${v2}`));
+	assert.ok(output.indexOf("Integration: passed · api") < output.indexOf(`Revision ${v2} · independent review`));
+	assert.ok(output.includes(`Isolated candidate ${v1} · checks failed`));
+	assert.ok(output.includes("Patch ready · prior partial writes unknown · /repo"));
+	assert.ok(output.includes("Revision input · original worktree ready · /repo"));
 });

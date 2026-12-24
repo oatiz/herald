@@ -1,6 +1,7 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DetachedJournal, formatDetachedRecord } from "./detached.ts";
 import { isRegularFileWithinSize, readJson } from "./io.ts";
 import type { HeraldManager } from "./manager.ts";
 import { validBatchEntry } from "./protocol.ts";
@@ -35,7 +36,7 @@ function reason(entry: BatchEntry) {
 }
 
 export async function recoveryReport(root: string, ctx: ExtensionContext, manager: HeraldManager): Promise<string> {
-	const rows: string[] = [];
+	const rows: string[] = manager.writeInventory();
 	const current = ctx.sessionManager.getSessionId();
 	const base = await realpath(root).catch(() => undefined);
 	for (const job of manager.jobs()) {
@@ -57,6 +58,16 @@ export async function recoveryReport(root: string, ctx: ExtensionContext, manage
 	if (ctx.isProjectTrusted()) {
 		const cwd = await realpath(ctx.cwd);
 		if (base) {
+			try {
+				const probeJournal = new DetachedJournal(join(base, "probe"));
+				const detached = probeJournal.list(cwd);
+				probeJournal.close();
+				for (const item of detached) {
+					if (item.status === "running" || !item.adoptedBy.includes(current)) {
+						rows.push(formatDetachedRecord(item));
+					}
+				}
+			} catch {}
 			const parents = (await readdir(base, { withFileTypes: true })).filter(
 				(p) => p.isDirectory() && uuid.test(p.name) && p.name !== current,
 			);

@@ -2,7 +2,6 @@ import { homedir } from "node:os";
 import { type Api, getSupportedThinkingLevels, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
-	type AutocompleteItem,
 	fuzzyFilter,
 	isKeyRelease,
 	matchesKey,
@@ -30,14 +29,20 @@ import {
 	saveHeraldConfigSnapshot,
 } from "./config.ts";
 import { errorMessage } from "./io.ts";
-import { type BatchEntry, type ModelChoice, sanitizeInline, WORKTREE_BACKENDS, type WorktreeBackend } from "./types.ts";
+import {
+	alignRight,
+	type ClickableSegment,
+	createBoxFrame,
+	layoutClickableSegments,
+	type SegmentHit,
+	sanitizeDraftInput,
+} from "./tui-kit.ts";
+import { type ModelChoice, sanitizeInline, WORKTREE_BACKENDS, type WorktreeBackend } from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // Catalog & formatting helpers
 // ---------------------------------------------------------------------------
 
-const BRACKETED_PASTE_START = "\x1b[200~";
-const BRACKETED_PASTE_END = "\x1b[201~";
 const PROFILE_NAME_RE = /^[a-z][a-z0-9_-]*$/;
 const PRESET_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
@@ -51,34 +56,11 @@ export function listAvailableCatalogModels(ctx: Pick<ExtensionContext, "modelReg
 	}
 }
 
-function sanitizeInputChunk(data: string): string {
-	const stripped = data
-		.replaceAll(BRACKETED_PASTE_START, "")
-		.replaceAll(BRACKETED_PASTE_END, "")
-		.replace(/[\r\n]+/g, " ");
-	let out = "";
-	for (const ch of stripped) {
-		const code = ch.charCodeAt(0);
-		if (code >= 0x20 && code !== 0x7f) out += ch;
-	}
-	return out;
-}
-
 function shortenHome(filePath: string): string {
 	const home = homedir();
 	if (filePath === home) return "~";
 	if (filePath.startsWith(`${home}/`)) return `~${filePath.slice(home.length)}`;
 	return filePath;
-}
-
-function alignRight(left: string, right: string, width: number): string {
-	if (!right) return truncateToWidth(left, width);
-	const rightW = visibleWidth(right);
-	if (rightW >= width) return truncateToWidth(right, width);
-	const leftMax = Math.max(1, width - rightW - 2);
-	const clippedLeft = truncateToWidth(left, leftMax);
-	const gap = Math.max(1, width - visibleWidth(clippedLeft) - rightW);
-	return `${clippedLeft}${" ".repeat(gap)}${right}`;
 }
 
 function defaultThinkingForModel(model: Model<Api>, preferred?: ModelThinkingLevel): ModelThinkingLevel {
@@ -251,7 +233,7 @@ export class HeraldModelPicker {
 			this.applyFilter();
 			return;
 		}
-		const chunk = sanitizeInputChunk(data);
+		const chunk = sanitizeDraftInput(data);
 		if (chunk) {
 			this.query += chunk;
 			this.selectedIndex = 0;
@@ -299,7 +281,7 @@ export class HeraldModelPicker {
 					left = `${pointer}${isSelected ? theme.bold(spec) : spec}`;
 					right = isSelected ? theme.fg("accent", hint) : theme.fg("dim", hint);
 				}
-				lines.push(alignRight(left, right, contentWidth));
+				lines.push(alignRight(left, right, contentWidth, 2, 1));
 			}
 		}
 
@@ -322,6 +304,8 @@ export interface HeraldConfigHost {
 	setMode(mode: HeraldMode): void;
 	hasModeOverride(): boolean;
 	resetMode(): void;
+	strategy?(): string | null | undefined;
+	setStrategy?(value: string | null | undefined): void;
 	getBranchOverride(profile?: string): ModelChoice | undefined;
 	setBranchOverride(profile: string | undefined, choice: ModelChoice | null): void;
 	parentChoice(): ModelChoice | undefined;
@@ -331,6 +315,7 @@ export interface HeraldConfigHost {
 
 type ConfigRowAction =
 	| { kind: "session-mode" }
+	| { kind: "session-strategy" }
 	| { kind: "session-model"; profile?: string }
 	| { kind: "global-mode" }
 	| { kind: "global-concurrency" }
@@ -376,12 +361,6 @@ type WizardState =
 	  }
 	| { kind: "new-preset"; alias: string };
 
-interface FooterHit {
-	startX: number;
-	endX: number;
-	run: () => void;
-}
-
 export class HeraldConfigView {
 	private scope: HeraldConfigScope;
 	private selected = { session: 0, global: 0 };
@@ -399,12 +378,11 @@ export class HeraldConfigView {
 
 	// Mouse geometry
 	private headerY = -1;
-	private sessionTabHit?: { startX: number; endX: number };
-	private globalTabHit?: { startX: number; endX: number };
+	private tabHits: SegmentHit<HeraldConfigScope>[] = [];
 	private listStartY = 0;
 	private listRowTargets: Array<number | undefined> = [];
 	private footerY = -1;
-	private footerHits: FooterHit[] = [];
+	private footerHits: SegmentHit<() => void>[] = [];
 
 	constructor(
 		private readonly host: HeraldConfigHost,
@@ -496,6 +474,31 @@ export class HeraldConfigView {
 				canReset: hasModeOverride,
 			},
 		];
+
+		const strategies = cfg.strategies ?? {};
+		const override = this.host.strategy?.();
+		if (this.host.setStrategy && (Object.keys(strategies).length || override !== undefined)) {
+			const name = override === undefined ? cfg.strategy : override;
+			const item = name && Object.hasOwn(strategies, name) ? strategies[name] : undefined;
+			const paused = item && mode !== "lead";
+			rows.push({
+				section: "Branch Policy",
+				label: "Lead strategy",
+				value: !name ? "off" : !item ? `${name} (unavailable)` : paused ? `${name} · paused (lead only)` : name,
+				badge: override === undefined ? "global" : "branch",
+				details: [
+					...(item
+						? [item.description]
+						: name
+							? ["Strategy unavailable. Choose another or reset to the default."]
+							: []),
+					...(paused ? ["Switch to lead mode to use this strategy."] : []),
+					`Default: ${cfg.strategy ?? "off"}. Enter to choose${override === undefined ? "" : ", R to reset"}.`,
+				],
+				action: { kind: "session-strategy" },
+				canReset: override !== undefined,
+			});
+		}
 
 		const profileEntries: Array<{ profile?: string; label: string }> = [
 			{ profile: undefined, label: "<default> (no profile)" },
@@ -677,6 +680,33 @@ export class HeraldConfigView {
 				onConfirm: (val) => {
 					this.host.setMode(val as HeraldMode);
 					this.setNotice(`Branch mode set to ${val}.`, "success");
+				},
+			};
+			return;
+		}
+
+		if (action.kind === "session-strategy") {
+			const { strategy, strategies = {} } = this.host.getConfig();
+			const current = this.host.strategy?.();
+			const options = [
+				{ value: "reset", label: `inherit · Use global default (${strategy ?? "off"})` },
+				{ value: "off", label: "off · Disable on this branch" },
+				...Object.entries(strategies).map(([value, spec]) => ({ value, label: `${value} · ${spec.description}` })),
+			];
+			if (current && !Object.hasOwn(strategies, current)) {
+				options.push({ value: current, label: `${current} · unavailable` });
+			}
+			this.menu = {
+				title: this.host.mode() === "lead" ? "Lead strategy" : "Lead strategy · paused until lead mode",
+				options,
+				selectedIndex: options.findIndex((o) => o.value === (current === undefined ? "reset" : (current ?? "off"))),
+				onConfirm: (value) => {
+					if (value !== "reset" && value !== "off" && !Object.hasOwn(this.host.getConfig().strategies ?? {}, value)) {
+						this.setNotice("Strategy unavailable. Choose another or reset.", "warning");
+						return;
+					}
+					this.host.setStrategy?.(value === "reset" ? undefined : value === "off" ? null : value);
+					this.setNotice(value === "reset" ? "Using the default strategy." : `Branch strategy: ${value}.`, "success");
 				},
 			};
 			return;
@@ -902,6 +932,11 @@ export class HeraldConfigView {
 			this.setNotice(`Branch mode reset to global default (${this.host.mode()}).`, "success");
 			return;
 		}
+		if (row.action.kind === "session-strategy") {
+			this.host.setStrategy?.(undefined);
+			this.setNotice("Using the default strategy.", "success");
+			return;
+		}
 		if (row.action.kind === "session-model") {
 			this.host.setBranchOverride(row.action.profile, null);
 			this.setNotice(`Cleared branch override for ${row.action.profile ?? "<default>"}.`, "success");
@@ -981,7 +1016,7 @@ export class HeraldConfigView {
 			if (matchesKey(data, "backspace")) {
 				wiz.alias = wiz.alias.slice(0, -1);
 			} else {
-				const chunk = sanitizeInputChunk(data);
+				const chunk = sanitizeDraftInput(data);
 				if (chunk) wiz.alias += chunk;
 			}
 			this.tui.requestRender();
@@ -1005,7 +1040,7 @@ export class HeraldConfigView {
 			}
 			if (matchesKey(data, "backspace")) wiz.name = wiz.name.slice(0, -1);
 			else {
-				const chunk = sanitizeInputChunk(data);
+				const chunk = sanitizeDraftInput(data);
 				if (chunk) wiz.name += chunk;
 			}
 			this.tui.requestRender();
@@ -1028,7 +1063,7 @@ export class HeraldConfigView {
 			}
 			if (matchesKey(data, "backspace")) wiz.description = wiz.description.slice(0, -1);
 			else {
-				const chunk = sanitizeInputChunk(data);
+				const chunk = sanitizeDraftInput(data);
 				if (chunk) wiz.description += chunk;
 			}
 			this.tui.requestRender();
@@ -1195,12 +1230,9 @@ export class HeraldConfigView {
 		if (event.type === "press" && event.button === "left") return { handled: true, focus: true };
 		if (event.type === "click" && event.button === "left") {
 			if (event.y === this.headerY) {
-				if (this.sessionTabHit && event.x >= this.sessionTabHit.startX && event.x < this.sessionTabHit.endX) {
-					this.switchScope("session");
-					return { handled: true, focus: true };
-				}
-				if (this.globalTabHit && event.x >= this.globalTabHit.startX && event.x < this.globalTabHit.endX) {
-					this.switchScope("global");
+				const hit = this.tabHits.find((item) => event.x >= item.startX && event.x < item.endX);
+				if (hit) {
+					this.switchScope(hit.value);
 					return { handled: true, focus: true };
 				}
 			}
@@ -1220,7 +1252,7 @@ export class HeraldConfigView {
 			if (event.y === this.footerY) {
 				const hit = this.footerHits.find((item) => event.x >= item.startX && event.x < item.endX);
 				if (hit) {
-					hit.run();
+					hit.value();
 					this.tui.requestRender();
 					return { handled: true, focus: true };
 				}
@@ -1231,20 +1263,10 @@ export class HeraldConfigView {
 	}
 
 	render(width: number): string[] {
-		const innerWidth = Math.max(1, width - 2);
-		const contentWidth = Math.max(1, width - 4);
+		const { contentWidth, borderLine, frameRow } = createBoxFrame(this.theme, width);
 		const maxRows = Math.max(12, Math.floor((this.tui.terminal.rows || 28) * 0.78));
 
-		const borderV = this.theme.fg("border", "│");
-		const borderLine = (left: string, right: string) =>
-			this.theme.fg("border", `${left}${"─".repeat(innerWidth)}${right}`);
-		const frameRow = (content: string) => {
-			if (width < 4) return truncateToWidth(`${borderV}${content}${borderV}`, width);
-			const clipped = truncateToWidth(content, contentWidth);
-			const pad = Math.max(0, contentWidth - visibleWidth(clipped));
-			return `${borderV} ${clipped}${" ".repeat(pad)} ${borderV}`;
-		};
-
+		this.tabHits = [];
 		this.footerHits = [];
 		this.listRowTargets = [];
 
@@ -1314,16 +1336,20 @@ export class HeraldConfigView {
 				? this.theme.fg("accent", this.theme.bold(globalLabel))
 				: this.theme.fg("muted", globalLabel);
 
-		const titleW = visibleWidth(titlePart);
-		const sessionW = visibleWidth(sessionLabel);
-		const globalW = visibleWidth(globalLabel);
 		this.headerY = out.length;
-		this.sessionTabHit = { startX: 2 + titleW, endX: 2 + titleW + sessionW };
-		this.globalTabHit = { startX: 2 + titleW + sessionW + 2, endX: 2 + titleW + sessionW + 2 + globalW };
+		const tabs = layoutClickableSegments<HeraldConfigScope>(
+			[
+				{ label: sessionLabel, styled: sessionStyled, value: "session" },
+				{ label: globalLabel, styled: globalStyled, value: "global" },
+			],
+			contentWidth,
+			{ separator: "  ", startX: 2 + visibleWidth(titlePart) },
+		);
+		this.tabHits = tabs.hits;
 
-		const headerLeft = `${titlePart}${sessionStyled}  ${globalStyled}`;
+		const headerLeft = `${titlePart}${tabs.text}`;
 		const headerRight = this.theme.fg("dim", "Tab switch");
-		out.push(frameRow(alignRight(headerLeft, headerRight, contentWidth)));
+		out.push(frameRow(alignRight(headerLeft, headerRight, contentWidth, 2, 1)));
 
 		if (this.scope === "global") {
 			const pathText = shortenHome(this.snapshot?.path ?? this.host.configPath());
@@ -1384,7 +1410,7 @@ export class HeraldConfigView {
 				const pad = " ".repeat(Math.max(1, colW - visibleWidth(labelPart) + 2));
 				const left = `${pointer}${labelStyled}${pad}${this.theme.fg(isSel ? "text" : "muted", sanitizeInline(entry.row.value))}`;
 				const right = entry.row.badge ? this.theme.fg("dim", entry.row.badge) : "";
-				out.push(frameRow(alignRight(left, right, contentWidth)));
+				out.push(frameRow(alignRight(left, right, contentWidth, 2, 1)));
 				this.listRowTargets.push(entry.index);
 			}
 		}
@@ -1402,16 +1428,16 @@ export class HeraldConfigView {
 
 		out.push(borderLine("├", "┤"));
 		this.footerY = out.length;
-		const segments: Array<{ label: string; run?: () => void }> = [
+		const segments: Array<ClickableSegment<() => void>> = [
 			{ label: "↑↓ Select" },
-			{ label: "Enter Edit", run: focus ? () => this.openRowAction(focus) : undefined },
-			{ label: "Tab Scope", run: () => this.switchScope(this.scope === "session" ? "global" : "session") },
+			{ label: "Enter Edit", value: focus ? () => this.openRowAction(focus) : undefined },
+			{ label: "Tab Scope", value: () => this.switchScope(this.scope === "session" ? "global" : "session") },
 		];
 		if (focus?.canToggleResume && focus.action.kind === "global-profile") {
 			const targetProfile = focus.action.profile;
 			segments.push({
 				label: "a Resume",
-				run: () => {
+				value: () => {
 					if (!this.snapshot) return;
 					const cur = this.snapshot.config.profiles[targetProfile]?.allowResume !== false;
 					void this.applyMutation(
@@ -1422,17 +1448,21 @@ export class HeraldConfigView {
 			});
 		}
 		if (focus?.canReset) {
-			segments.push({ label: "R Reset", run: () => this.handleResetRow(focus) });
+			segments.push({ label: "R Reset", value: () => this.handleResetRow(focus) });
 		}
 		if (focus?.canDelete) {
-			segments.push({ label: "D Delete", run: () => this.handleDeleteRow(focus) });
+			segments.push({ label: "D Delete", value: () => this.handleDeleteRow(focus) });
 		}
 		if (this.scope === "global") {
-			segments.push({ label: "r Reload", run: () => void this.reloadDisk(true) });
+			segments.push({ label: "r Reload", value: () => void this.reloadDisk(true) });
 		}
-		segments.push({ label: "Esc Back", run: () => this.onExit() });
+		segments.push({ label: "Esc Back", value: () => this.onExit() });
 
-		out.push(frameRow(this.formatFooter(segments, contentWidth)));
+		const footer = layoutClickableSegments(segments, contentWidth, {
+			styleText: (joined) => this.theme.fg("dim", joined),
+		});
+		this.footerHits = footer.hits;
+		out.push(frameRow(footer.text));
 		out.push(borderLine("╰", "╯"));
 		return out;
 	}
@@ -1492,408 +1522,13 @@ export class HeraldConfigView {
 		out.push(borderLine("╰", "╯"));
 		return out;
 	}
-
-	private formatFooter(segments: Array<{ label: string; run?: () => void }>, contentWidth: number): string {
-		const sep = " · ";
-		let cursorX = 2;
-		const labels: string[] = [];
-		for (let i = 0; i < segments.length; i++) {
-			const seg = segments[i];
-			if (!seg) continue;
-			if (i > 0) cursorX += sep.length;
-			const w = visibleWidth(seg.label);
-			if (seg.run) this.footerHits.push({ startX: cursorX, endX: cursorX + w, run: seg.run });
-			cursorX += w;
-			labels.push(seg.label);
-		}
-		return truncateToWidth(this.theme.fg("dim", labels.join(sep)), contentWidth);
-	}
 }
 
-// ---------------------------------------------------------------------------
-// /herald command help & context-aware argument completions
-// ---------------------------------------------------------------------------
-
-export interface HeraldSubcommandMeta {
-	readonly name: string;
-	readonly usage: string;
-	readonly description: string;
-	readonly hasArgs?: boolean;
-}
-
-export const HERALD_SUBCOMMANDS: readonly HeraldSubcommandMeta[] = [
-	{
-		name: "verify",
-		usage: "/herald verify [--run] [workId] [--path FILE]...",
-		description: "Inspect integrated checks or confirm a rerun",
-		hasArgs: true,
-	},
-	{
-		name: "report",
-		usage: "/herald report <workId>",
-		description: "Save a Markdown report in this session",
-		hasArgs: true,
-	},
-	{
-		name: "preview",
-		usage: "/herald preview <agent> [--path FILE]... [--hunks 1,3]",
-		description: "Check a merge without applying changes",
-		hasArgs: true,
-	},
-	{
-		name: "compare",
-		usage: "/herald compare <agent> [--blind] [--diff] [--review]",
-		description: "Compare candidates in one competition",
-		hasArgs: true,
-	},
-	{
-		name: "checkpoint",
-		usage: "/herald checkpoint <agent> [list | save|diff|restore|fork <name>]",
-		description: "Manage snapshots of an idle isolated checkout",
-		hasArgs: true,
-	},
-	{
-		name: "watch",
-		usage: "/herald watch [off | idle=10 repeat=4 agent=1 work=3 session=5]",
-		description: "Set branch alerts in minutes, repetitions and USD",
-		hasArgs: true,
-	},
-	{
-		name: "recover",
-		usage: "/herald recover",
-		description: "Inspect interrupted work in this project",
-		hasArgs: false,
-	},
-	{ name: "agents", usage: "/herald agents [agent]", description: "Open subagent manager or live chat", hasArgs: true },
-	{
-		name: "config",
-		usage: "/herald config [session|global]",
-		description: "Open interactive Herald settings panel",
-		hasArgs: true,
-	},
-	{
-		name: "mode",
-		usage: "/herald mode [solo|auto|lead|reset]",
-		description: "Inspect or switch branch delegation mode",
-		hasArgs: true,
-	},
-	{
-		name: "fork",
-		usage: "/herald fork <task>",
-		description: "Fork current conversation into a background worker",
-		hasArgs: true,
-	},
-	{
-		name: "handoff",
-		usage: "/herald handoff [-w] [--no-fork] [--no-split] <task>",
-		description: "Launch detached interactive Pi session",
-		hasArgs: true,
-	},
-	{
-		name: "best-of",
-		usage: '/herald best-of [--fork] [--check "COMMAND"]... <c1,c2,...> <task>',
-		description: "Compete 2-6 models/profiles in worktrees",
-		hasArgs: true,
-	},
-	{
-		name: "reply",
-		usage: "/herald reply <agent> <message>",
-		description: "Answer an attention prompt or blocked terminal",
-		hasArgs: true,
-	},
-	{
-		name: "deny",
-		usage: "/herald deny <agent> [reason]",
-		description: "Dismiss blocked prompt or request changes",
-		hasArgs: true,
-	},
-	{
-		name: "steer",
-		usage: "/herald steer <agent> <message>",
-		description: "Send instructions to a running worker",
-		hasArgs: true,
-	},
-	{
-		name: "resume",
-		usage: "/herald resume <agent> <message>",
-		description: "Resume a settled worker in the background",
-		hasArgs: true,
-	},
-	{ name: "stop", usage: "/herald stop <agent>", description: "Stop a queued or running worker", hasArgs: true },
-	{
-		name: "diff",
-		usage: "/herald diff <agent>",
-		description: "View worktree diff in Emacs or inline preview",
-		hasArgs: true,
-	},
-	{
-		name: "apply",
-		usage: "/herald apply <agent> [--path FILE]... [--hunks 1,3]",
-		description: "3-way merge worktree changes into main checkout",
-		hasArgs: true,
-	},
-	{
-		name: "discard",
-		usage: "/herald discard <agent>",
-		description: "Discard a temporary worktree checkout",
-		hasArgs: true,
-	},
-	{ name: "list", usage: "/herald list", description: "List runs on the active branch" },
-	{
-		name: "work",
-		usage: "/herald work [workId]",
-		description: "Show grouped work history, reviews, and usage",
-		hasArgs: true,
-	},
-	{
-		name: "cleanup",
-		usage: "/herald cleanup [--keep N] [--older-than 24h] [--dry-run] [--force]",
-		description: "Release finished Core terminals",
-		hasArgs: true,
-	},
-	{ name: "help", usage: "/herald help", description: "Show all /herald commands and usage" },
-];
-
-export function formatHeraldCommandHelp(): string {
-	return ["Herald commands:", ...HERALD_SUBCOMMANDS.map((cmd) => `  ${cmd.usage}  — ${cmd.description}`)].join("\n");
-}
-
-export interface CompletionJobInfo {
-	readonly id: string;
-	readonly ready: boolean;
-	readonly entry: BatchEntry;
-	readonly resumable: boolean;
-}
-
-export interface HeraldCompletionContext {
-	readonly mode: HeraldMode;
-	readonly config: Pick<HeraldConfig, "profiles" | "modelPresets">;
-	readonly jobs: readonly CompletionJobInfo[];
-	readonly models: readonly Pick<Model<Api>, "provider" | "id" | "name">[];
-}
-
-function uniqueLatestAgents(jobs: readonly CompletionJobInfo[]): CompletionJobInfo[] {
-	const seen = new Set<string>();
-	const out: CompletionJobInfo[] = [];
-	for (let i = jobs.length - 1; i >= 0; i--) {
-		const job = jobs[i];
-		if (!job) continue;
-		const key = job.entry.agentId ?? job.id;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		out.push(job);
-	}
-	return out;
-}
-
-function agentCompletions(
-	argPrefix: string,
-	query: string,
-	candidates: readonly CompletionJobInfo[],
-	appendSpace: boolean,
-): AutocompleteItem[] | null {
-	const lowered = query.toLowerCase();
-	const items = candidates
-		.map((job) => {
-			const name = job.entry.name ?? job.id;
-			const wt = job.entry.details?.worktree;
-			const wtSuffix = wt ? ` · wt:+${wt.additions} -${wt.deletions}` : "";
-			const profileSuffix = job.entry.profile ? `[${job.entry.profile}] ` : "";
-			return {
-				name,
-				value: `${argPrefix}${name}${appendSpace ? " " : ""}`,
-				label: name,
-				description: `${profileSuffix}${job.entry.status}${wtSuffix}`,
-			};
-		})
-		.filter((item) => item.name.toLowerCase().includes(lowered));
-	return items.length > 0 ? items.map(({ value, label, description }) => ({ value, label, description })) : null;
-}
-
-function completeBestOfCandidates(
-	argPrefix: string,
-	currentToken: string,
-	ctx: HeraldCompletionContext,
-): AutocompleteItem[] | null {
-	const lastComma = currentToken.lastIndexOf(",");
-	const head = lastComma >= 0 ? currentToken.slice(0, lastComma + 1) : "";
-	const tail = lastComma >= 0 ? currentToken.slice(lastComma + 1) : currentToken;
-	const already = new Set(
-		head
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean),
-	);
-
-	const pool: Array<{ token: string; description: string }> = [];
-	for (const [name, profile] of Object.entries(ctx.config.profiles)) {
-		if (!already.has(name)) pool.push({ token: name, description: `profile · ${profile.description}` });
-	}
-	for (const [alias, preset] of Object.entries(ctx.config.modelPresets ?? {})) {
-		if (!already.has(alias)) pool.push({ token: alias, description: `preset · ${preset.model} (${preset.thinking})` });
-	}
-	for (const model of ctx.models) {
-		const spec = `${model.provider}/${model.id}`;
-		if (!already.has(spec)) pool.push({ token: spec, description: model.name ?? "model" });
-	}
-
-	const filtered = tail ? fuzzyFilter(pool, tail, (item) => `${item.token} ${item.description}`) : pool;
-	const items = filtered.slice(0, 20).map((item) => ({
-		value: `${argPrefix}${head}${item.token}`,
-		label: item.token,
-		description: item.description,
-	}));
-	return items.length > 0 ? items : null;
-}
-
-export function buildHeraldCompletions(prefix: string, context: HeraldCompletionContext): AutocompleteItem[] | null {
-	const leadingTrimmed = prefix.replace(/^\s+/, "");
-	const hasTrailingSpace = /\s$/.test(prefix);
-	const rawTokens = leadingTrimmed.length > 0 ? leadingTrimmed.trimEnd().split(/\s+/) : [];
-
-	if (rawTokens.length === 0 || (rawTokens.length === 1 && !hasTrailingSpace)) {
-		const query = (rawTokens[0] ?? "").toLowerCase();
-		const filtered = query
-			? HERALD_SUBCOMMANDS.filter((cmd) => cmd.name.startsWith(query) || cmd.name.includes(query))
-			: HERALD_SUBCOMMANDS;
-		const items = filtered.map((cmd) => ({
-			value: cmd.hasArgs ? `${cmd.name} ` : cmd.name,
-			label: cmd.name,
-			description: cmd.description,
-		}));
-		return items.length > 0 ? items : null;
-	}
-
-	const firstToken = rawTokens[0] ?? "";
-	const sub = firstToken.toLowerCase();
-	const priorArgs = hasTrailingSpace ? rawTokens.slice(1) : rawTokens.slice(1, -1);
-	const currentToken = hasTrailingSpace ? "" : (rawTokens.at(-1) ?? "");
-	const argPrefix = priorArgs.length > 0 ? `${firstToken} ${priorArgs.join(" ")} ` : `${firstToken} `;
-	const agents = uniqueLatestAgents(context.jobs);
-
-	if (sub === "config" && priorArgs.length === 0) {
-		const opts = [
-			{ name: "session", description: "Branch-scoped mode & temporary model overrides" },
-			{ name: "global", description: "Edit config.json & apply live (no /reload)" },
-		].filter((o) => o.name.startsWith(currentToken.toLowerCase()));
-		return opts.length > 0
-			? opts.map((o) => ({ value: `${argPrefix}${o.name}`, label: o.name, description: o.description }))
-			: null;
-	}
-
-	if (sub === "mode" && priorArgs.length === 0) {
-		const opts = [
-			{ name: "solo", description: `Work alone unless asked${context.mode === "solo" ? " (current)" : ""}` },
-			{ name: "auto", description: `Delegate when helpful${context.mode === "auto" ? " (current)" : ""}` },
-			{
-				name: "lead",
-				description: `Coordinate parallel slices & reviews${context.mode === "lead" ? " (current)" : ""}`,
-			},
-			{ name: "reset", description: "Clear branch override back to global default" },
-		].filter((o) => o.name.startsWith(currentToken.toLowerCase()));
-		return opts.length > 0
-			? opts.map((o) => ({ value: `${argPrefix}${o.name}`, label: o.name, description: o.description }))
-			: null;
-	}
-
-	if ((sub === "agents" || sub === "details") && priorArgs.length === 0) {
-		return agentCompletions(argPrefix, currentToken, agents, false);
-	}
-
-	if ((sub === "steer" || sub === "stop") && priorArgs.length === 0) {
-		return agentCompletions(
-			argPrefix,
-			currentToken,
-			agents.filter((j) => !j.ready),
-			sub === "steer",
-		);
-	}
-
-	if (sub === "resume" && priorArgs.length === 0) {
-		return agentCompletions(
-			argPrefix,
-			currentToken,
-			agents.filter((j) => j.ready && j.resumable),
-			true,
-		);
-	}
-
-	if ((sub === "reply" || sub === "deny") && priorArgs.length === 0) {
-		const needsInput = agents.filter(
-			(j) => (!j.ready && j.entry.status === "blocked") || (j.ready && Boolean(j.entry.details?.handback?.attention)),
-		);
-		const fallback = agents.filter((j) => j.ready && j.resumable && !needsInput.includes(j));
-		return agentCompletions(argPrefix, currentToken, [...needsInput, ...fallback], sub === "reply");
-	}
-
-	if (["diff", "apply", "preview", "discard", "checkpoint", "compare"].includes(sub) && priorArgs.length === 0) {
-		const wtAgents = agents.filter((j) => {
-			if (sub === "compare") return Boolean(j.entry.candidateGroupId);
-			const state = j.entry.details?.worktree?.state;
-			return state === "ready" || (j.entry.handoff === true && state === "active");
-		});
-		return agentCompletions(argPrefix, currentToken, wtAgents, false);
-	}
-
-	if (
-		(["work", "report", "verify"].includes(sub) && priorArgs.length === 0) ||
-		(sub === "verify" && priorArgs.join(" ") === "--run")
-	) {
-		const workIds = [...new Set(context.jobs.map((j) => j.entry.workId).filter((w): w is string => Boolean(w)))];
-		const matches = workIds
-			.filter((w) => w.toLowerCase().includes(currentToken.toLowerCase()))
-			.map((w) => ({ value: `${argPrefix}${w}`, label: w, description: "workId" }));
-		return matches.length > 0 ? matches : null;
-	}
-
-	if (sub === "handoff" && (currentToken.startsWith("-") || priorArgs.every((a) => a.startsWith("-")))) {
-		const flags = [
-			{ name: "--worktree", description: "Isolate edits in a temporary worktree" },
-			{ name: "--no-fork", description: "Start a fresh session without parent history" },
-			{ name: "--no-split", description: "Skip opening an hc-emacs split window" },
-		].filter((f) => !priorArgs.includes(f.name) && f.name.startsWith(currentToken));
-		if (flags.length > 0 && (currentToken.startsWith("-") || priorArgs.length === 0)) {
-			return flags.map((f) => ({ value: `${argPrefix}${f.name} `, label: f.name, description: f.description }));
-		}
-		return null;
-	}
-
-	if (sub === "best-of" || sub === "compete") {
-		const hasFork = priorArgs.includes("--fork");
-		const nonFlags = priorArgs.filter((t) => t !== "--fork");
-		if (nonFlags.length === 0) {
-			if (!hasFork && currentToken.startsWith("-")) {
-				return "--fork".startsWith(currentToken)
-					? [{ value: `${argPrefix}--fork `, label: "--fork", description: "Fork parent conversation into candidates" }]
-					: null;
-			}
-			const candItems = completeBestOfCandidates(argPrefix, currentToken, context) ?? [];
-			if (!hasFork && currentToken === "") {
-				return [
-					{ value: `${argPrefix}--fork `, label: "--fork", description: "Fork parent conversation into candidates" },
-					...candItems,
-				];
-			}
-			return candItems.length > 0 ? candItems : null;
-		}
-		return null;
-	}
-
-	if (sub === "cleanup") {
-		const flags = [
-			{ name: "--keep", description: "Keep newest N completed terminals", needsVal: true },
-			{ name: "--older-than", description: "Only sweep runs older than e.g. 24h", needsVal: true },
-			{ name: "--dry-run", description: "Preview cleanup without removing terminals", needsVal: false },
-			{ name: "--force", description: "Include unsuccessful finished runs", needsVal: false },
-		].filter((f) => !priorArgs.includes(f.name) && f.name.startsWith(currentToken));
-		return flags.length > 0
-			? flags.map((f) => ({
-					value: `${argPrefix}${f.name}${f.needsVal ? " " : ""}`,
-					label: f.name,
-					description: f.description,
-				}))
-			: null;
-	}
-
-	return null;
-}
+export {
+	buildHeraldCompletions,
+	type CompletionJobInfo,
+	formatHeraldCommandHelp,
+	HERALD_SUBCOMMANDS,
+	type HeraldCompletionContext,
+	type HeraldSubcommandMeta,
+} from "./command-spec.ts";

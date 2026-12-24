@@ -637,12 +637,61 @@ async function createManagerInRepo(repoDir: string, execute: Executor, maxConcur
 		},
 	} as unknown as ExtensionContext;
 	const reopen = async () => {
-		const manager = new HeraldManager(pi, ctx, stateRoot, config, configPath, execute, () => {});
+		const manager = new HeraldManager(
+			pi,
+			ctx,
+			stateRoot,
+			config,
+			configPath,
+			execute,
+			() => {},
+			async () => false,
+		);
 		await manager.selectBranch(ctx);
 		return manager;
 	};
 	return { manager: await reopen(), ctx, notifications, stateRoot, reopen };
 }
+
+test("discard after a partial application does not tell the user to start over, even after reopening", async () => {
+	const repo = await makeTempDir("herald-partial-history-");
+	await initGitRepo(repo);
+	const { manager, ctx, reopen } = await createManagerInRepo(repo, async (launch) => {
+		await writeFile(join(launch.agent.cwd, "label"), "Orders");
+		await writeFile(join(launch.agent.cwd, "notes"), "Draft");
+		return details(launch);
+	});
+	try {
+		await manager.dispatch(
+			[{ name: "labels", task: "edit", workId: "labels", workspace: "worktree", checks: ["test -f label"] }],
+			false,
+			ctx,
+		);
+		const job = manager.lookup("labels");
+		await manager.apply(job, { paths: ["label"] });
+		await manager.discard(job);
+		assert.equal(await readFile(join(repo, "label"), "utf8"), "Orders");
+		await assert.rejects(lstat(join(repo, "notes")), { code: "ENOENT" });
+		const restored = await reopen();
+		try {
+			for (const text of [
+				await restored.work("labels"),
+				await restored.report("labels"),
+				await restored.inspectWork(),
+			]) {
+				assert.ok(text.includes(repo));
+				assert.match(text, /discarded.*partial write recorded/i);
+				assert.match(text, /Manual partial write.*label/i);
+				assert.doesNotMatch(text, /prior partial writes unknown/i);
+				assert.doesNotMatch(text, /start a new writer|changes were discarded|Declare 1 to 32/i);
+			}
+		} finally {
+			await restored.shutdown();
+		}
+	} finally {
+		await manager.shutdown();
+	}
+});
 
 test("HeraldManager runs parallel worktree writers concurrently on same file, diffs, applies winner, and discards loser", async () => {
 	const repoDir = await makeTempDir("herald-mgr-parallel-");
@@ -1368,6 +1417,11 @@ test("candidate cleanup respects separate competitions, ordinary work, and resum
 			assert.deepEqual(restored.siblingReadyWorktrees(ordinary), []);
 			assert.deepEqual(restored.siblingReadyWorktrees(restored.lookup(first.id)), []);
 			await restored.apply(winner, { discardOthers: true });
+			const workView = await restored.work("shared");
+			assert.ok(workView.includes(`Recorded application target: ${repoDir}`));
+			assert.match(workView, /Worktree discarded.*prior partial writes unknown/);
+			assert.match(workView, /Patch ready/);
+			assert.doesNotMatch(workView, /Integrated work: review passed/);
 			assert.equal(sibling.entry.details?.worktree?.state, "discarded");
 			for (const job of [
 				ordinary,

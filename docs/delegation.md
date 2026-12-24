@@ -74,7 +74,7 @@ herald({tasks: [{
 }]})
 ```
 
-List the exact foreground Bash commands you expect the worker to run. Herald includes them in the assignment and observes their results. It does not execute the commands itself. Writable resumes inherit the list unless you supply a replacement. Switching to read-only scope clears the list. Reviews, read-only tasks, and handoffs cannot declare shell checks.
+List the exact foreground Bash commands you expect the worker to run. For ordinary delegation, Herald includes them in the assignment and observes the results. Declaring commands does not authorize Herald to run them. Work can run checks after separate approval. Writable resumes inherit the list unless you supply a replacement. Switching to read-only scope clears the list. Reviews, read-only tasks, and handoffs cannot declare shell checks.
 
 Each command needs an observed zero exit on the same Git content as the final report. A background launch, a missing exit code, an edit after testing, or an unknown revision cannot prove success. An unrelated command such as `git status` cannot replace a test result. A worker's `verification` text is a claim, not an observed check. Use `herald_manage` with `action: "result"` for the recorded commands. Check the actual diff before accepting changes.
 
@@ -87,7 +87,11 @@ The scanner supports a Git checkout or a plain directory with direct child Git r
 3. In a trusted TUI, use `/herald verify --run <workId>`. Read the commands before you approve them. Herald runs each distinct command in Bash in Main's directory. Each has a ten-minute timeout and an 8 MiB output limit. Commands can modify files. Keep other editors and processes idle during verification.
 4. Request a new independent review on the same `workId`. Inspect `/herald verify <workId>` again. Only an independent review that starts after a full pass and covers the same revision can approve that integration.
 
-`--path` selects literal files or directories for a partial check. It does not restrict shell access. Run the same selection to retrieve its result. Use `herald_manage({action:"verify", workId:"pagination"})` to inspect without executing. Use `action:"report"` with the same ID to get Markdown without writing a file. The Work panel shows historical evidence, not a live fingerprint.
+`--path` selects literal files or directories for a partial check. It does not restrict shell access. Run the same selection to retrieve its result. Use `herald_manage({action:"verify", workId:"pagination"})` to inspect without executing. Use `action:"report"` with the same ID to get Markdown without writing a file. The Work list shows history. Opening or refreshing a named goal checks current evidence.
+
+If a later partial check fails or cannot be confirmed, the full assessment flags it for the same writers, commands and checkout. A partial result never replaces a full check. Inspect the command and its scope. A new full check supersedes the warning. A Git index change can also make a pass stale even if no source file changed. Old records without an index observation remain visible but cannot establish a current pass.
+
+Work distinguishes observed worker Bash exits from self-reported verification. For Main and isolated checks, Herald may save one short diagnostic from the first failed command in the session. It labels this as command output, not a verdict. It omits common credential patterns, but it cannot detect every secret. Avoid commands that print private data. Older receipts still show their exit codes.
 
 ### Pass selected context and sequence tasks
 
@@ -124,6 +128,208 @@ herald_manage({action:"apply", agent:"candidate-a", paths:["src/api.ts"], hunks:
 ```
 
 Use exact workspace-relative paths. Select both ends of a rename. Hunk numbers refer to the original frozen diff, starting at 1. Select hunks in one modified UTF-8 text file with no mode change. Select whole files for loose files, additions and binaries. Review the net result before applying. Preview and apply each check the current origin. A preview is not a lock. Partial application does not discard siblings or change the archived patch. Discard remaining patches explicitly after you verify your picks.
+
+### Keep a result after worktree cleanup
+
+Save a revision to inspect a result or give a new worker the same files after the original worktree is gone. Use a checkpoint instead to edit or continue an existing worktree. Ordinary worktree tasks do not automatically save revisions.
+
+This first version supports the Git backend. In a colocated jj repository, `auto` can select jj instead. To use a Git worktree, set [`worktree.backend`](configuration.md) to `"git"` before dispatch. Changing the setting does not convert existing worktrees.
+
+1. In the trusted project TUI at the Git repository root, run `/herald revision save api` before cleanup. You can also specify the exact run ID. The latest run must have finished successfully with a ready Git worktree.
+2. Review the run, directory and trees before confirming. Herald saves the entire Git base and result, including unchanged files and uncommitted work. A private copy can still contain sensitive data. If the files do not match the settled result, Herald refuses the save and leaves the worktree alone.
+3. Copy the returned `v:…` reference. `/herald revision list` lists references for visible runs in this session and project. Resuming the agent does not move earlier references.
+4. `/herald revision diff <ref>` shows the net change from the captured base, not from your current `HEAD`. `/herald revision export <ref>` exports the result. Append `base` to export the starting tree. Each export creates a new editable directory and prints its path. It never writes into your checkout.
+5. `/herald revision release <ref>` asks before deleting the archive. It does not remove exported copies, patches or worktrees. Remove exported copies yourself when you no longer need them.
+
+The base is the Git tree Herald captured for the worktree, not a backup of the original index or raw pre-conversion bytes. Exports contain regular files and executable bits, not Git history, ignored output or installed dependencies. Each tree is limited to 2,048 files and 32 MiB. Links, submodules, multi-repository and jj workspaces, and certain secret-like paths are unsupported. Saving proves that the two trees can be reconstructed. It does not run tests, certify a review or authorize application.
+
+### Check two contributions before applying either
+
+Give the two writers the same `workId`, use Git worktrees and declare the exact checks that should run on the combined code. For example, include a test that calls the API from the web client. Two passing module tests can miss a mismatch between them.
+
+In the trusted TUI, open `/herald work`, select the goal and choose Start joint check. This shortcut needs two independent, current, ready results at the same Git root and at least one declared command. It does not pick a winner from competing versions. Herald verifies that both results share a base before asking for approval.
+
+1. Review which full trees Herald will save or reuse. They include unchanged files and uncommitted work. Read the exact commands, run IDs and tree IDs. The default is Cancel.
+2. Approve once to save any missing inputs, combine them and run each distinct command once in input order. Bash runs in a fresh copy, not a sandbox. It can access other files, credentials and the network. This approval does not authorize a worker, a write-back or checks in Main.
+3. If the inputs conflict, inspect the listed paths. Both inputs remain available. Herald does not publish a combined version or run commands. On the first failed check, Work labels skipped commands `not run`. You can [approve a repair](#repair-one-file-and-recheck) or draft a request. On success, Work offers a review draft. Neither draft is sent automatically.
+
+After an interruption, reopen Work and inspect the saved versions and evidence. Completed saves survive. Herald does not resume commands or reuse the approval. A missing receipt is not a pass. If another Pi instance changed the saved session, reopen the session before proceeding.
+
+You can also run the steps separately. Save both results while they are ready. Replace each placeholder below with the full `v:…` reference printed by Herald.
+
+```text
+/herald revision save api
+/herald revision save web
+/herald revision compose <api-ref> <web-ref>
+/herald revision diff <combined-ref>
+/herald revision verify <combined-ref>
+/herald revision check <combined-ref>
+/herald work orders
+```
+
+`compose` accepts 2 to 16 independent saved runs with the same captured base tree, in the same project and session. They must share a work ID or all be untagged. You cannot combine a run with its own follow-up, two alternatives from one competition, or another composition. Order is part of the result's identity. Git merges inputs sequentially against the common base and can merge independent edits to one file. Conflicts return paths instead of a candidate. The operation never applies or discards any input. Release the composition before releasing its inputs.
+
+`verify` reads the plan and its last recorded result. `check` requires a separate confirmation for each run. It runs each distinct declared command once, in input order, in a new temporary Git checkout. No command is invented if both inputs lack checks. The copy has the combined files and index, not commit history, installed dependencies or ignored build output. A command can still access files outside the copy, the network and local credentials. Inspect the code and commands before approving them.
+
+Work and Report show isolated checks separately from checks run in Main. Passing in the copy does not certify Main or authorize a write. Changed source or index content during verification leaves the result unverified. A recorded start without a final receipt is unconfirmed, even if a previous check passed. Reopening a session does not repeat a command. Use `revision preview`, not the agent patch command, to select a saved result.
+
+### Repair one file and recheck
+
+Use this shortcut in a saved, trusted Pi TUI session when a current combined version fails an isolated check before review. For example, the API may return `nextCursor` while the client still reads `cursor`.
+
+1. Open `/herald work`, select the goal and choose Repair one file & recheck. Select the client file. Herald offers existing files changed by the original writers within their declared scopes. It does not choose the failing side for you.
+2. Read the model, file, exact failed version, worker task and Bash commands. The task includes the failed command and any saved diagnostic. Cancel starts nothing. Approval covers one fresh worker and one run of the original checks, not another repair or a write to Main.
+3. The worker can use `read` on regular files in the private copy, `write` on the chosen path and `herald_report`. It cannot run Bash. The model can see uncommitted work and may incur costs. Its instructions are fixed. Inspect or stop the worker in Agents rather than sending a new instruction.
+4. Herald rejects a change to any other source file, a deletion or a permission change. A stopped, incomplete or unchanged result does not start checks. After a valid change, Herald retains a new version and runs the same commands in order in a fresh copy. The commands are local Bash, not a sandbox. They can access files outside the copy, credentials and the network. A failed command stops the rest.
+5. Compare Before and After in Work. Inspect repair diff shows only the repair. Open the derived version to inspect the full change. Review and write-back still require separate decisions.
+
+This shortcut is available once per pair of producing runs in the session. Approval consumes the attempt even if the worker fails or Pi exits. Reversing the inputs or rebuilding the same pair does not reset it. Reopen Work and inspect the receipts before taking another action. For a larger fix or a different approach, draft a request or start a separate writer with its own approval. Ordinary writers do not get the shortcut's single-file tool restriction.
+
+### Start a writer from a saved revision
+
+If a combined check fails, give the new worker the exact version that failed. Copy its full `v:…` reference from `/herald revision list`. For example, if the API returns `nextCursor` but Web reads `cursor`:
+
+```js
+herald({tasks: [{
+  name: "fix-pagination",
+  base: "<combined-ref>",
+  task: "Read nextCursor in Web. Keep the API unchanged.",
+  scope: {access: "write", paths: ["web"]}
+}]})
+```
+
+`base` accepts a saved run, composition or derived revision visible on this branch in the same project. It creates a new session and a private Git copy, not a copy of the author's conversation. It inherits the work ID and declared checks. Extra checks are appended without duplicates. A worker can run these commands, but its report does not replace an independent check of the new version.
+
+Review the task, model, version and commands in the trusted project TUI before approving. This is a local worker, not a sandbox. It gets the captured files and index, without Git history, worktree setup, linked directories or installed dependencies. The original project is not the write target. If the version is missing, damaged or no longer visible, Herald does not substitute Main or a newer result.
+
+`workspace: "worktree"` is optional. Do not combine `base` with `workspace: "inherit"`, a different work ID, `cwd`, `resume`, `fork`, `fromCheckpoint`, `after`, `candidates`, `handoff` or `split`. For a read-only task use [revision review](#review-a-saved-revision), not just a read scope. The input runs are locked during use. Wait for the worker before running another operation on those inputs.
+
+A successful change returns a new `revision` in the run result. Use that reference below:
+
+```text
+/herald revision diff <new-ref> --step
+/herald revision diff <new-ref>
+/herald revision verify <new-ref>
+/herald revision check <new-ref>
+```
+
+`--step` compares the direct input with the new result, so you see only the Web fix. The default diff compares the original starting tree with the new result, so you see both API and Web. Returning to that starting tree gives an empty net diff. If the worker makes no source change, Herald returns the input reference instead. Neither case certifies delivery.
+
+After a successful capture Herald removes the disposable checkout, including ignored files. It keeps complete source trees, not an index backup or separate staged versions. For a failed, incomplete or interrupted run, inspect the run files and any remaining `source/repo` directory. A published archive with no confirmed run receipt is marked `unconfirmed`: inspect, export or release it, but do not use it as a new base or check target. Release derived versions before their inputs. Start another writer with `base`, not `resume`. Revision workers have no `preview` or `apply` patch.
+
+### Review a saved revision
+
+Use `purpose: "review"` with `base` to review a saved run, composition or derived result. Copy the exact `v:…` reference into the task. A review without `base` still reads the usual project checkout.
+
+```js
+herald({tasks: [{
+  name: "audit-pagination",
+  purpose: "review",
+  base: "<new-ref>",
+  task: "Review API and Web pagination together. Check empty and final pages."
+}]})
+```
+
+Confirm the target and model in the trusted project TUI. Herald starts a fresh read-only session. It does not copy the writer's conversation, inherit shell checks, or approve project-local extensions in the saved files. The review covers the entire change. Omit `checks` and `scope.paths`. A custom profile must allow `read`. The copy is local, not a sandbox.
+
+The reviewer reads the saved result in its working directory, the original files in `../base/` and the net Git diff in `../changes.diff`. A repair to Web alone still shows the earlier API change. If the diff exceeds 4 MiB, Herald refuses to start rather than provide a truncated review. A normal review removes the temporary files and creates no patch or new revision. An interruption can leave a private copy in the run directory.
+
+Use `/herald revision verify <ref>` to see the independent verdict, run ID, findings and available checks. Work and Report keep results for different references separate. A missing or conflicting observation cannot establish a pass. A newer interrupted attempt does not fall back to an older pass. An explicit change request stays visible on that version even after another reviewer passes it. Review the corrected version under its new reference.
+
+You can query this evidence while a review or check is running. An active review is not a pass. A check that has started but has no completion receipt is `unconfirmed`. The archive stays locked against release until the operation finishes.
+
+A pass is the reviewer's judgment about the specified files. It does not prove that the reviewer inspected every line, that tests passed or that Main contains the change. It never authorizes a write.
+
+### Write a saved revision to Main
+
+Main means the project checkout where you run Pi, not a branch named `main`. Use a saved Pi session in the trusted TUI at the original Git repository root. If you just opened Pi, send a message first so the session exists on disk.
+
+```text
+/herald revision verify <ref>
+/herald revision preview <ref> --review
+/herald revision apply <preview>
+/herald revision status <preview>
+/herald verify --run orders
+```
+
+1. Use an exact `v:…` from `revision list`. If the inputs declare checks, run `/herald revision check <ref>` and obtain a pass on this version first. Worker reports do not count. Omit `--review` if you do not require an independent review. An existing review must still pass. Fix a requested change in a new version.
+2. Check the target path, branch, local changes and full diff. A repaired result includes both the original contributions and the repair. Preview does not touch Main. It creates a `p:…` ID and replaces the previous selection in this session for that target. It also keeps the selected archive in use. Use `/herald revision cancel <preview>` to drop the selection.
+3. Pass the `p:…` ID to `revision apply`. Herald shows the complete change again. Approval authorizes only this write. Declining closes the request. A later check, review, different target, changed source, Git index, branch or HEAD can invalidate the preview. Start a new preview rather than retrying the old one. A repeat after delivery returns the original receipt, even if you have since edited the files.
+4. Inspect `/herald work orders` or `/herald report orders`. `applied` records what matched immediately after writing. It does not mean Main passed tests. Run `/herald verify --run orders` separately to approve commands in the current checkout. Substitute your own work ID. You do not need to apply or remove the original input patches first.
+
+The write-back dialog starts on Cancel. Use Up, Down, Page Up, Page Down, Home or End to read the diff. Left selects Cancel, Right selects Approve. Enter confirms the visible selection. Escape cancels. If the terminal is too small to show the controls, resize it before approving.
+
+Approval covers the entire change, not selected files or hunks. It does not make a multi-file write atomic. Existing staged, unstaged and untracked work can be part of the saved starting tree. Current source bytes and executable bits must still match that tree, including files outside the diff. Even a cleanly mergeable later edit stops this path. Herald never resets or stages files. Compare exported trees if Main has moved on. Do not reset your work to make the preview pass.
+
+This path requires a single independent Git checkout with a regular `.git` directory and index. It excludes linked worktrees, sparse or conflicted checkouts, file/directory swaps and unsafe links. The revision limits apply. If the full presentation exceeds 48,000 bytes or 1,900 lines, inspect exported files instead. No truncated preview can authorize a write. The older `/herald apply <agent>` path is separate. It still supports selected paths and hunks. Cancel your pending revision preview before applying a manual patch.
+
+The Lead can also save, compose (2–16 independent saved runs), check, verify, preview and apply revisions from `herald_manage` in the trusted project TUI. `check`, `preview` and `apply` require TUI confirmation; the model cannot authorize local checks or writes. Do not mix these fields with agent selectors, paths or other patch options.
+
+```js
+herald_manage({ action: "save", agent: "api" })
+herald_manage({ action: "compose", revisions: ["<api-ref>", "<web-ref>", "<docs-ref>"] })
+herald_manage({ action: "check", revision: "<combined-ref>" })
+herald_manage({ action: "verify", revision: "<combined-ref>" })
+herald_manage({ action: "preview", revision: "<combined-ref>", requireReview: true })
+herald_manage({ action: "apply", preview: "<preview>" })
+herald_manage({ action: "status", preview: "<preview>" })
+```
+
+### Pre-authorize bounded isolated work
+
+Use `/herald grant` in the trusted project TUI to pre-authorize a bounded autonomous loop for one `workId` without repeated confirmation dialogs:
+
+```text
+/herald grant orders --check "bun test" checks=4 repairs=2 reviews=2 usd=5
+/herald grant status orders
+/herald grant revoke orders
+```
+
+Issuing a grant requires explicit TUI confirmation and records the active allowances in a private SQLite ledger under the Herald storage root. While active on the current branch, matching isolated `check` runs, `base` repair writers, `base` independent reviews and `preview` staging run without prompts until a counter reaches zero, an unapproved command appears, known work spend reaches `usd`, or you revoke the grant. Spent allowances do not revive if you rewind branches with `/tree`. Model tools cannot issue, modify or revoke grants, and final write-back `apply` to Main always asks for interactive confirmation.
+
+### Detached background work and cross-session adoption
+
+Use `/herald detach` in the trusted project TUI to transfer an active grant to an independent `herdr-core` Pi coordinator that outlives the interactive window:
+
+```text
+/herald grant orders --check "bun test" checks=4 repairs=2 reviews=2 usd=5
+/herald detach orders Implement API and web changes, check combined result, and run independent review.
+/herald detach list
+/herald detach status orders
+/herald detach stop orders
+/herald detach adopt orders
+```
+
+Starting detached work requires an active `/herald grant` for that `workId` and explicit TUI confirmation. Herald transfers the remaining check, repair, review, and USD allowances to a fresh coordinator session and revokes the interactive grant so quotas cannot be spent twice in parallel. The coordinator spawns child workers with `outlive_parent: true`, runs isolated `save`, `compose`, `check`, and `base` repair/review steps within its transferred grant, and can never `preview` or `apply` to Main. If the grant is exhausted or an unapproved command appears, the detached action fails cleanly instead of blocking.
+
+In any later interactive Pi session at the same project root, run `/herald detach adopt <workId|d:…>` after the detached coordinator finishes or stops. Herald cryptographically verifies each retained, composed, and derived `.rev` archive in topological order, re-seals them under the adopting session ID, imports the admitted runs and isolated check receipts, and marks the record adopted idempotently. Inspect the adopted result with `/herald work <workId>`, stage a preview with `/herald revision preview <new-ref>`, and confirm `/herald revision apply <preview>` to land changes in Main.
+
+### Peer collaboration channels
+
+Add `peers: ["target-name"]` on tasks sharing a `workId` to open directional worker-to-worker channels without polluting the parent conversation:
+
+```js
+herald({tasks: [
+  {name: "api", workId: "orders", workspace: "worktree", peers: ["web"],
+   task: "Implement cursor pagination and share your changes with web.", checks: ["node pair.mjs"]},
+  {name: "web", workId: "orders", workspace: "worktree", peers: ["api"],
+   task: "Consume the pagination response and verify combined checks.", checks: ["node pair.mjs"]}
+]})
+```
+
+Peer workers receive `herald_send` and `herald_inbox` even under restrictive `tools.allow` rules. Each turn refreshes an unread `[Peer inbox]` notice in the system prompt. Messages are always framed as untrusted peer data, never as user commands or authorization.
+
+Text-only messages (`shareChanges` omitted or `false`) wake a settled target via `resume` when eligible, including mid-run while the sender is still active. Setting `shareChanges: true` on a writable task marks the attachment `pending` until the sender settles with `outcome: "done"`, retains its Git revision (`v:...`), 3-way merges it with the recipient's own changes when both edited files, and launches the recipient on `base: v:...` (or a read-only checkout for `scope: { access: "read" }` verifiers) without interactive prompts. Each recipient is capped at 4 automatic continuations per `workId`. Independent `purpose: "review"` runs, handoffs, competition candidates, self-targets, and untagged tasks cannot use `peers`. Inspect channel history with `/herald peers [workId]`.
+
+### Inspect an interrupted write
+
+Reopen the original session and branch. Use `/herald revision status` to find the request. `not_sent` means the owner exited before it could write. `armed` means the owner may still be writing. `/herald revision cancel <preview>` requests a stop. A stop cannot undo a file already written. Wait for the owner to exit or finish before intervening.
+
+If the result is `uncertain`, do not reapply the patch. Run `/herald revision reconcile <preview>`. Each planned file can match its old state, its new state or neither. For example, API may be new while Web is still old. Even if all bytes match, the missing receipt cannot establish who wrote them. For a manual patch, inspect the selected files and index yourself.
+
+Preserve any external edits. Inspect and, if necessary, repair Main yourself. When you accept the current state, use `/herald revision reconcile <preview> --accept-current`. Confirmation records a separate decision and unblocks the target. It never retries, rolls back, stages files or converts the original operation into a successful delivery.
+
+Keep the local operation journal with your session data. Do not delete it to clear an uncertain result. The coordination applies to Herald operations sharing one storage root. External editors and other tools do not take this lock. Avoid editing Main during write-back.
 
 ### Continue from a checkpoint
 
@@ -225,15 +431,28 @@ A **live** prompt is different. The terminal and its declared scope are still oc
 
 ### Trace a goal across batches
 
-Give one outcome a short `workId` such as `pagination`. A resume inherits that ID automatically.
+Give one outcome a short `workId` such as `pagination`. Add an optional `workGoal` to describe the result in the Work list, assessment and report. Keep it suitable for display. Herald never derives the goal from a private assignment or adds the goal to a worker's prompt. Put each worker's instructions in `task`.
 
-Use `/herald work`, or press `w` in the Agents panel. Each goal shows its status, next step, and recent runs. Untagged and rejected attempts appear separately. `/herald work pagination` or `herald_manage({action: "work", workId: "pagination"})` shows that goal's history, verification evidence, and recorded usage. Neither query launches tasks or acknowledges reports.
+```js
+herald({ tasks: [
+  { name: "api", workId: "pagination", workGoal: "Show the next page of orders without duplicates",
+    workspace: "worktree", task: "Return nextCursor in the orders API.", checks: ["bun test api"] },
+  { name: "web", workId: "pagination", workspace: "worktree",
+    task: "Use nextCursor to fetch the next page.", checks: ["bun test web"] }
+] })
+```
 
-New writing attempts invalidate the previous review. A positive recommendation requires observed checks and a later independent review of the same recorded revision. A missing fingerprint leaves the evidence unconfirmed. The view summarizes recorded runs, not edits outside Herald. Verify the current diff before accepting changes. A work recommendation never applies changes or grants permission to publish.
+Use one line of 1 to 160 Unicode code points after trimming. A named goal can first appear on a later task. Other tasks with that ID on this session branch inherit it, including resumed and revision-based runs. Omit it on follow-ups. A conflicting goal is rejected. Use a new ID for a different outcome. Old work without a goal still shows the ID.
+
+After the runs settle, `herald_manage({action: "work", workId: "pagination"})` gives the Lead the same next step as the panel. When the inputs are clear, it names the exact runs or references. The suggestion does not run commands, dispatch a repair, authorize a write or require a particular workflow.
+
+Open `/herald work` or press `w` in Agents. Press Enter on a named goal to [inspect it and choose an action](commands.md#inspect-a-work-goal). Untagged and rejected attempts appear separately. To print history, use `/herald work --list`. For a current text assessment use `/herald work pagination` or `herald_manage({action: "work", workId: "pagination"})`. Use `workId`, not `agent`, for `work`, `verify` and `report`. These queries do not launch tasks or acknowledge reports.
+
+The named Work view, full Verify and Report use the same assessment. A positive recommendation requires a matching full integration check and a later independent review of the same source revision. Worker checks remain in history. A discarded worktree does not prove that no files or hunks reached the target. When earlier partial writes are unknown, inspect the target diff. A recommendation never applies changes or grants permission to publish.
 
 ### Optional `pi-orchestrator` integration
 
 Herald runs completely standalone without `pi-orchestrator`. When both extensions are loaded in the same Pi session, they cooperate through two zero-dependency seams:
 
-- During `PLANNING`, `pi-orchestrator` allows read-only `herald_manage` actions (including `diff`), `herald_wait`, and read-only `herald` tasks (`scope: { access: "read" }` or `purpose: "review"`, without `resume`, `handoff`, `candidates`, or `workspace: "worktree"`).
+- During `PLANNING`, `pi-orchestrator` allows read-only `herald_manage` actions (including `diff` and `verify`), `herald_wait`, and read-only `herald` tasks (`scope: { access: "read" }` or `purpose: "review"`, without `resume`, `handoff`, `candidates`, or `workspace: "worktree"`). When Herald receives an active planning event it also rejects `base` tasks (including reviews) and mutating revision operations (`save`, `compose`, `check`, `export`, `release`) while allowing read-only `list`, `diff` and `verify`.
 - Herald listens to `orchestrator:state:changed` events. For fresh tasks that do not pin a model (no explicit `model`/`preset` and no profile model), `purpose: "review"` defaults to the active orchestrator `planner` model and regular `execute` tasks default to the `executor` model. Explicit `model`, `preset`, profile models, `model: "inherit"`, and same-provider `fork` safety rules always take precedence.

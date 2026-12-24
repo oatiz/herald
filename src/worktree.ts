@@ -28,6 +28,7 @@ import {
 	tryUnlink,
 	writeJsonAtomic,
 } from "./io.ts";
+import { isSafeRepoPath } from "./safe-path.ts";
 import type { WorkspaceFileChange, WorkspaceLifecycleState, WorkspaceReport, WorktreeConfig } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -1967,6 +1968,7 @@ function parseMergeTreeConflicts(stdout: string): string[] {
 }
 
 interface ApplyOptions {
+	beforeWrite?: (origin: string, files: readonly WorkspaceFileChange[]) => void;
 	keepWorkspace?: boolean;
 	signal?: AbortSignal;
 	dryRun?: boolean;
@@ -1981,13 +1983,7 @@ function applySelection({ paths, hunks, dryRun }: ApplyOptions) {
 		throw new Error("Select one or more distinct changed file paths.");
 	}
 	for (const path of paths) {
-		if (
-			typeof path !== "string" ||
-			!path.trim() ||
-			path.includes("\0") ||
-			/[\\\r\n]/.test(path) ||
-			path.split("/").some((part) => !part || part === "." || part === ".." || /^\.(git|jj)$/i.test(part))
-		) {
+		if (!isSafeRepoPath(path) || !path.trim() || /[\r\n]/.test(path)) {
 			throw new Error(`Unsafe file selection: ${path}. Use exact workspace-relative paths.`);
 		}
 	}
@@ -2306,6 +2302,8 @@ export async function applyAgentWorkspace(
 			if (dryRun) preview.push(patch);
 		}
 		if (dryRun) return;
+
+		if (netFiles.length) options.beforeWrite?.(record.originRoot, netFiles);
 
 		// Phase 2: Commit merged changes to originRoot using pre-checked raw Buffer patches.
 		for (const plan of memberPlans) {

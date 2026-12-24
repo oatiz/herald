@@ -1,8 +1,12 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { workerReports } from "../../src/parent.ts";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { buildHeraldPolicyPrompt, workerReports } from "../../src/parent.ts";
 import { validBatchDetails } from "../../src/protocol.ts";
+import { type BatchEntry, resolveWork } from "../../src/types.ts";
 import { workSummary } from "../../src/work.ts";
 import { fixture, writeSession } from "../fixtures/manager.ts";
 
@@ -170,12 +174,324 @@ test("work summary keeps untagged runs separate and no longer recommends a revie
 		const all = workSummary([loose, initial, review]);
 		assert.ok(all.includes(loose.runId!));
 		assert.doesNotMatch(all, /private topic/);
-		assert.match(all, /human review/i);
+		assert.match(all, /review passed.*\/herald work storage-v2/i);
 		const fix = await dispatch({ task: "change code again", resume: "writer" });
 		const updated = workSummary([loose, initial, review, fix], workId);
-		assert.doesNotMatch(updated, /human review/i);
+		assert.doesNotMatch(updated, /review passed|human review/i);
 		assert.ok(updated.includes(review.runId!));
 		assert.ok(!updated.includes(loose.runId!));
+	} finally {
+		await f.cleanup();
+	}
+});
+
+test("work summary distinguishes observed worker bash checks from self-reported verification", () => {
+	const entry = {
+		workId,
+		task: "implement",
+		status: "completed" as const,
+		name: "coder",
+		runId: randomUUID(),
+		agentId: randomUUID(),
+		checks: ["node qa/service.mjs"],
+		details: {
+			task: "implement",
+			status: "completed" as const,
+			runId: "r1",
+			cwd: "/repo",
+			socket: "",
+			attachCommand: "",
+			provider: "p",
+			model: "m",
+			thinking: "low",
+			outcome: "done" as const,
+			postEditCheck: {
+				edited: true,
+				verified: true,
+				revision: "rev1",
+				results: [{ command: "node qa/service.mjs", exitCode: 0, revision: "rev1" }],
+			},
+			handback: {
+				outcome: "done" as const,
+				summary: "done",
+				verification: ["node qa/service.mjs -> OK"],
+			},
+		},
+	};
+	const report = workSummary([entry], workId);
+	assert.match(report, /worker bash: passed · node qa\/service\.mjs \(exit 0\)/);
+	assert.match(report, /self-reported: node qa\/service\.mjs -> OK/);
+	assert.doesNotMatch(report, / · check: | · reported checks: /);
+});
+
+test("workGoal metadata is validated on restore and rejects missing workId, bad types, length and control/bidi chars", () => {
+	const valid = (fields: object) => validBatchDetails({ tasks: [{ task: "a", status: "completed", ...fields }] });
+	const maxAscii = "a".repeat(160);
+	const maxEmoji = "🚀".repeat(160);
+	assert.ok(valid({ workId }));
+	assert.ok(valid({ workId, workGoal: "Migrate storage to v2" }));
+	assert.ok(valid({ workId, workGoal: maxAscii }));
+	assert.ok(valid({ workId, workGoal: maxEmoji }));
+	assert.ok(!valid({ workGoal: "Orphan goal without workId" }));
+	for (const value of [
+		null,
+		123,
+		{},
+		"",
+		"   ",
+		" padded ",
+		"a".repeat(161),
+		"🚀".repeat(161),
+		"line1\nline2",
+		"line1\rline2",
+		"line1\u2028line2",
+		"line1\u2029line2",
+		"tab\there",
+		"esc\x1b[31mred",
+		"nul\x00byte",
+		"bidi\u202espoof",
+		"bidi\u2066isolate\u2069",
+		"bidi\u061cmark",
+		"bidi\u200elrm",
+	]) {
+		assert.ok(!valid({ workId, workGoal: value }), `expected invalid workGoal: ${JSON.stringify(value)}`);
+	}
+});
+
+test("workGoal trims on admission, survives resume and restore, and rejects conflicts or missing workId", async () => {
+	const f = await fixture(writeSession);
+	try {
+		const { manager: m, ctx } = f;
+		const orphan = (await m.dispatch([{ task: "loose", name: "loose", workGoal: "Needs workId" }], false, ctx))
+			.tasks[0]!;
+		assert.equal(orphan.failureKind, "rejected");
+		assert.match(orphan.error ?? "", /workId/);
+
+		const untagged = (await m.dispatch([{ task: "legacy loose", name: "legacy" }], false, ctx)).tasks[0]!;
+		assert.equal(untagged.status, "completed");
+		const untaggedResume = (
+			await m.dispatch([{ task: "add goal", resume: "legacy", workGoal: "No workId on prior" }], false, ctx)
+		).tasks[0]!;
+		assert.equal(untaggedResume.failureKind, "rejected");
+		assert.match(untaggedResume.error ?? "", /workId/);
+
+		for (const badGoal of [123 as unknown as string, "   ", "a\nb", "a\u202eb", "a".repeat(161)]) {
+			const rejected = (await m.dispatch([{ task: "bad", workId, workGoal: badGoal }], false, ctx)).tasks[0]!;
+			assert.equal(rejected.failureKind, "rejected");
+		}
+
+		const first = (
+			await m.dispatch([{ task: "build", name: "api", workId, workGoal: "  Migrate storage to v2  " }], false, ctx)
+		).tasks[0]!;
+		assert.equal(first.status, "completed");
+		assert.equal(first.workGoal, "Migrate storage to v2");
+
+		const secondWriter = (await m.dispatch([{ task: "ui", name: "ui", workId }], false, ctx)).tasks[0]!;
+		assert.equal(secondWriter.status, "completed");
+		assert.equal(secondWriter.workGoal, "Migrate storage to v2");
+
+		const sameGoal = (
+			await m.dispatch(
+				[{ task: "review", name: "check", purpose: "review", workId, workGoal: "Migrate storage to v2" }],
+				false,
+				ctx,
+			)
+		).tasks[0]!;
+		assert.equal(sameGoal.status, "completed");
+		assert.equal(sameGoal.workGoal, "Migrate storage to v2");
+
+		const conflictWriter = (
+			await m.dispatch([{ task: "rename", name: "other", workId, workGoal: "Silent rename" }], false, ctx)
+		).tasks[0]!;
+		assert.equal(conflictWriter.failureKind, "rejected");
+		assert.match(conflictWriter.error ?? "", /already has workGoal/);
+
+		const conflictResume = (await m.dispatch([{ task: "fix", resume: "api", workGoal: "Silent rename" }], false, ctx))
+			.tasks[0]!;
+		assert.equal(conflictResume.failureKind, "rejected");
+		assert.match(conflictResume.error ?? "", /already has workGoal/);
+
+		const resumed = (await m.dispatch([{ task: "fix", resume: "api" }], false, ctx)).tasks[0]!;
+		assert.equal(resumed.status, "completed");
+		assert.equal(resumed.workGoal, "Migrate storage to v2");
+
+		const reopened = f.open();
+		try {
+			await reopened.selectBranch(ctx);
+			assert.equal(reopened.lookup("api").entry.workGoal, "Migrate storage to v2");
+			const afterRestore = (await reopened.dispatch([{ task: "next", name: "docs", workId }], false, ctx)).tasks[0]!;
+			assert.equal(afterRestore.status, "completed");
+			assert.equal(afterRestore.workGoal, "Migrate storage to v2");
+			const restoredConflict = (
+				await reopened.dispatch([{ task: "bad", workId, workGoal: "Changed after restore" }], false, ctx)
+			).tasks[0]!;
+			assert.equal(restoredConflict.failureKind, "rejected");
+		} finally {
+			await reopened.shutdown();
+		}
+	} finally {
+		await f.cleanup();
+	}
+});
+
+test("legacy goal-less workId accepts a first-time workGoal later and propagates it to subsequent runs", async () => {
+	const f = await fixture(writeSession);
+	try {
+		const { manager: m, ctx } = f;
+		const legacy = (await m.dispatch([{ task: "initial", name: "old-writer", workId }], false, ctx)).tasks[0]!;
+		assert.equal(legacy.status, "completed");
+		assert.equal(legacy.workGoal, undefined);
+
+		const named = (
+			await m.dispatch(
+				[{ task: "follow-up", name: "new-writer", workId, workGoal: "Stabilize storage v2" }],
+				false,
+				ctx,
+			)
+		).tasks[0]!;
+		assert.equal(named.status, "completed");
+		assert.equal(named.workGoal, "Stabilize storage v2");
+
+		const resumedLegacy = (await m.dispatch([{ task: "patch", resume: "old-writer" }], false, ctx)).tasks[0]!;
+		assert.equal(resumedLegacy.status, "completed");
+		assert.equal(resumedLegacy.workGoal, "Stabilize storage v2");
+
+		const baseInherited = resolveWork({ workId }, legacy, [legacy, named]);
+		assert.deepEqual(baseInherited, { workId, workGoal: "Stabilize storage v2" });
+		assert.throws(() => resolveWork({ workGoal: "Other" }, legacy, [legacy, named]), /already has workGoal/);
+		const untaggedPrior: BatchEntry = { task: "x", status: "completed" };
+		assert.throws(() => resolveWork({ workGoal: "No id" }, untaggedPrior), /workId/);
+	} finally {
+		await f.cleanup();
+	}
+});
+
+test("workGoal inherits across admitted tasks in the same batch, ignores rejected entries and stays branch-scoped", async () => {
+	const f = await fixture(writeSession);
+	try {
+		const { manager: m, ctx, session } = f;
+		const rootLeaf = session.getLeafId();
+
+		const batch1 = await m.dispatch(
+			[
+				{
+					name: "rejected-first",
+					workId,
+					workGoal: "Rejected goal",
+					scope: { access: "read" },
+					checks: ["bun test"],
+					task: "invalid read check",
+				},
+				{ name: "api", workId, workGoal: "Ship pagination fixes", task: "update api" },
+				{ name: "ui", workId, task: "update ui" },
+				{ name: "conflict", workId, workGoal: "Different goal", task: "conflict" },
+			],
+			false,
+			ctx,
+		);
+		assert.equal(batch1.tasks[0]?.failureKind, "rejected");
+		assert.equal(batch1.tasks[1]?.status, "completed");
+		assert.equal(batch1.tasks[1]?.workGoal, "Ship pagination fixes");
+		assert.equal(batch1.tasks[2]?.status, "completed");
+		assert.equal(batch1.tasks[2]?.workGoal, "Ship pagination fixes");
+		assert.equal(batch1.tasks[3]?.failureKind, "rejected");
+		assert.match(batch1.tasks[3]?.error ?? "", /already has workGoal/);
+
+		if (rootLeaf) session.branch(rootLeaf);
+		else session.resetLeaf();
+		await m.selectBranch(ctx);
+
+		const sibling = (
+			await m.dispatch([{ name: "sibling", workId, workGoal: "Other branch goal", task: "sibling work" }], false, ctx)
+		).tasks[0]!;
+		assert.equal(sibling.status, "completed");
+		assert.equal(sibling.workGoal, "Other branch goal");
+		const other = await f.manager.work(workId);
+		assert.match(other, /Other branch goal/);
+		assert.doesNotMatch(other, /Rejected goal|Ship pagination fixes/);
+	} finally {
+		await f.cleanup();
+	}
+});
+
+test("workGoal is never copied into worker instructions or extracted from task or reports", async () => {
+	const seen: Array<{ task: string; systemPrompt?: string }> = [];
+	const f = await fixture(async (launch, signal, update) => {
+		seen.push({ task: launch.task, systemPrompt: launch.selection.systemPrompt });
+		const result = await writeSession(launch, signal, update);
+		return { ...result, handback: { outcome: "done", summary: "Model suggested goal" } };
+	});
+	try {
+		const { manager: m, ctx } = f;
+		const explicit = (
+			await m.dispatch(
+				[{ name: "writer", workId, workGoal: "Public display goal", task: "Private assignment details" }],
+				false,
+				ctx,
+			)
+		).tasks[0]!;
+		assert.equal(explicit.workGoal, "Public display goal");
+		for (const view of [await f.manager.work(), await f.manager.work(workId), await f.manager.report(workId)]) {
+			assert.match(view, /Public display goal/);
+			assert.doesNotMatch(view, /Private assignment details/);
+		}
+		assert.equal(seen[0]?.task.includes("Public display goal"), false);
+		assert.equal(seen[0]?.systemPrompt?.includes("Public display goal") ?? false, false);
+
+		const unlabelled = (
+			await m.dispatch([{ name: "plain", workId: "other-work", task: "Never extract this as goal" }], false, ctx)
+		).tasks[0]!;
+		assert.equal(unlabelled.workGoal, undefined);
+		assert.match(buildHeraldPolicyPrompt("lead"), /workGoal/);
+		assert.doesNotMatch(buildHeraldPolicyPrompt("auto"), /workGoal/);
+		assert.doesNotMatch(buildHeraldPolicyPrompt("solo"), /workGoal/);
+	} finally {
+		await f.cleanup();
+	}
+});
+
+test("candidates competition propagates and inherits workGoal across expanded worktree runs", async () => {
+	const f = await fixture(writeSession, 4);
+	try {
+		execFileSync("git", ["init", "-q"], { cwd: f.cwd });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: f.cwd });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: f.cwd });
+		await writeFile(path.join(f.cwd, "app.txt"), "v1\n");
+		execFileSync("git", ["add", "app.txt"], { cwd: f.cwd });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: f.cwd });
+
+		const { manager: m, ctx } = f;
+		const autoComp = await m.dispatch(
+			[
+				{
+					name: "race",
+					task: "solve",
+					workGoal: "Compare storage approaches",
+					candidates: ["offline/mock", "offline/mock"],
+				},
+			],
+			false,
+			ctx,
+		);
+		assert.equal(autoComp.tasks.length, 2);
+		assert.equal(autoComp.tasks[0]?.workId, autoComp.tasks[1]?.workId);
+		assert.equal(autoComp.tasks[0]?.workGoal, "Compare storage approaches");
+		assert.equal(autoComp.tasks[1]?.workGoal, "Compare storage approaches");
+
+		const inheritedComp = await m.dispatch(
+			[
+				{
+					name: "race2",
+					task: "solve again",
+					workId: autoComp.tasks[0]!.workId,
+					candidates: ["offline/mock", "offline/mock"],
+				},
+			],
+			false,
+			ctx,
+		);
+		assert.equal(inheritedComp.tasks[0]?.workGoal, "Compare storage approaches");
+		assert.equal(inheritedComp.tasks[1]?.workGoal, "Compare storage approaches");
 	} finally {
 		await f.cleanup();
 	}

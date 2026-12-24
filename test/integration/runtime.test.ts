@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { CoreClient, type CoreLaunch, coreExecutor, readCoreTarget, recoverCoreExit } from "../../src/core.ts";
 import { recover } from "../../src/storage.ts";
 import type { BatchEntry, RunDetails } from "../../src/types.ts";
+import { fixture } from "../fixtures/manager.ts";
 
 const run = promisify(execFile);
 const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -627,30 +628,38 @@ test(
 );
 
 test(
-	"Pi provider sees Lead only in the parent and shared text once in named, plain and resumed children",
+	"Pi provider sees Lead strategy only in the parent and shared text once in named, plain, resumed and forked children",
 	() =>
 		withCore(async ({ node, home, dir, env }) => {
 			const folder = path.join(dir, "herald");
 			await writeFile(path.join(folder, "shared.md"), "fixture-shared");
 			await writeFile(path.join(folder, "lead.md"), "fixture-lead");
+			await writeFile(path.join(folder, "strategy.md"), "fixture-strategy");
 			await writeFile(
 				path.join(folder, "config.json"),
 				JSON.stringify({
 					mode: "lead",
 					sharedPromptFile: "shared.md",
 					leadPromptFile: "lead.md",
+					strategy: "feature",
+					strategies: {
+						feature: { description: "Coordinate a change", promptFile: "strategy.md" },
+						debug: { description: "Find a fault", prompt: "fixture-unused" },
+					},
 					profiles: { worker: { description: "Worker", systemPrompt: "fixture-role" } },
 				}),
 			);
 			const { tools, stderr } = await runPi(node, home, env, "exercise-prompt-layers");
 			assert.equal(tools.length, 2, stderr + JSON.stringify(tools).slice(-1600));
 			const [named, plain] = tools[0].result.details.tasks;
-			const resumed = tools[1].result.details.tasks[0];
+			const [resumed, branched] = tools[1].result.details.tasks;
 			assert.equal(resumed.agentId, named.agentId);
-			for (const worker of [named, plain, resumed]) {
+			assert.equal(branched.forkedFrom, "parent");
+			for (const worker of [named, plain, resumed, branched]) {
 				assert.equal(worker.details?.outcome, "done", JSON.stringify(worker));
 				assert.deepEqual(JSON.parse(worker.details.handback.summary), {
-					markers: worker === plain ? ["fixture-shared"] : ["fixture-shared", "fixture-role"],
+					parentHistory: false,
+					markers: worker === plain || worker === branched ? ["fixture-shared"] : ["fixture-shared", "fixture-role"],
 					extra: [],
 					protocol: true,
 				});
@@ -767,19 +776,140 @@ test(
 			await run("git", ["init", "-q"], { cwd, env });
 			await writeFile(path.join(cwd, "source"), "ok");
 			const { tools, stderr } = await runPi(node, cwd, env, "exercise-delivery");
-			assert.equal(tools.length, 4, stderr + JSON.stringify(tools).slice(-1400));
+			assert.equal(tools.length, 6, stderr + JSON.stringify(tools).slice(-1400));
 			assert.ok(
-				tools.every((e) => !e.isError),
+				tools.slice(0, 5).every((e) => !e.isError),
 				JSON.stringify(tools.filter((e) => e.isError)),
 			);
 			const [lookup, build] = tools[0].result.details.tasks;
 			assert.equal(lookup.details.handback.summary, "received decision");
 			assert.equal(build.status, "completed");
 			assert.ok(build.details.startedAt >= lookup.details.finishedAt);
-			assert.match(tools[1].result.content[0].text, /Integration: not run/);
 			assert.match(tools[2].result.content[0].text, /# Herald work: delivery/);
-			assert.match(tools[3].result.content[0].text, /Watch: off/);
+			for (const { result } of tools.slice(1, 4)) {
+				assert.match(result.content[0].text, /Integrated work: unverified/);
+				assert.match(result.content[0].text, /Goal: "Prepare the checkout change"/);
+				assert.match(result.content[0].text, /\/herald verify --run delivery/);
+				assert.match(result.content[0].text, /Integration: not run/);
+				assert.equal(result.details?.heraldReads, undefined);
+			}
+			assert.match(tools[3].result.content[0].text, /Work delivery.*2 runs/);
+			assert.match(tools[4].result.content[0].text, /Watch: off/);
+			assert.ok(tools[5].isError);
+			assert.match(tools[5].result.content[0].text, /workId instead of agent/);
 			await assert.rejects(lstat(path.join(cwd, "MUST_NOT_RUN")), { code: "ENOENT" });
 		}),
 	75000,
+);
+
+test(
+	"a real Pi revision worker gets the saved files, not the later checkout or the producer's session",
+	() =>
+		withCore(async ({ node, dir, env, parentTerminalId, socket }) => {
+			const client = new CoreClient({ ...env, HC_TERMINAL_ID: parentTerminalId, HC_TERMINAL_SOCKET: socket });
+			const execute = coreExecutor(path.join(repo, "index.ts"), path.join(dir, "herald/config.json"), client, {
+				invocation: [node, cli, "--offline"],
+				agentDir: dir,
+			});
+			const f = await fixture(execute, 2, {}, {}, true);
+			try {
+				const cwd = path.join(f.cwd, "project");
+				await mkdir(cwd);
+				const git = (...args: string[]) => run("git", args, { cwd, env });
+				await git("init", "-q");
+				await writeFile(path.join(cwd, "sample.txt"), "original");
+				await git("add", ".");
+				await git("-c", "user.name=Herald", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial");
+				f.ctx.cwd = cwd;
+				f.config.worktree = { backend: "git" };
+				assert.ok(f.ctx.model);
+				const ctx = {
+					...f.ctx,
+					mode: "tui" as const,
+					model: { ...f.ctx.model, id: "fixture", provider: "fixture" },
+					ui: { ...f.ctx.ui, confirm: async () => true },
+				};
+				const [source] = (
+					await f.manager.dispatch(
+						[
+							{
+								task: "verify-the-fixture",
+								name: "source",
+								workId: "repair",
+								workspace: "worktree",
+								checks: ["test -f sample.txt"],
+							},
+						],
+						false,
+						ctx,
+					)
+				).tasks;
+				assert.equal(source.status, "completed", source.error ?? "launch");
+				const base = (await f.manager.revision({ action: "save", agent: "source" }, async () => true)).match(
+					/v:[a-f0-9]{24}/,
+				)?.[0];
+				assert.ok(base);
+				await f.manager.discard(f.manager.lookup("source"));
+				await writeFile(path.join(cwd, "sample.txt"), "main changed later");
+				const [next] = (await f.manager.dispatch([{ task: "revise-the-fixture", name: "fix", base }], false, ctx))
+					.tasks;
+				assert.equal(next.status, "completed", next.error ?? "launch");
+				assert.notEqual(source.details?.sessionFile, next.details?.sessionFile);
+				assert.equal(next.details?.handback?.summary, "edited saved input");
+				assert.equal(next.details?.postEditCheck?.results?.[0]?.exitCode, 0);
+				const ref = next.revision;
+				assert.ok(ref && ref !== base);
+				const diff = (step: boolean) => f.manager.revision({ action: "diff", ref, step }, async () => false);
+				assert.match(await diff(false), /-original\n/);
+				assert.match(await diff(true), /-fixture\n/);
+				const [audit] = (
+					await f.manager.dispatch(
+						[{ name: "observer", purpose: "review", base: ref, task: "review-saved-change" }],
+						false,
+						ctx,
+					)
+				).tasks;
+				assert.equal(audit.status, "completed", audit.error ?? "review");
+				assert.notEqual(next.details?.sessionFile, audit.details?.sessionFile);
+				assert.equal(audit.details?.handback?.summary, "reviewed original to revised");
+				assert.ok(audit.details?.reviewRevision);
+				assert.match(
+					await f.manager.revision({ action: "verify", ref }, async () => false),
+					/independent review: pass/i,
+				);
+				const reviewTask = await readFile(path.join(f.manager.lookup("observer").dir, "task.md"), "utf8");
+				assert.ok(reviewTask.includes(ref) && reviewTask.includes("../changes.diff") && reviewTask.includes("../base"));
+				assert.doesNotMatch(reviewTask, /Declared checks|edit files and run tests/);
+				assert.equal(await readFile(path.join(cwd, "sample.txt"), "utf8"), "main changed later");
+				const preview = () => f.manager.writeback({ action: "preview", ref, review: true }, ctx);
+				await assert.rejects(preview(), /does not match/);
+				await writeFile(path.join(cwd, "sample.txt"), "original");
+				await assert.rejects(preview(), /check/i);
+				const check = await f.manager.revision(
+					{
+						action: "check",
+						ref,
+						execute: async (cmd, dir, signal) => {
+							assert.notEqual(dir, cwd);
+							const result = await run("bash", ["-c", cmd], { cwd: dir, env, signal });
+							return { ...result, code: 0, killed: false };
+						},
+					},
+					async () => true,
+				);
+				assert.match(check, /checks passed/);
+				const selected = await preview();
+				const id = selected.match(/p:[a-f0-9]{24}/)?.[0];
+				assert.ok(id, selected);
+				assert.match(selected, /-original\n/);
+				assert.match(selected, /\+revised\n/);
+				assert.match(await f.manager.writeback({ action: "apply", preview: id }, ctx), /applied/);
+				assert.equal(await readFile(path.join(cwd, "sample.txt"), "utf8"), "revised");
+				assert.equal((await git("show", ":sample.txt")).stdout, "original");
+				assert.match(await f.manager.work("repair"), /Integration: not run/);
+			} finally {
+				await f.cleanup();
+			}
+		}),
+	45000,
 );

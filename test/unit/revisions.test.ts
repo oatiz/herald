@@ -78,8 +78,13 @@ test("scopes are literal, cwd-relative and distinct from full proof even when th
 	await mkdir(dir);
 	await writeFile(join(dir, "a[1]"), "one");
 	await writeFile(join(dir, "a1"), "two");
-	const full = await revision(cwd);
-	assert.deepEqual(await inspectRevision(dir), { partial: false, revision: full });
+	const fullResult = await inspectRevision(cwd);
+	assert.equal(fullResult.partial, false);
+	assert.ok(fullResult.revision);
+	assert.ok(fullResult.indexRevision);
+	const full = fullResult.revision;
+	assert.equal(await sourceRevision(cwd), full);
+	assert.deepEqual(await inspectRevision(dir), fullResult);
 	assert.notEqual(await partial(cwd, ["."]), full);
 	const all = await partial(dir, ["a[1]", "a1"]);
 	assert.notEqual(all, full);
@@ -99,6 +104,7 @@ test("an explicit umbrella scope can exclude oversized files but never silently 
 	const result = await inspectRevision(cwd);
 	assert.equal(result.partial, false);
 	assert.equal(result.revision, undefined);
+	assert.equal(result.indexRevision, undefined);
 	assert.ok(result.reason);
 	const base = await partial(cwd, ["a", "notes"]);
 	await writeFile(join(cwd, "notes"), "changed");
@@ -106,6 +112,7 @@ test("an explicit umbrella scope can exclude oversized files but never silently 
 	await rm(join(cwd, "notes"));
 	const missing = await inspectRevision(cwd, ["a", "notes"]);
 	assert.equal(missing.revision, undefined);
+	assert.equal(missing.indexRevision, undefined);
 	assert.ok(missing.reason);
 });
 
@@ -158,6 +165,7 @@ test("unsafe, missing and ignored selections fail closed, including symlink trav
 		const result = await inspectRevision(cwd, paths);
 		assert.equal(result.partial, true);
 		assert.equal(result.revision, undefined, JSON.stringify(paths));
+		assert.equal(result.indexRevision, undefined, JSON.stringify(paths));
 		assert.ok(result.reason);
 	}
 });
@@ -172,6 +180,7 @@ test("aggregate byte limits refuse a full proof before reading an oversized chec
 	const result = await inspectRevision(cwd);
 	assert.equal(result.partial, false);
 	assert.equal(result.revision, undefined);
+	assert.equal(result.indexRevision, undefined);
 	assert.ok(result.reason);
 	await writeFile(join(cwd, "small"), "ok");
 	assert.ok(await partial(cwd, ["small"]));
@@ -183,6 +192,49 @@ test("a broken child checkout invalidates the whole umbrella", async () => {
 	await writeFile(join(cwd, "b/.git"), "gitdir: missing\n");
 	const result = await inspectRevision(cwd);
 	assert.equal(result.revision, undefined);
+	assert.equal(result.indexRevision, undefined);
 	assert.ok(result.reason);
 	assert.equal(result.partial, false);
+});
+
+test("staging changes the index observation, not the source snapshot", async () => {
+	const cwd = await workspace(".");
+	const file = join(cwd, "source");
+	const empty = await inspectRevision(cwd);
+	assert.ok(empty.indexRevision);
+	await writeFile(file, "v1");
+	const initial = await inspectRevision(cwd);
+	assert.equal(initial.indexRevision, empty.indexRevision);
+	execFileSync("git", ["add", "source"], { cwd });
+	const staged = await inspectRevision(cwd);
+	assert.ok(staged.indexRevision);
+	assert.notEqual(staged.indexRevision, initial.indexRevision);
+	assert.equal(staged.revision, initial.revision);
+	await writeFile(file, "v2");
+	const edited = await inspectRevision(cwd);
+	assert.equal(edited.indexRevision, staged.indexRevision);
+	assert.notEqual(edited.revision, staged.revision);
+	execFileSync("git", ["add", "source"], { cwd });
+	const restaged = await inspectRevision(cwd);
+	assert.notEqual(restaged.indexRevision, edited.indexRevision);
+	assert.equal(restaged.revision, edited.revision);
+	await rm(file);
+	const removed = await inspectRevision(cwd);
+	assert.equal(removed.indexRevision, restaged.indexRevision);
+	execFileSync("git", ["add", "-u"], { cwd });
+	assert.deepEqual(await inspectRevision(cwd), empty);
+});
+
+test("index observations separate repositories and respect the selected paths", async () => {
+	const cwd = await workspace("a", "b");
+	for (const name of ["a", "b"]) await writeFile(join(cwd, name, "source"), "same");
+	const full = await inspectRevision(cwd);
+	const a = await inspectRevision(cwd, ["a"]);
+	const b = await inspectRevision(cwd, ["b"]);
+	execFileSync("git", ["add", "source"], { cwd: join(cwd, "a") });
+	const after = await inspectRevision(cwd);
+	assert.equal(after.revision, full.revision);
+	assert.notEqual(after.indexRevision, full.indexRevision);
+	assert.notEqual((await inspectRevision(cwd, ["a"])).indexRevision, a.indexRevision);
+	assert.deepEqual(await inspectRevision(cwd, ["b"]), b);
 });

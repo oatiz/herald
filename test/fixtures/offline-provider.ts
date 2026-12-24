@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
+	getCurrentSystemMessage,
 	getCurrentTools,
 	type ToolCall,
 } from "@earendil-works/pi-ai";
@@ -121,28 +122,36 @@ export default function offline(pi: ExtensionAPI) {
 					];
 				}
 			} else if (!child && history.includes("exercise-prompt-layers")) {
-				const sections = context.messages.findLast((m) => m.role === "system")?.sections;
+				const sections = getCurrentSystemMessage(context.messages)?.sections;
 				const ready =
 					sections?.herald_policy?.includes("Mode: lead.") &&
 					sections.herald_shared?.includes("fixture-shared") &&
 					sections.herald_lead?.includes("fixture-lead") &&
+					sections.herald_strategy?.includes("fixture-strategy") &&
+					!sections.herald_strategy.includes("fixture-unused") &&
 					!sections.herald_role;
 				const batches: ToolCall["arguments"][][] = [
 					[
 						{ name: "named", profile: "worker", task: "layer-probe" },
 						{ name: "plain", task: "layer-probe" },
 					],
-					[{ resume: "named", task: "layer-probe again" }],
+					[
+						{ resume: "named", task: "layer-probe again" },
+						{ name: "branched", fork: true, task: "layer-probe fork" },
+					],
 				];
 				const tasks = batches[turn - 1];
 				content = ready && tasks ? [call("herald", { tasks })] : [{ type: "text", text: "complete" }];
 			} else if (child && history.includes("layer-probe")) {
-				const sections = context.messages.findLast((m) => m.role === "system")?.sections;
+				const sections = getCurrentSystemMessage(context.messages)?.sections;
 				const summary = JSON.stringify({
+					parentHistory: context.messages.some(
+						(m) => m.role === "system" && !!(m.sections?.herald_strategy || m.sections?.herald_lead),
+					),
 					markers: sections?.herald_role?.match(/fixture-\w+/g),
 					protocol: sections?.herald_handback?.includes("herald_report"),
 					extra: Object.keys(sections ?? {}).filter((key) =>
-						["herald_shared", "herald_lead", "herald_policy"].includes(key),
+						["herald_shared", "herald_lead", "herald_policy", "herald_strategy"].includes(key),
 					),
 				});
 				content = [call("herald_report", { outcome: "done", summary })];
@@ -159,6 +168,34 @@ export default function offline(pi: ExtensionAPI) {
 						: turn === 2
 							? [call("herald", { tasks: [{ purpose: "review", workId: "proof", task: "review-the-fixture" }] })]
 							: [{ type: "text", text: "complete" }];
+			} else if (child && history.includes("review-saved-change")) {
+				const path = ["../changes.diff", "../base/sample.txt", "sample.txt"][turn - 1];
+				if (path) content = [call("read", { path })];
+				else {
+					const reads = context.messages.flatMap((m) =>
+						m.role === "toolResult" && m.toolName === "read" && !m.isError ? [JSON.stringify(m.content)] : [],
+					);
+					const ready =
+						reads.length === 3 &&
+						reads[0].includes("-original") &&
+						reads[0].includes("+revised") &&
+						reads[1].includes("original") &&
+						reads[2].includes("revised") &&
+						!tools.some((t) => ["bash", "edit", "write"].includes(t)) &&
+						!history.includes("edit files and run tests");
+					content = [
+						call("herald_report", {
+							outcome: "done",
+							summary: ready ? "reviewed original to revised" : `missing inputs: ${JSON.stringify(reads)}`,
+							review: { verdict: ready ? "pass" : "inconclusive" },
+						}),
+					];
+				}
+			} else if (child && history.includes("revise-the-fixture")) {
+				if (turn === 1)
+					content = [call("bash", { command: 'test "$(cat sample.txt)" = fixture && printf revised > sample.txt' })];
+				else if (turn === 2) content = [call("bash", { command: "test -f sample.txt" })];
+				else content = [call("herald_report", { outcome: "done", summary: "edited saved input" })];
 			} else if (child && history.includes("verify-the-fixture")) {
 				if (turn === 1) content = [call("write", { path: "sample.txt", content: "fixture" })];
 				else if (turn === 2) content = [call("bash", { command: "test -f sample.txt" })];
@@ -316,17 +353,21 @@ export default function offline(pi: ExtensionAPI) {
 									scope: { access: "read" },
 									context: { decisions: ["keep-previous-api"] },
 								},
-								{ name: "build", task: "Prepare change", workId, after: ["look"], checks: ["touch MUST_NOT_RUN"] },
+								{
+									name: "build",
+									task: "Prepare change",
+									workId,
+									workGoal: "Prepare the checkout change",
+									after: ["look"],
+									checks: ["touch MUST_NOT_RUN"],
+								},
 							],
 						}),
 					];
 				else if (turn <= 4)
-					content = [
-						call(
-							"herald_manage",
-							turn === 4 ? { action: "watch" } : { action: turn === 2 ? "verify" : "report", workId },
-						),
-					];
+					content = [call("herald_manage", { action: ["verify", "report", "work"][turn - 2], workId })];
+				else if (turn === 5) content = [call("herald_manage", { action: "watch" })];
+				else if (turn === 6) content = [call("herald_manage", { action: "work", agent: "build" })];
 				else content = [{ type: "text", text: "complete" }];
 			} else if (child && turn === 1 && history.includes("keep-previous-api")) {
 				content = [call("herald_report", { outcome: "done", summary: "received decision" })];

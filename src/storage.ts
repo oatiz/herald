@@ -206,6 +206,7 @@ export function extractForkEntries(branch: readonly SessionEntry[]): SessionEntr
 			delete sections.herald_lead;
 			delete sections.herald_strategy;
 			delete sections.herald_shared;
+			delete sections.herald_contract;
 			delete sections.herald_detached;
 		}
 		if (cloned.type === "compaction") {

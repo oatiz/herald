@@ -14,14 +14,15 @@ import {
 } from "./io.ts";
 import { isValidScope } from "./scope.ts";
 import {
+	type ArtifactRecord,
 	type Attention,
 	type BatchDetails,
 	type ChildFailureKind,
 	type Handback,
 	handbackOutcome,
+	LEGACY_OR_SNAP_REF,
 	type ModelTrace,
 	type PostEditCheck,
-	REVISION_REF,
 	type Review,
 	RUN_STATUS_SET,
 	type RunDetails,
@@ -214,7 +215,7 @@ export function validBatchEntry(entry: unknown): boolean {
 		validWork(entry) &&
 		(entry.base === undefined ||
 			(typeof entry.base === "string" &&
-				REVISION_REF.test(entry.base) &&
+				LEGACY_OR_SNAP_REF.test(entry.base) &&
 				entry.workspaceMode === "worktree" &&
 				isNonBlankString(entry.originCwd))) &&
 		(entry.approvedRepair === undefined ||
@@ -239,7 +240,7 @@ export function validBatchEntry(entry: unknown): boolean {
 			(entry.base !== undefined &&
 				entry.purpose !== "review" &&
 				typeof entry.revision === "string" &&
-				REVISION_REF.test(entry.revision) &&
+				LEGACY_OR_SNAP_REF.test(entry.revision) &&
 				entry.status === "completed")) &&
 		isOptionalNonBlankString(entry.originCwd) &&
 		(entry.candidateGroupId === undefined ||
@@ -614,6 +615,9 @@ export interface ChildResult extends ModelTrace {
 	postEditCheck?: PostEditCheck;
 	reviewRevision?: string;
 	reviewHead?: string;
+	startedToolCalls?: number;
+	reportPath?: string;
+	artifactRecords?: ArtifactRecord[];
 	finishedAt: number;
 }
 
@@ -633,6 +637,8 @@ function enforceTruncationInvariant(result: ChildResult): ChildResult {
 
 const POST_EDIT_CHECK_KEYS = new Set(["edited", "verified", "command", "exitCode", "results", "revision"]);
 const CHECK_KEYS = new Set(["command", "exitCode", "revision"]);
+const ARTIFACT_RECORD_KEYS = new Set(["name", "path", "bytes", "lines", "binary", "sha256"]);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SESSION_METRICS_KEYS = new Set([
 	"compactions",
 	"sessionCompactions",
@@ -645,6 +651,23 @@ const SESSION_METRICS_KEYS = new Set([
 
 function isNonNegativeInt(value: unknown): boolean {
 	return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isValidArtifactRecord(value: unknown): value is ArtifactRecord {
+	if (!isPlainRecord(value) || !hasOnlyKeys(value, ARTIFACT_RECORD_KEYS)) return false;
+	return (
+		isNonBlankString(value.name) &&
+		isNonBlankString(value.path) &&
+		isNonNegativeInt(value.bytes) &&
+		(value.lines === undefined || isNonNegativeInt(value.lines)) &&
+		(value.binary === undefined || typeof value.binary === "boolean") &&
+		typeof value.sha256 === "string" &&
+		SHA256_HEX_RE.test(value.sha256)
+	);
+}
+
+function isValidArtifactRecords(value: unknown): value is ArtifactRecord[] | undefined {
+	return value === undefined || (Array.isArray(value) && value.every(isValidArtifactRecord));
 }
 
 function isOptionalNonNegativeFinite(value: unknown): boolean {
@@ -708,6 +731,9 @@ export async function readChildResult(filePath: string): Promise<ChildResult | u
 		!isValidPostEditCheck(result.postEditCheck) ||
 		!isOptionalNonBlankString(result.reviewRevision) ||
 		!isOptionalNonBlankString(result.reviewHead) ||
+		(result.startedToolCalls !== undefined && !isNonNegativeInt(result.startedToolCalls)) ||
+		!isOptionalNonBlankString(result.reportPath) ||
+		!isValidArtifactRecords(result.artifactRecords) ||
 		!isValidSessionMetrics(result.metrics) ||
 		typeof result.output !== "string" ||
 		!Number.isFinite(result.finishedAt)
@@ -764,6 +790,9 @@ export function applyReport(
 		postEditCheck: report.postEditCheck ?? details.postEditCheck,
 		reviewRevision: succeeded ? report.reviewRevision : undefined,
 		...(succeeded && report.reviewHead !== undefined && { reviewHead: report.reviewHead }),
+		...(report.startedToolCalls !== undefined && { startedToolCalls: report.startedToolCalls }),
+		...(report.reportPath !== undefined && { reportPath: report.reportPath }),
+		...(report.artifactRecords !== undefined && { artifactRecords: report.artifactRecords }),
 		finishedAt: report.finishedAt,
 		prompt: undefined,
 	};

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { isNonBlankString, isNonNegInt, isPlainRecord } from "./io.ts";
 import { SqliteLedger } from "./sqlite-ledger.ts";
-import { REVISION_REF, sanitizeInline, textPrefix, validWork } from "./types.ts";
+import { LEGACY_OR_SNAP_REF, sanitizeInline, textPrefix, validWork } from "./types.ts";
 
 export const PEER_MESSAGE_REF = /^m:[a-f0-9]{24}$/;
 export const MAX_PEER_TARGETS = 16;
@@ -160,7 +160,10 @@ function decodeMessageRow(row: unknown): PeerMessage {
 		!isValidPeerAgentName(row.to_name) ||
 		typeof row.body !== "string" ||
 		(row.attach_latest_revision !== 0 && row.attach_latest_revision !== 1) ||
-		!(row.revision_ref === null || (typeof row.revision_ref === "string" && REVISION_REF.test(row.revision_ref))) ||
+		!(
+			row.revision_ref === null ||
+			(typeof row.revision_ref === "string" && LEGACY_OR_SNAP_REF.test(row.revision_ref))
+		) ||
 		!(row.consumed_by_run_id === null || isNonBlankString(row.consumed_by_run_id)) ||
 		!isNonNegInt(row.created_at)
 	) {
@@ -278,7 +281,7 @@ export class PeerJournal {
 
 	resolveRunAttachments(runId: string, revisionRef?: string): number {
 		if (!this.ledger.exists() || !isNonBlankString(runId)) return 0;
-		const validRef = revisionRef !== undefined && REVISION_REF.test(revisionRef) ? revisionRef : undefined;
+		const validRef = revisionRef !== undefined && LEGACY_OR_SNAP_REF.test(revisionRef) ? revisionRef : undefined;
 		return this.ledger.write((ctx) => {
 			const result = validRef
 				? ctx

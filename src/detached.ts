@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { dirname, join } from "node:path";
 import { isNonBlankString, isNonNegInt, isPlainRecord } from "./io.ts";
 import { SqliteLedger } from "./sqlite-ledger.ts";
-import { REVISION_REF, sanitizeInline, uuid, validWork } from "./types.ts";
+import { LEGACY_OR_SNAP_REF, sanitizeInline, uuid, validWork } from "./types.ts";
 
 export const DETACHED_REF = /^d:[a-f0-9]{24}$/;
 export const DETACHED_USAGE =
@@ -134,7 +134,7 @@ function decodeDetachedRow(row: unknown): DetachedWorkRecord {
 		!isNonBlankString(row.task) ||
 		!(
 			row.latest_revision === null ||
-			(typeof row.latest_revision === "string" && REVISION_REF.test(row.latest_revision))
+			(typeof row.latest_revision === "string" && LEGACY_OR_SNAP_REF.test(row.latest_revision))
 		) ||
 		!(row.summary === null || typeof row.summary === "string") ||
 		typeof row.adopted_by !== "string" ||
@@ -307,7 +307,7 @@ export class DetachedJournal {
 		summary?: string,
 	): DetachedWorkRecord | undefined {
 		if (!DETACHED_REF.test(id) || !this.ledger.exists()) return undefined;
-		if (latestRevision !== undefined && !REVISION_REF.test(latestRevision)) {
+		if (latestRevision !== undefined && !LEGACY_OR_SNAP_REF.test(latestRevision)) {
 			throw new Error("Invalid latest revision reference.");
 		}
 		return this.ledger.write((ctx) => {

@@ -36,6 +36,7 @@ import {
 	measurePrefix,
 	type RunDetails,
 	sanitizeInline,
+	type TaskAuthority,
 	type TaskPurpose,
 	type TaskScope,
 	UnconfirmedExit,
@@ -100,6 +101,9 @@ export interface CoreLaunch {
 	checks?: string[];
 	purpose?: TaskPurpose;
 	scope?: TaskScope;
+	authority?: TaskAuthority;
+	stagedOutputsDir?: string;
+	contractFile?: string;
 	workspace?: Workspace;
 	isolated?: boolean;
 	reviewTarget?: string;
@@ -459,6 +463,15 @@ function buildChildEnvironment(
 	if (selection.codemodeOnly) {
 		env.PI_HERALD_CODEMODE_ONLY = selection.codemodeOnly === "lookup" ? "lookup" : "1";
 	}
+	if (launch.authority !== undefined) {
+		env.PI_HERALD_AUTHORITY = launch.authority;
+	}
+	if (launch.stagedOutputsDir !== undefined) {
+		env.PI_HERALD_STAGED_OUTPUTS_DIR = launch.stagedOutputsDir;
+	}
+	if (launch.contractFile !== undefined) {
+		env.PI_HERALD_CONTRACT_FILE = launch.contractFile;
+	}
 	return env;
 }
 
@@ -488,7 +501,12 @@ function buildTerminalRunParams(
 	if (launch.handoff) {
 		if (systemPromptFile) cliFlags.push(["--append-system-prompt", systemPromptFile]);
 	} else {
-		const excludeList = selection.excludedTools?.length ? selection.excludedTools.join(",") : CHILD_EXCLUDED_TOOLS;
+		const baseExcludes = selection.excludedTools?.length ? selection.excludedTools : CHILD_EXCLUDED_TOOLS.split(",");
+		const excludeList = (
+			launch.authority === "read" || launch.authority === "artifact"
+				? [...new Set([...baseExcludes, "write", "edit", "bash"])]
+				: baseExcludes
+		).join(",");
 		cliFlags.push(
 			["--exclude-tools", excludeList],
 			["--no-themes"],

@@ -1,10 +1,19 @@
 import { readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+	ARTIFACT_MODES,
+	type ArtifactMode,
+	collectStagedArtifacts,
+	HANDBACK_ARTIFACT_TOOL_NAME,
+	stageChildArtifact,
+	writeRunReportMarkdown,
+} from "./artifacts.ts";
 import { CheckTracker, gitHeadIdentity, sourceRevision } from "./checks.ts";
 import {
+	CHILD_STRIPPED_SECTIONS,
 	type CodemodeOnlyMode,
 	computeCodemodeOnlyHiddenTools,
 	hasChildStrippedSections,
@@ -21,7 +30,7 @@ import {
 	toolRules,
 	validateChoice,
 } from "./config.ts";
-import { CoalescedWriter, errorMessage, writeJsonAtomic } from "./io.ts";
+import { CoalescedWriter, errorMessage, readOptional, writeJsonAtomic } from "./io.ts";
 import {
 	MAX_PEER_MESSAGE_CHARS,
 	PEER_INBOX_TOOL_NAME,
@@ -50,6 +59,7 @@ import { validateRepairPath } from "./repair.ts";
 import { createChildSteering } from "./steering.ts";
 import { createTranscriptWriter, gone } from "./storage.ts";
 import {
+	type ArtifactRecord,
 	type ChildFailureKind,
 	checkSummary,
 	type Handback,
@@ -57,7 +67,9 @@ import {
 	messageText,
 	type PostEditCheck,
 	type SessionMetrics,
+	TASK_AUTHORITY_SET,
 	type TaskActivityStep,
+	type TaskAuthority,
 	type TaskOutcome,
 	type TaskPurpose,
 	type TaskUsage,
@@ -87,6 +99,7 @@ export function registerHeraldToolPolicy(
 	serializedTools: string,
 	repairPath?: string,
 	hasPeers = false,
+	authority?: TaskAuthority,
 ): void {
 	let repairRoot: string | undefined;
 	let rules: ReturnType<typeof toolRules> = [];
@@ -115,6 +128,14 @@ export function registerHeraldToolPolicy(
 		if (tool.exposure === "hidden") return false;
 		if (tool.name === HANDBACK_TOOL_NAME) return true;
 		if (
+			(authority === "artifact" || authority === "read" || authority === "verify" || authority === "write") &&
+			repairPath === undefined &&
+			!tool.namespace &&
+			tool.name === HANDBACK_ARTIFACT_TOOL_NAME
+		) {
+			return true;
+		}
+		if (
 			hasPeers &&
 			repairPath === undefined &&
 			!tool.namespace &&
@@ -127,6 +148,12 @@ export function registerHeraldToolPolicy(
 
 	const isPermitted = (tool: PolicyTool): boolean => {
 		if (configError) return false;
+		if (
+			(authority === "read" || authority === "artifact") &&
+			(tool.name === "write" || tool.name === "edit" || tool.name === "bash")
+		) {
+			return false;
+		}
 		if (isAlwaysPermitted(tool)) return true;
 		if (repairPath !== undefined)
 			return (
@@ -466,12 +493,20 @@ const MAX_RECENT_STEPS = 4;
 
 class ActivityStepTracker {
 	private readonly steps: Array<TaskActivityStep & { callId?: string }> = [];
+	private startedCount = 0;
 
 	get hasSteps(): boolean {
 		return this.steps.length > 0;
 	}
 
+	get startedToolCalls(): number {
+		return this.startedCount;
+	}
+
 	recordStart(callId: string, toolName: string, target?: string): void {
+		if (toolName !== HANDBACK_TOOL_NAME) {
+			this.startedCount++;
+		}
 		this.steps.push({
 			callId,
 			tool: toolName,
@@ -539,6 +574,8 @@ function buildFinalChildResult(params: {
 	usage: TaskUsage | undefined;
 	metrics: SessionMetrics;
 	recentSteps: TaskActivityStep[] | undefined;
+	startedToolCalls: number;
+	artifactRecords?: ArtifactRecord[];
 	postEditCheck?: PostEditCheck;
 	fallbackError?: string;
 }): ChildResult {
@@ -552,6 +589,8 @@ function buildFinalChildResult(params: {
 		usage,
 		metrics,
 		recentSteps,
+		startedToolCalls,
+		artifactRecords,
 		postEditCheck,
 		fallbackError,
 	} = params;
@@ -604,6 +643,8 @@ function buildFinalChildResult(params: {
 		usage,
 		metrics,
 		recentSteps,
+		startedToolCalls,
+		...(artifactRecords?.length ? { artifactRecords } : {}),
 		...(postEditCheck && { postEditCheck }),
 		finishedAt: Date.now(),
 	};
@@ -623,11 +664,31 @@ export function registerChildReporter(
 		reviewSnapshotRevision?: string;
 		reviewSnapshotHead?: string;
 		codemodeOnly?: CodemodeOnlyMode | boolean;
+		authority?: TaskAuthority;
+		stagedOutputsDir?: string;
+		contractText?: string;
+		contractFile?: string;
 	} = {},
 ): void {
 	const runDir = path.dirname(resultPath);
 	const previewPath = path.join(runDir, "preview.json");
 	const instructions = childHandbackInstructions(launch.purpose, launch.forked === true);
+	const rawAuthority = launch.authority ?? process.env.PI_HERALD_AUTHORITY;
+	const authority: TaskAuthority | undefined =
+		rawAuthority && TASK_AUTHORITY_SET.has(rawAuthority) ? (rawAuthority as TaskAuthority) : undefined;
+	const stagedDir =
+		launch.stagedOutputsDir || process.env.PI_HERALD_STAGED_OUTPUTS_DIR || path.join(runDir, "artifacts");
+	let contractText: string | undefined =
+		launch.contractText?.trim() || process.env.PI_HERALD_CONTRACT_TEXT?.trim() || undefined;
+	const contractFile = launch.contractFile || process.env.PI_HERALD_CONTRACT_FILE || undefined;
+	const resolveContractText = async (): Promise<string | undefined> => {
+		if (contractText !== undefined) return contractText;
+		if (!contractFile) return undefined;
+		const loaded = await readOptional(contractFile);
+		const trimmed = loaded?.trim();
+		contractText = trimmed || undefined;
+		return contractText;
+	};
 
 	const steering = launch.approvedRepair ? undefined : createChildSteering(pi, runDir);
 	const transcript = createTranscriptWriter(runDir);
@@ -702,12 +763,37 @@ export function registerChildReporter(
 		return previewWriter.schedule();
 	};
 
+	if (authority === "artifact" || authority === "read") {
+		pi.on("tool_call", ({ toolName, input }) => {
+			if (toolName === "write" || toolName === "edit" || toolName === "bash") {
+				return {
+					block: true as const,
+					reason: `Tool ${toolName} is blocked under authority "${authority}".`,
+				};
+			}
+			if (
+				authority === "read" &&
+				toolName === HANDBACK_ARTIFACT_TOOL_NAME &&
+				typeof input === "object" &&
+				input !== null &&
+				(input as { mode?: unknown }).mode === "copy"
+			) {
+				return {
+					block: true as const,
+					reason: `herald_artifact copy mode is blocked under authority "read" (only private text scratchpads are permitted).`,
+				};
+			}
+			return undefined;
+		});
+	}
+
 	if (typeof pi.registerTool === "function") {
 		const codemodeMode: CodemodeOnlyMode | undefined =
 			launch.codemodeOnly === true || launch.codemodeOnly === "lookup" ? launch.codemodeOnly : undefined;
 		const directInCodemodeOnly = new Set<string>([
 			"codemode",
 			HANDBACK_TOOL_NAME,
+			HANDBACK_ARTIFACT_TOOL_NAME,
 			"load_skill",
 			"smart_tools",
 			...(peerConfig ? [PEER_SEND_TOOL_NAME, PEER_INBOX_TOOL_NAME] : []),
@@ -787,6 +873,53 @@ export function registerChildReporter(
 				};
 			},
 		});
+
+		if (!launch.approvedRepair) {
+			pi.registerTool({
+				name: HANDBACK_ARTIFACT_TOOL_NAME,
+				label: "Herald Artifact",
+				description:
+					"Stage an output artifact inside this run's private staging directory (supports UTF-8 overwrite, streaming append, or binary/text copy from the workspace).",
+				parameters: Type.Object(
+					{
+						path: Type.String({
+							pattern: "\\S",
+							description: "Safe relative output path inside the run staging directory.",
+						}),
+						content: Type.Optional(Type.String({ description: "UTF-8 text content for overwrite or append mode." })),
+						sourcePath: Type.Optional(
+							Type.String({
+								pattern: "\\S",
+								description: "Regular file path inside the workspace to copy in copy mode.",
+							}),
+						),
+						mode: Type.Optional(Type.Unsafe<ArtifactMode>(StringEnum(ARTIFACT_MODES))),
+					},
+					{ additionalProperties: false },
+				),
+				async execute(_id, params, _signal, _onUpdate, toolCtx) {
+					const currentCtx = toolCtx ?? activeCtx;
+					const record = await stageChildArtifact({
+						stagedDir,
+						relPath: params.path,
+						content: params.content,
+						sourcePath: params.sourcePath,
+						allowSourceRoot: currentCtx?.cwd ?? process.cwd(),
+						mode: params.mode,
+					});
+					const kindDetail = record.binary ? "binary" : `${record.lines ?? 0} lines`;
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Staged artifact ${record.name} (${record.bytes} bytes, ${kindDetail}, sha256:${record.sha256.slice(0, 12)}).`,
+							},
+						],
+						details: record,
+					};
+				},
+			});
+		}
 
 		if (peerConfig && peerJournal) {
 			pi.registerTool({
@@ -911,12 +1044,14 @@ export function registerChildReporter(
 		steering?.start(ctx);
 	});
 
-	pi.on("before_agent_start", (event, ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		activeCtx = ctx;
 		refreshUnreadNotice();
+		const activeContract = await resolveContractText();
 		if (event?.systemPromptOptions?.sections) {
 			pruneChildSystemSections(event.systemPromptOptions.sections);
 			event.systemPromptOptions.sections.herald_handback = instructions;
+			if (activeContract) event.systemPromptOptions.sections.herald_contract = activeContract;
 			const peerSection = formatPeerSection();
 			if (peerSection) event.systemPromptOptions.sections.herald_peers = peerSection;
 		}
@@ -950,11 +1085,19 @@ export function registerChildReporter(
 			? mergeHiddenCodemodeSection(systemMessage.sections?.codemode as string | null | undefined, hiddenCodemodeBlock)
 			: undefined;
 		const needsCodemodeUpdate = mergedCodemode !== undefined && mergedCodemode !== systemMessage.sections?.codemode;
-		if (!needsFreshReport && !peerSection && !needsCodemodeUpdate && !hasChildStrippedSections(systemMessage.sections))
+		const needsContractUpdate = contractText !== undefined && systemMessage.sections?.herald_contract !== contractText;
+		const hasDisallowedSections =
+			contractText !== undefined
+				? CHILD_STRIPPED_SECTIONS.some(
+						(key) => key !== "herald_contract" && Object.hasOwn(systemMessage.sections ?? {}, key),
+					)
+				: hasChildStrippedSections(systemMessage.sections);
+		if (!needsFreshReport && !peerSection && !needsCodemodeUpdate && !needsContractUpdate && !hasDisallowedSections)
 			return;
 		const nextSections = { ...systemMessage.sections };
 		pruneChildSystemSections(nextSections);
 		if (needsFreshReport) nextSections.herald_handback = `${FRESH_REPORT_INSTRUCTIONS} ${instructions}`;
+		if (contractText !== undefined) nextSections.herald_contract = contractText;
 		if (peerSection) nextSections.herald_peers = peerSection;
 		if (needsCodemodeUpdate) nextSections.codemode = mergedCodemode;
 		systemMessage.sections = nextSections;
@@ -1023,6 +1166,7 @@ export function registerChildReporter(
 				entry.type === "message" && entry.message.role === "assistant",
 		)?.message;
 
+		const artifactRecords = await collectStagedArtifacts(stagedDir).catch(() => [] as ArtifactRecord[]);
 		const result = buildFinalChildResult({
 			pi,
 			ctx,
@@ -1033,6 +1177,8 @@ export function registerChildReporter(
 			usage: usageTracker.collect(entries, historyBoundary, settled),
 			metrics: metricsTracker.collect(ctx, entries, branch, historyBoundary, branchBoundary),
 			recentSteps: stepTracker.snapshot(),
+			startedToolCalls: stepTracker.startedToolCalls,
+			artifactRecords,
 			postEditCheck: await checks.finish(ctx.cwd),
 			fallbackError,
 		});
@@ -1060,6 +1206,16 @@ export function registerChildReporter(
 				if (result.handback) result.handback.outcome = "unknown";
 			}
 		}
+		const reportPath = await writeRunReportMarkdown(runDir, {
+			runId: path.basename(runDir),
+			status: result.status,
+			outcome: result.outcome,
+			handback: result.handback,
+			output: result.output,
+			review: result.handback?.review,
+			artifacts: artifactRecords,
+		}).catch(() => undefined);
+		if (reportPath) result.reportPath = reportPath;
 		await writeChildResult(resultPath, result).catch(() => {});
 	};
 
@@ -1124,7 +1280,12 @@ export async function registerChild(pi: ExtensionAPI): Promise<void> {
 	}
 
 	const rolePromptPath = process.env.PI_HERALD_SYSTEM_PROMPT_FILE;
+	const contractFilePath = process.env.PI_HERALD_CONTRACT_FILE;
+	const rawAuthority = process.env.PI_HERALD_AUTHORITY;
+	const authority: TaskAuthority | undefined =
+		rawAuthority && TASK_AUTHORITY_SET.has(rawAuthority) ? (rawAuthority as TaskAuthority) : undefined;
 	let rolePrompt: string | undefined;
+	let contractText: string | undefined = process.env.PI_HERALD_CONTRACT_TEXT?.trim() || undefined;
 	let checks: string[] | undefined;
 	let peerConfig: PeerChildConfig | undefined;
 	let launchError: string | undefined;
@@ -1132,6 +1293,10 @@ export async function registerChild(pi: ExtensionAPI): Promise<void> {
 
 	try {
 		if (rolePromptPath) rolePrompt = await readFile(rolePromptPath, "utf8");
+		if (!contractText && contractFilePath) {
+			const rawContract = await readFile(contractFilePath, "utf8");
+			contractText = rawContract.trim() || undefined;
+		}
 		const rawChecks: unknown = JSON.parse(process.env.PI_HERALD_CHECKS ?? "[]");
 		if (!Array.isArray(rawChecks) || !rawChecks.every((item) => typeof item === "string" && item.trim())) {
 			throw new Error("Invalid declared checks");
@@ -1154,6 +1319,9 @@ export async function registerChild(pi: ExtensionAPI): Promise<void> {
 		peerConfig,
 		reviewSnapshotRevision: process.env.PI_HERALD_REVIEW_SNAPSHOT_REVISION || undefined,
 		reviewSnapshotHead: process.env.PI_HERALD_REVIEW_SNAPSHOT_HEAD || undefined,
+		authority,
+		stagedOutputsDir: process.env.PI_HERALD_STAGED_OUTPUTS_DIR || undefined,
+		contractText,
 		codemodeOnly:
 			process.env.PI_HERALD_CODEMODE_ONLY === "lookup"
 				? "lookup"
@@ -1179,6 +1347,7 @@ export async function registerChild(pi: ExtensionAPI): Promise<void> {
 			process.env.PI_HERALD_ALLOWED_TOOLS,
 			undefined,
 			Boolean(peerConfig && purpose !== "review"),
+			authority,
 		);
 	}
 }

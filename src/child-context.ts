@@ -4,6 +4,7 @@ export const CHILD_STRIPPED_SECTIONS = [
 	"herald_policy",
 	"herald_strategy",
 	"herald_detached",
+	"herald_contract",
 ] as const;
 
 export function hasChildStrippedSections(sections?: Record<string, unknown>): boolean {

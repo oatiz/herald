@@ -46,6 +46,7 @@ const DEFAULT_COPY_FILES = [
 	"mise.local.toml",
 	".dev.vars",
 ] as const;
+const DEFAULT_AUTO_SYMLINK_DIRS = ["node_modules", ".venv"] as const;
 
 const MAX_COPY_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_LOOSE_FILES = 200;
@@ -1148,8 +1149,10 @@ async function applyMemberSymlinkDirs(
 	symlinkedPaths: string[],
 	signal?: AbortSignal,
 ): Promise<boolean> {
-	const dirs = config?.symlinkDirs;
-	if (!dirs || dirs.length === 0) return false;
+	const explicitDirs = config?.symlinkDirs;
+	const implicit = explicitDirs === undefined;
+	const dirs: readonly string[] = explicitDirs ?? DEFAULT_AUTO_SYMLINK_DIRS;
+	if (dirs.length === 0) return false;
 
 	let addedAny = false;
 	let gitDir: string | undefined;
@@ -1174,6 +1177,7 @@ async function applyMemberSymlinkDirs(
 			{ signal },
 		);
 		if (ignoreCheck.exitCode !== 0) {
+			if (implicit) continue;
 			throw new Error(
 				`symlinkDirs entry "${rel}" in ${originRepoRoot} is not ignored by Git. Add it to .gitignore before symlinking.`,
 			);

@@ -17,7 +17,7 @@ Every task runs under one of 4 authorities (`authority`). If you omit `authority
 
 ### `read`
 
-Zero writes to the project or host. Runs in untrusted projects. Keeps read tools declared by the agent (`group:read`, `codemode`, `fffind`, `ffgrep`, `load_skill`, `package:pi-web-access`, `package:@ff-labs/pi-fff`, and read-only MCP resource tools) while blocking `bash`, `write`, `edit`, `handoff`, and `outputs`.
+Zero writes to the project or host. Runs in untrusted projects. Keeps read tools declared by the agent or host read defaults (`group:read`, `codemode`, `load_skill`, read-only extension tools, and read-only MCP resource tools) while blocking `bash`, `write`, `edit`, `handoff`, and `outputs`.
 
 ### `artifact`
 
@@ -48,7 +48,7 @@ Dispatch 1 or more tasks in foreground (`background: false`, default) or backgro
 ### Task inputs
 
 - `task`: Assignment text, or follow-up text when using `resume`.
-- `agent` (or legacy `profile`): Catalog agent name (`coder`, `coder-fast`, `reviewer`, `verifier`, `scout`, `researcher`, `operator`, or a user/project agent).
+- `agent` (or legacy `profile`): Optional catalog agent name from `.pi/herald/agents/` or `~/.pi/agent/herald/agents/`. Omit to run directly on `authority`, `tier`, `diversity`, `review`, and `space` primitives.
 - `name`: Unique alias on the active branch.
 - `authority`: `"read"`, `"artifact"`, `"verify"`, or `"write"`.
 - `outputs`: Array of 1 to 32 relative file or directory paths for staged artifact publication.
@@ -60,8 +60,8 @@ Dispatch 1 or more tasks in foreground (`background: false`, default) or backgro
 - `peers`: 1 to 16 allowed peer agent names in the same group.
 - `resume`: Resume a settled agent when allowed.
 - `fork`: `true` (fork parent branch) or a settled agent/run ID.
-- `handoff` and `split`: Launch an independent interactive terminal (`split` defaults to `true` in `hc-emacs`).
-- `review`: `true` or `{ target }` for structured static review with proof binding.
+- `handoff` and `split`: Launch an independent interactive terminal (`split` defaults to `true` when the optional `hc-emacs` integration is active).
+- `review`: `true` or `{ target }` for structured static review with proof binding. Defaults to `authority: "read"`, `tier: "deep"`, `diversity: "cross-family"`, and disallows `resume`.
 - `context`: Bounded context pack (`files`, `decisions`, `constraints`, `excerpts`, max 16 KiB).
 - `preset`, `provider`, `model`, `thinking`, `tier`, `diversity`: Model routing overrides. See [Models](models.md).
 
@@ -149,8 +149,8 @@ Example non-blocking dispatch and post-wait aggregation:
 const dispatched = await tools.herald({
 	background: true,
 	tasks: [
-		{ agent: "scout", name: "api-map", task: "Map routes in src/api/." },
-		{ agent: "scout", name: "db-map", task: "Map queries in src/db/." },
+		{ authority: "read", tier: "fast", name: "api-map", task: "Map routes in src/api/." },
+		{ authority: "read", tier: "fast", name: "db-map", task: "Map queries in src/db/." },
 	],
 });
 return dispatched.structuredContent.runs.map((r) => ({ name: r.name, runId: r.runId }));

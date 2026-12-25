@@ -1225,7 +1225,9 @@ export class HeraldManager {
 
 	canResumeJob(job: Job): boolean {
 		if (!job.ready || !job.entry.agentId || !this.isLatestRunForAgent(job) || job.entry.handoff) return false;
-		if (job.entry.authority === "verify" || job.entry.ephemeral) return false;
+		if (job.entry.authority === "verify" || job.entry.ephemeral || job.entry.purpose === "review") return false;
+		const catalogAgent = job.entry.profile ? this.getAgentCatalog()?.agents[job.entry.profile] : undefined;
+		if (catalogAgent && catalogAgent.allowResume === false) return false;
 		if (!profilePolicy(this.config.profiles, job.entry.profile).allowResume) return false;
 		const wtState = job.entry.details?.worktree?.state;
 		return wtState !== "applied" && wtState !== "discarded";

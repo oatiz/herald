@@ -4,3 +4,4 @@ node_modules/
 .audit/
 .impeccable/
 docs/research/
+docs/design-*.md

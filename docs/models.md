@@ -9,7 +9,7 @@ Agent pickers and model routing use all authenticated models in Pi's registry. `
 For a fresh task, Herald resolves the primary model in this order:
 
 1. Explicit task `preset`, or explicit `model`/`provider` (and optional `thinking`), including `model: "inherit"`.
-2. Agent definition `preset`, or agent `model` (and optional `thinking`) from `project > user > bundled` catalog files.
+2. Optional agent definition `preset`, or agent `model` (and optional `thinking`) from `project > user` catalog files.
 3. Named preset matching the agent or task `tier` (`deep`, `balanced`, or `fast`) when `diversity` is `"inherit"` and `modelPresets` defines that tier name.
 4. Zero-config `tier` and `diversity` synthesis across authenticated catalog models and presets, falling back to the parent model.
 
@@ -19,21 +19,21 @@ Do not combine `preset` with manual `model`, `provider`, or `thinking` fields in
 
 Set `tier` on an agent or task to express model strength without hardcoding provider IDs:
 
-- `deep`: High-capability reasoning and flagship models. Default thinking level is `high`. Used by bundled `coder`, `reviewer`, `verifier`, and `operator`.
-- `balanced`: Mid-tier general models. Default thinking level is `medium`. Used by bundled `researcher`.
-- `fast`: Low-latency models (matching names such as `flash`, `haiku`, `mini`, `nano`, `lite`, `fast`, `small`, `instant`, or `turbo`). Default thinking level is `low`. Used by bundled `coder-fast` and `scout`.
+- `deep`: High-capability reasoning and flagship models. Default thinking level is `high`. Default tier for fresh `review: true` and `authority: "verify"` runs when no model or preset is pinned.
+- `balanced`: Mid-tier general models. Default thinking level is `medium`.
+- `fast`: Low-latency models (matching names such as `flash`, `haiku`, `mini`, `nano`, `lite`, `fast`, `small`, `instant`, or `turbo`). Default thinking level is `low`.
 
 When routing from a catalog without an explicit preset, `scoreModelForTier` ranks healthy, authenticated physical models by tier fit, reasoning capability, cost, and context window, then clamps the requested thinking level to the model's supported thinking levels. Explicit `thinking` overrides on an unrouted request that a model does not support are rejected rather than silently lowered.
 
 ## Cross-family diversity (`diversity`) and `classifyModelFamily`
 
-Set `diversity: "cross-family"` on an agent (such as bundled `reviewer`, `verifier`, and `operator`) or task to choose a model from a different vendor family than the parent session.
+Set `diversity: "cross-family"` on a task or optional catalog agent to choose a model from a different vendor family than the parent session. Fresh `review: true` and `authority: "verify"` runs default to `diversity: "cross-family"` automatically when no explicit model or preset is pinned.
 
 `classifyModelFamily` strips provider prefixes and vendor namespaces before normalizing model IDs to canonical families:
 
 - `gemini`, `claude`, `gpt` (including `chatgpt`, `codex`, and `o1` through `o9`), `qwen` (including `qwq`), `deepseek`, `grok`, `llama`, `mistral` (including `mixtral` and `codestral`), `kimi` (including `moonshot`), `glm`, or the leading name token for other families.
 
-Because family classification is provider-independent, two providers serving the same model family (for example `antigravity/gemini-4-neon` and `google-ai-ultra/gemini-4-neon`) map to the same canonical family (`gemini`) and are not treated as cross-family alternatives.
+Because family classification is provider-independent, two providers serving the same model family (for example `provider-a/gemini-2.5-pro` and `provider-b/gemini-2.5-pro`) map to the same canonical family (`gemini`) and are not treated as cross-family alternatives.
 
 ### Multi-seat panels (`routePanelModels`)
 
@@ -69,7 +69,6 @@ Preset rules:
 - `fallback` accepts a single string or an array of 1 to 6 unique entries. Each entry can name another preset alias or an exact `provider/model` ID.
 - When a primary model is cooling down, `expandPresetFallbackChain` walks the fallback graph breadth-first (skipping cycles and duplicates) and selects the first healthy, authenticated physical model.
 - When `diversity: "cross-family"` is active, fallback selection prefers a healthy cross-family candidate before falling back to a same-family candidate (which sets `diversityDegraded: true`).
-- `scripts/migrate-config-v2.ts` automatically wires matching `ultra-<name>` presets into `modelPresets[name].fallback` when `fallback` is unset.
 
 Pass presets by bare name in tools (`preset: "primary"`), in agent `.yml`/`.md` files, or in `/herald race primary,review <task>`. In the TUI model picker, presets appear with a `@` prefix (`@primary`).
 

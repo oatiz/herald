@@ -376,7 +376,7 @@ test("filtering child tools does not rewrite another extension's instructions", 
 	const tools = ["bash", "task_input", "herald_report"].map((name) => ({
 		name,
 		exposure: "direct",
-		sourceInfo: { source: "npm:realtasks", origin: "package", path: name },
+		sourceInfo: { source: "npm:example-tasks", origin: "package", path: name },
 	}));
 	let active = tools.map((tool) => tool.name);
 	const handlers = new Map<string, (event: unknown) => { block?: boolean } | undefined>();
@@ -402,7 +402,7 @@ test("filtering child tools does not rewrite another extension's instructions", 
 	assert.equal(handlers.get("tool_call")!({ toolName: "task_input" })?.block, true);
 });
 
-test("the public v2 template leaves agent definitions to the bundled catalog and inherits the parent model", async () => {
+test("the public v2 template leaves agent definitions optional and inherits the parent model", async () => {
 	const profiles = await loadHeraldProfiles(join(import.meta.dir, "../../profiles.example.json"));
 	const model = chatModel("fixture", "local");
 	const ctx = { model, modelRegistry: { find: () => undefined } } as unknown as Pick<

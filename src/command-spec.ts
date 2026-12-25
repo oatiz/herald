@@ -280,7 +280,7 @@ const completeAgents: CommandCompleter = ({ argPrefix, priorArgs, currentToken, 
 	const q = currentToken.toLowerCase();
 	const staticItems: StaticChoice[] = [
 		{ name: "import", description: "Preview/import external Claude or Cursor agents" },
-		{ name: "reload", description: "Reload project > user > bundled agent catalog" },
+		{ name: "reload", description: "Reload project > user agent catalog" },
 	];
 	const out: AutocompleteItem[] = [];
 	for (const s of staticItems) {

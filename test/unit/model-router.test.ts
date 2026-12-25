@@ -63,11 +63,11 @@ test("QuotaCircuitBreaker persists atomically at mode 0o600, shares across proce
 	const processB = new QuotaCircuitBreaker(cooldownPath);
 
 	const t0 = 1_700_000_000_000;
-	assert.equal(processA.isCoolingDown("antigravity", "claude-opus-5-5", t0), false);
+	assert.equal(processA.isCoolingDown("provider-a", "claude-opus-4", t0), false);
 
 	const entry = processA.recordQuotaFailure(
-		"antigravity",
-		"claude-opus-5-5",
+		"provider-a",
+		"claude-opus-4",
 		"Third-party quota reached. Resets in 45m",
 		t0,
 	);
@@ -80,23 +80,23 @@ test("QuotaCircuitBreaker persists atomically at mode 0o600, shares across proce
 	assert.deepEqual(dirFiles, ["quota-cooldowns.json"]);
 
 	// Separate process B observes cooldown immediately
-	assert.equal(processB.isCoolingDown("antigravity", "claude-opus-5-5", t0 + 1_000), true);
+	assert.equal(processB.isCoolingDown("provider-a", "claude-opus-4", t0 + 1_000), true);
 
 	// Process B records another model without clobbering process A's entry
-	processB.recordQuotaFailure("openai-codex", "gpt-6.3-astra", "try again in 30s", t0 + 1_000);
-	assert.equal(processA.isCoolingDown("antigravity", "claude-opus-5-5", t0 + 2_000), true);
-	assert.equal(processA.isCoolingDown("openai-codex", "gpt-6.3-astra", t0 + 2_000), true);
+	processB.recordQuotaFailure("openai-codex", "gpt-5-codex", "try again in 30s", t0 + 1_000);
+	assert.equal(processA.isCoolingDown("provider-a", "claude-opus-4", t0 + 2_000), true);
+	assert.equal(processA.isCoolingDown("openai-codex", "gpt-5-codex", t0 + 2_000), true);
 	assert.equal(processA.listCooldowns(t0 + 2_000).length, 2);
 
 	// After 35s, gpt expires while claude remains active
-	assert.equal(processA.isCoolingDown("openai-codex", "gpt-6.3-astra", t0 + 35_000), false);
+	assert.equal(processA.isCoolingDown("openai-codex", "gpt-5-codex", t0 + 35_000), false);
 	assert.equal(processA.pruneExpired(t0 + 35_000), 1);
 	assert.equal(processB.listCooldowns(t0 + 35_000).length, 1);
 
 	// Corrupt file recovers gracefully without throwing
 	await writeFile(cooldownPath, "{not-valid-json");
 	const processC = new QuotaCircuitBreaker(cooldownPath);
-	assert.equal(processC.isCoolingDown("antigravity", "claude-opus-5-5", t0 + 40_000), false);
+	assert.equal(processC.isCoolingDown("provider-a", "claude-opus-4", t0 + 40_000), false);
 	assert.deepEqual(processC.listCooldowns(t0 + 40_000), []);
 });
 
@@ -110,14 +110,14 @@ test("canAutoRetryOnQuota allows retry ONLY for fresh, exit-confirmed, zero-tool
 
 test("classifyModelFamily normalizes provider prefixes into canonical vendor families", () => {
 	// Same family across distinct providers (prevents fake cross-family diversity)
-	assert.equal(classifyModelFamily("antigravity/gemini-4-neon"), "gemini");
-	assert.equal(classifyModelFamily("google-ai-ultra/gemini-4-neon"), "gemini");
+	assert.equal(classifyModelFamily("provider-a/gemini-2.5-pro"), "gemini");
+	assert.equal(classifyModelFamily("provider-b/gemini-2.5-pro"), "gemini");
 	assert.equal(classifyModelFamily("google/gemini-2.5-pro"), "gemini");
 
-	assert.equal(classifyModelFamily("antigravity/claude-opus-5-5"), "claude");
+	assert.equal(classifyModelFamily("provider-a/claude-opus-4"), "claude");
 	assert.equal(classifyModelFamily("anthropic/claude-sonnet-4"), "claude");
 
-	assert.equal(classifyModelFamily("openai-codex/gpt-6.3-astra"), "gpt");
+	assert.equal(classifyModelFamily("openai-codex/gpt-5-codex"), "gpt");
 	assert.equal(classifyModelFamily("openai/gpt-5.4"), "gpt");
 	assert.equal(classifyModelFamily("openai/o3-mini"), "gpt");
 
@@ -133,16 +133,16 @@ test("routeTaskModel enforces request > agentDef > parentModel precedence and cr
 	const now = 1_700_000_000_000;
 
 	const parentModel: ModelChoice = {
-		provider: "antigravity",
-		model: "claude-opus-5-5",
+		provider: "provider-a",
+		model: "claude-opus-4",
 		thinking: "medium",
 	};
 
 	const catalogModels: CatalogModel[] = [
-		makeModel("antigravity", "claude-opus-5-5", { cost: { input: 15, output: 75 } }),
-		makeModel("openai-codex", "gpt-6.3-astra", { cost: { input: 10, output: 30 } }),
-		makeModel("antigravity", "gemini-4-neon", { cost: { input: 4, output: 12 } }),
-		makeModel("antigravity", "claude-haiku-4-5", { cost: { input: 1, output: 3 } }),
+		makeModel("provider-a", "claude-opus-4", { cost: { input: 15, output: 75 } }),
+		makeModel("openai-codex", "gpt-5-codex", { cost: { input: 10, output: 30 } }),
+		makeModel("provider-a", "gemini-2.5-pro", { cost: { input: 4, output: 12 } }),
+		makeModel("provider-a", "claude-haiku-4-5", { cost: { input: 1, output: 3 } }),
 	];
 
 	// Default coder (inherit) stays on parentModel
@@ -153,8 +153,8 @@ test("routeTaskModel enforces request > agentDef > parentModel precedence and cr
 		breaker,
 		nowMs: now,
 	});
-	assert.equal(coderPlan.provider, "antigravity");
-	assert.equal(coderPlan.model, "claude-opus-5-5");
+	assert.equal(coderPlan.provider, "provider-a");
+	assert.equal(coderPlan.model, "claude-opus-4");
 	assert.equal(coderPlan.diversityDegraded, false);
 	assert.equal(coderPlan.fallbackUsed, false);
 
@@ -172,26 +172,26 @@ test("routeTaskModel enforces request > agentDef > parentModel precedence and cr
 
 	// Explicit request overrides agentDef
 	const explicitOverride = routeTaskModel({
-		request: { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
-		agentDef: { name: "coder", model: "openai-codex/gpt-6.3-astra", thinking: "low" },
+		request: { model: "provider-a/gemini-2.5-pro", thinking: "xhigh" },
+		agentDef: { name: "coder", model: "openai-codex/gpt-5-codex", thinking: "low" },
 		parentModel,
 		catalogModels,
 		breaker,
 		nowMs: now,
 	});
-	assert.equal(explicitOverride.provider, "antigravity");
-	assert.equal(explicitOverride.model, "gemini-4-neon");
+	assert.equal(explicitOverride.provider, "provider-a");
+	assert.equal(explicitOverride.model, "gemini-2.5-pro");
 	assert.equal(explicitOverride.thinking, "xhigh");
 	assert.equal(explicitOverride.sources.model, "argument");
 
-	// Single-family catalog across two providers (antigravity/gemini-4-neon + google-ai-ultra/gemini-4-neon)
+	// Single-family catalog across two providers (provider-a/gemini-2.5-pro + provider-b/gemini-2.5-pro)
 	// MUST recognize same canonical family and mark diversityDegraded: true!
 	const geminiParent: ModelChoice = {
-		provider: "antigravity",
-		model: "gemini-4-neon",
+		provider: "provider-a",
+		model: "gemini-2.5-pro",
 		thinking: "high",
 	};
-	const geminiOnlyCatalog = [makeModel("antigravity", "gemini-4-neon"), makeModel("google-ai-ultra", "gemini-4-neon")];
+	const geminiOnlyCatalog = [makeModel("provider-a", "gemini-2.5-pro"), makeModel("provider-b", "gemini-2.5-pro")];
 	const degradedReview = routeTaskModel({
 		agentDef: { name: "reviewer", tier: "deep", diversity: "cross-family" },
 		parentModel: geminiParent,
@@ -210,37 +210,37 @@ test("routeTaskModel walks preset fallback chain on cooldown, skipping unauthent
 
 	const modelPresets: ModelPresets = {
 		opus: {
-			model: "antigravity/claude-opus-5-5",
+			model: "provider-a/claude-opus-4",
 			thinking: "high",
-			fallback: ["unauth-gpt", "virtual-router", "astra", "google-ai-ultra/gemini-4-neon"],
+			fallback: ["unauth-gpt", "virtual-router", "astra", "provider-b/gemini-2.5-pro"],
 		},
 		"unauth-gpt": {
 			model: "openai/gpt-5.4",
 			thinking: "high",
 		},
 		"virtual-router": {
-			model: "antigravity/auto-virtual",
+			model: "provider-a/auto-virtual",
 			thinking: "medium",
 		},
 		astra: {
-			model: "openai-codex/gpt-6.3-astra",
+			model: "openai-codex/gpt-5-codex",
 			thinking: "high",
 			fallback: "opus", // cyclic fallback reference must not infinite-loop
 		},
 	};
 
 	const catalogModels: CatalogModel[] = [
-		makeModel("antigravity", "claude-opus-5-5"),
+		makeModel("provider-a", "claude-opus-4"),
 		makeModel("openai", "gpt-5.4", { authenticated: false }),
-		makeModel("antigravity", "auto-virtual", { api: "pi-virtual" }),
-		makeModel("openai-codex", "gpt-6.3-astra"),
-		makeModel("google-ai-ultra", "gemini-4-neon"),
+		makeModel("provider-a", "auto-virtual", { api: "pi-virtual" }),
+		makeModel("openai-codex", "gpt-5-codex"),
+		makeModel("provider-b", "gemini-2.5-pro"),
 	];
 
-	const parentModel: ModelChoice = { provider: "antigravity", model: "claude-opus-5-5", thinking: "medium" };
+	const parentModel: ModelChoice = { provider: "provider-a", model: "claude-opus-4", thinking: "medium" };
 
 	// Record cooldown on primary opus
-	breaker.recordQuotaFailure("antigravity", "claude-opus-5-5", "Resets in 2h", now);
+	breaker.recordQuotaFailure("provider-a", "claude-opus-4", "Resets in 2h", now);
 
 	// Skips unauth-gpt (unauthenticated) and virtual-router (pi-virtual), lands on astra
 	const firstFallback = routeTaskModel({
@@ -252,13 +252,13 @@ test("routeTaskModel walks preset fallback chain on cooldown, skipping unauthent
 		nowMs: now + 1_000,
 	});
 	assert.equal(firstFallback.provider, "openai-codex");
-	assert.equal(firstFallback.model, "gpt-6.3-astra");
+	assert.equal(firstFallback.model, "gpt-5-codex");
 	assert.equal(firstFallback.thinking, "high");
 	assert.equal(firstFallback.fallbackUsed, true);
 	assert.equal(firstFallback.presetUsed, "astra");
 
-	// Now astra also hits quota -> falls through to google-ai-ultra/gemini-4-neon without looping on cycle
-	breaker.recordQuotaFailure("openai-codex", "gpt-6.3-astra", "Resets in 1h", now + 1_000);
+	// Now astra also hits quota -> falls through to provider-b/gemini-2.5-pro without looping on cycle
+	breaker.recordQuotaFailure("openai-codex", "gpt-5-codex", "Resets in 1h", now + 1_000);
 	const secondFallback = routeTaskModel({
 		request: { preset: "opus" },
 		config: { modelPresets },
@@ -267,8 +267,8 @@ test("routeTaskModel walks preset fallback chain on cooldown, skipping unauthent
 		breaker,
 		nowMs: now + 2_000,
 	});
-	assert.equal(secondFallback.provider, "google-ai-ultra");
-	assert.equal(secondFallback.model, "gemini-4-neon");
+	assert.equal(secondFallback.provider, "provider-b");
+	assert.equal(secondFallback.model, "gemini-2.5-pro");
 	assert.equal(secondFallback.fallbackUsed, true);
 });
 
@@ -277,15 +277,15 @@ test("routeTaskModel blocks cross-provider resume fallback unless allowCrossProv
 	const breaker = new QuotaCircuitBreaker({ agentDir });
 	const now = 1_700_000_000_000;
 
-	const parentModel: ModelChoice = { provider: "antigravity", model: "claude-opus-5-5", thinking: "high" };
+	const parentModel: ModelChoice = { provider: "provider-a", model: "claude-opus-4", thinking: "high" };
 	const catalogModels: CatalogModel[] = [
-		makeModel("antigravity", "claude-opus-5-5"),
-		makeModel("antigravity", "gemini-4-neon"),
-		makeModel("antigravity", "virtual-proxy", { api: "pi-virtual" }),
-		makeModel("openai-codex", "gpt-6.3-astra"),
+		makeModel("provider-a", "claude-opus-4"),
+		makeModel("provider-a", "gemini-2.5-pro"),
+		makeModel("provider-a", "virtual-proxy", { api: "pi-virtual" }),
+		makeModel("openai-codex", "gpt-5-codex"),
 	];
 
-	breaker.recordQuotaFailure("antigravity", "claude-opus-5-5", "Resets in 1h", now);
+	breaker.recordQuotaFailure("provider-a", "claude-opus-4", "Resets in 1h", now);
 
 	// Only cross-provider fallback configured -> resume MUST throw
 	assert.throws(
@@ -295,9 +295,9 @@ test("routeTaskModel blocks cross-provider resume fallback unless allowCrossProv
 				config: {
 					modelPresets: {
 						opus: {
-							model: "antigravity/claude-opus-5-5",
+							model: "provider-a/claude-opus-4",
 							thinking: "high",
-							fallback: ["openai-codex/gpt-6.3-astra", "antigravity/virtual-proxy"],
+							fallback: ["openai-codex/gpt-5-codex", "provider-a/virtual-proxy"],
 						},
 					},
 					allowCrossProviderResume: false,
@@ -306,7 +306,7 @@ test("routeTaskModel blocks cross-provider resume fallback unless allowCrossProv
 				catalogModels,
 				breaker,
 				isResumeOrFork: true,
-				priorProvider: "antigravity",
+				priorProvider: "provider-a",
 				nowMs: now + 500,
 			}),
 		/no same-provider non-virtual fallback/,
@@ -318,9 +318,9 @@ test("routeTaskModel blocks cross-provider resume fallback unless allowCrossProv
 		config: {
 			modelPresets: {
 				opus: {
-					model: "antigravity/claude-opus-5-5",
+					model: "provider-a/claude-opus-4",
 					thinking: "high",
-					fallback: ["openai-codex/gpt-6.3-astra", "antigravity/virtual-proxy", "antigravity/gemini-4-neon"],
+					fallback: ["openai-codex/gpt-5-codex", "provider-a/virtual-proxy", "provider-a/gemini-2.5-pro"],
 				},
 			},
 			allowCrossProviderResume: false,
@@ -329,11 +329,11 @@ test("routeTaskModel blocks cross-provider resume fallback unless allowCrossProv
 		catalogModels,
 		breaker,
 		isResumeOrFork: true,
-		priorProvider: "antigravity",
+		priorProvider: "provider-a",
 		nowMs: now + 500,
 	});
-	assert.equal(sameProviderResume.provider, "antigravity");
-	assert.equal(sameProviderResume.model, "gemini-4-neon");
+	assert.equal(sameProviderResume.provider, "provider-a");
+	assert.equal(sameProviderResume.model, "gemini-2.5-pro");
 	assert.equal(sameProviderResume.fallbackUsed, true);
 
 	// Explicit allowCrossProviderResume: true unlocks cross-provider fallback
@@ -342,9 +342,9 @@ test("routeTaskModel blocks cross-provider resume fallback unless allowCrossProv
 		config: {
 			modelPresets: {
 				opus: {
-					model: "antigravity/claude-opus-5-5",
+					model: "provider-a/claude-opus-4",
 					thinking: "high",
-					fallback: ["openai-codex/gpt-6.3-astra"],
+					fallback: ["openai-codex/gpt-5-codex"],
 				},
 			},
 			allowCrossProviderResume: true,
@@ -353,11 +353,11 @@ test("routeTaskModel blocks cross-provider resume fallback unless allowCrossProv
 		catalogModels,
 		breaker,
 		isResumeOrFork: true,
-		priorProvider: "antigravity",
+		priorProvider: "provider-a",
 		nowMs: now + 500,
 	});
 	assert.equal(crossProviderAllowed.provider, "openai-codex");
-	assert.equal(crossProviderAllowed.model, "gpt-6.3-astra");
+	assert.equal(crossProviderAllowed.model, "gpt-5-codex");
 	assert.equal(crossProviderAllowed.fallbackUsed, true);
 });
 
@@ -365,13 +365,13 @@ test("routePanelModels maximizes distinct families across 2..6 seats and marks d
 	const agentDir = await makeTempDir("herald-panel-");
 	const breaker = new QuotaCircuitBreaker({ agentDir });
 	const now = 1_700_000_000_000;
-	const parentModel: ModelChoice = { provider: "antigravity", model: "claude-opus-5-5", thinking: "high" };
+	const parentModel: ModelChoice = { provider: "provider-a", model: "claude-opus-4", thinking: "high" };
 
 	const multiFamilyCatalog: CatalogModel[] = [
-		makeModel("antigravity", "claude-opus-5-5", { cost: { input: 15, output: 75 } }),
-		makeModel("openai-codex", "gpt-6.3-astra", { cost: { input: 10, output: 30 } }),
-		makeModel("antigravity", "gemini-4-neon", { cost: { input: 4, output: 12 } }),
-		makeModel("google-ai-ultra", "gemini-4-neon", { cost: { input: 4, output: 12 } }),
+		makeModel("provider-a", "claude-opus-4", { cost: { input: 15, output: 75 } }),
+		makeModel("openai-codex", "gpt-5-codex", { cost: { input: 10, output: 30 } }),
+		makeModel("provider-a", "gemini-2.5-pro", { cost: { input: 4, output: 12 } }),
+		makeModel("provider-b", "gemini-2.5-pro", { cost: { input: 4, output: 12 } }),
 	];
 
 	// Invalid seat bounds rejected
@@ -400,7 +400,7 @@ test("routePanelModels maximizes distinct families across 2..6 seats and marks d
 	);
 
 	// Cooldown knocks out gpt family -> 3rd seat forced onto duplicate family with diversityDegraded: true & fallbackUsed: true
-	breaker.recordQuotaFailure("openai-codex", "gpt-6.3-astra", "Resets in 1h", now);
+	breaker.recordQuotaFailure("openai-codex", "gpt-5-codex", "Resets in 1h", now);
 	const degradedPanel = routePanelModels({
 		seats: 3,
 		parentModel,
@@ -418,8 +418,8 @@ test("routePanelModels maximizes distinct families across 2..6 seats and marks d
 	// Single-family catalog across two Gemini providers -> 2nd seat MUST be marked diversityDegraded: true
 	const singleFamilyPanel = routePanelModels({
 		seats: 2,
-		parentModel: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
-		catalogModels: [makeModel("antigravity", "gemini-4-neon"), makeModel("google-ai-ultra", "gemini-4-neon")],
+		parentModel: { provider: "provider-a", model: "gemini-2.5-pro", thinking: "high" },
+		catalogModels: [makeModel("provider-a", "gemini-2.5-pro"), makeModel("provider-b", "gemini-2.5-pro")],
 		nowMs: now,
 	});
 	assert.equal(singleFamilyPanel.length, 2);

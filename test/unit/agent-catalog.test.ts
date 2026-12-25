@@ -4,7 +4,6 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	clearBundledAgentCache,
 	convertExternalAgentToHeraldMd,
 	discoverImportableExternalAgents,
 	enforceAuthorityToolCeiling,
@@ -57,99 +56,76 @@ function makeMcpTool(name: string, serverName: string): PolicyTool {
 	};
 }
 
-test("zero-config loadAgentCatalog loads all 7 bundled agents with expected contracts", async () => {
-	clearBundledAgentCache();
+test("zero-config loadAgentCatalog ships zero bundled agents", async () => {
 	const catalog = await loadAgentCatalog();
-	assert.equal(catalog.bundledCount, 7);
 	assert.deepEqual(catalog.warnings, []);
-	assert.deepEqual(Object.keys(catalog.agents).sort(), [
-		"coder",
-		"coder-fast",
-		"operator",
-		"researcher",
-		"reviewer",
-		"scout",
-		"verifier",
-	]);
-
-	assert.equal(catalog.agents.coder?.authority, "write");
-	assert.equal(catalog.agents.coder?.tier, "deep");
-	assert.equal(catalog.agents.coder?.diversity, "inherit");
-	assert.equal(catalog.agents.coder?.codemodeOnly, "lookup");
-	assert.ok(catalog.agents.coder?.tools?.allow.includes("group:write"));
-	assert.ok(catalog.agents.coder?.tools?.allow.includes("package:pi-smart-compact"));
-
-	assert.equal(catalog.agents["coder-fast"]?.authority, "write");
-	assert.equal(catalog.agents["coder-fast"]?.tier, "fast");
-	assert.equal(catalog.agents["coder-fast"]?.codemodeOnly, "lookup");
-
-	assert.equal(catalog.agents.reviewer?.authority, "read");
-	assert.equal(catalog.agents.reviewer?.tier, "deep");
-	assert.equal(catalog.agents.reviewer?.diversity, "cross-family");
-	assert.equal(catalog.agents.reviewer?.allowResume, false);
-	assert.equal(catalog.agents.reviewer?.codemodeOnly, false);
-
-	assert.equal(catalog.agents.verifier?.authority, "verify");
-	assert.equal(catalog.agents.verifier?.tier, "deep");
-	assert.equal(catalog.agents.verifier?.diversity, "cross-family");
-	assert.equal(catalog.agents.verifier?.allowResume, false);
-	assert.equal(catalog.agents.verifier?.codemodeOnly, "lookup");
-
-	assert.equal(catalog.agents.scout?.authority, "read");
-	assert.equal(catalog.agents.scout?.tier, "fast");
-	assert.equal(catalog.agents.scout?.codemodeOnly, true);
-
-	assert.equal(catalog.agents.researcher?.authority, "read");
-	assert.equal(catalog.agents.researcher?.tier, "balanced");
-	assert.equal(catalog.agents.researcher?.codemodeOnly, "lookup");
-	assert.ok(catalog.agents.researcher?.tools?.allow.includes("package:pi-web-access"));
-	assert.ok(catalog.agents.researcher?.tools?.allow.includes("load_skill"));
-
-	assert.equal(catalog.agents.operator?.authority, "write");
-	assert.equal(catalog.agents.operator?.tier, "deep");
-	assert.equal(catalog.agents.operator?.diversity, "cross-family");
-	assert.equal(catalog.agents.operator?.exclusiveGroup, "desktop");
-	assert.deepEqual(catalog.agents.operator?.tools?.allow, ["codemode", "mcp:cua-driver"]);
-
-	for (const agent of Object.values(catalog.agents)) {
-		assert.equal(agent.source, "bundled");
-		assert.equal(agent.overrideKind, "full");
-		assert.ok(agent.systemPrompt && agent.systemPrompt.length > 40, `bundled ${agent.name} needs prompt body`);
-	}
+	assert.deepEqual(Object.keys(catalog.agents), []);
 });
 
-test("sparse .yml overlay preserves lower-layer systemPrompt and supports null field clearing", async () => {
+test("sparse .yml project overlay preserves lower-layer user systemPrompt and supports null field clearing", async () => {
 	const root = await makeTempDir("herald-overlay-");
 	const agentDir = join(root, "agent");
 	const userAgentsDir = join(agentDir, "herald", "agents");
+	const projectRoot = join(root, "repo");
+	const projectAgentsDir = join(projectRoot, ".pi", "herald", "agents");
 	await mkdir(userAgentsDir, { recursive: true });
+	await mkdir(projectAgentsDir, { recursive: true });
 
 	await writeFile(
-		join(userAgentsDir, "coder.yml"),
-		["preset: deep-opus", "codemodeOnly: null", "preflightChecks:", "  - bun run check"].join("\n"),
+		join(userAgentsDir, "coder.md"),
+		[
+			"---",
+			"name: coder",
+			"description: User default coder",
+			"authority: write",
+			"tier: deep",
+			"codemodeOnly: lookup",
+			"---",
+			"",
+			"User coder system prompt.",
+		].join("\n"),
 	);
-	await writeFile(join(userAgentsDir, "operator.yaml"), ["exclusiveGroup: null", "diversity: inherit"].join("\n"));
+	await writeFile(
+		join(userAgentsDir, "gui-worker.md"),
+		[
+			"---",
+			"name: gui-worker",
+			"description: User GUI worker",
+			"authority: write",
+			"tier: deep",
+			"diversity: cross-family",
+			"exclusiveGroup: desktop",
+			"---",
+			"",
+			"User GUI worker prompt.",
+		].join("\n"),
+	);
 
-	const bundled = await loadAgentCatalog();
-	const overlaid = await loadAgentCatalog({ agentDir });
+	await writeFile(
+		join(projectAgentsDir, "coder.yml"),
+		["preset: deep-primary", "codemodeOnly: null", "preflightChecks:", "  - bun run check"].join("\n"),
+	);
+	await writeFile(join(projectAgentsDir, "gui-worker.yaml"), ["exclusiveGroup: null", "diversity: inherit"].join("\n"));
+
+	const base = await loadAgentCatalog({ agentDir });
+	const overlaid = await loadAgentCatalog({ agentDir, projectRoot, isProjectTrusted: true });
 
 	const coder = overlaid.agents.coder!;
-	assert.equal(coder.source, "user");
+	assert.equal(coder.source, "project");
 	assert.equal(coder.overrideKind, "overlay");
-	assert.deepEqual(coder.layers, ["bundled", "user"]);
-	assert.equal(coder.preset, "deep-opus");
+	assert.deepEqual(coder.layers, ["user", "project"]);
+	assert.equal(coder.preset, "deep-primary");
 	assert.equal(coder.codemodeOnly, undefined);
 	assert.deepEqual(coder.preflightChecks, ["bun run check"]);
-	// Bundled system prompt and description are preserved intact.
-	assert.equal(coder.systemPrompt, bundled.agents.coder?.systemPrompt);
-	assert.equal(coder.description, bundled.agents.coder?.description);
+	assert.equal(coder.systemPrompt, base.agents.coder?.systemPrompt);
+	assert.equal(coder.description, base.agents.coder?.description);
 
-	const operator = overlaid.agents.operator!;
-	assert.equal(operator.source, "user");
-	assert.equal(operator.overrideKind, "overlay");
-	assert.equal(operator.exclusiveGroup, undefined);
-	assert.equal(operator.diversity, "inherit");
-	assert.equal(operator.systemPrompt, bundled.agents.operator?.systemPrompt);
+	const guiWorker = overlaid.agents["gui-worker"]!;
+	assert.equal(guiWorker.source, "project");
+	assert.equal(guiWorker.overrideKind, "overlay");
+	assert.equal(guiWorker.exclusiveGroup, undefined);
+	assert.equal(guiWorker.diversity, "inherit");
+	assert.equal(guiWorker.systemPrompt, base.agents["gui-worker"]?.systemPrompt);
 });
 
 test("full .md override replaces lower layer completely and project layer beats user when trusted", async () => {
@@ -162,22 +138,22 @@ test("full .md override replaces lower layer completely and project layer beats 
 	await mkdir(projectAgentsDir, { recursive: true });
 
 	await writeFile(
-		join(userAgentsDir, "scout.md"),
+		join(userAgentsDir, "explorer.md"),
 		[
 			"---",
-			"name: scout",
-			"description: User custom scout",
+			"name: explorer",
+			"description: User custom explorer",
 			"authority: read",
 			"tier: balanced",
 			"tools:",
-			"  allow: [read, codemode]",
+			"  allow: [group:read, codemode]",
 			"---",
 			"",
-			"User scout prompt.",
+			"User explorer prompt.",
 		].join("\n"),
 	);
 
-	await writeFile(join(projectAgentsDir, "scout.yml"), ["tier: fast", "codemodeOnly: true"].join("\n"));
+	await writeFile(join(projectAgentsDir, "explorer.yml"), ["tier: fast", "codemodeOnly: true"].join("\n"));
 
 	await writeFile(
 		join(projectAgentsDir, "db-migrator.md"),
@@ -195,10 +171,10 @@ test("full .md override replaces lower layer completely and project layer beats 
 
 	// Untrusted project MUST completely ignore <projectRoot>/.pi/herald/agents/
 	const untrusted = await loadAgentCatalog({ agentDir, projectRoot, isProjectTrusted: false });
-	assert.equal(untrusted.agents.scout?.source, "user");
-	assert.equal(untrusted.agents.scout?.overrideKind, "full");
-	assert.equal(untrusted.agents.scout?.tier, "balanced");
-	assert.equal(untrusted.agents.scout?.systemPrompt, "User scout prompt.");
+	assert.equal(untrusted.agents.explorer?.source, "user");
+	assert.equal(untrusted.agents.explorer?.overrideKind, "full");
+	assert.equal(untrusted.agents.explorer?.tier, "balanced");
+	assert.equal(untrusted.agents.explorer?.systemPrompt, "User explorer prompt.");
 	assert.equal(untrusted.agents["db-migrator"], undefined);
 
 	// Omitted isProjectTrusted also defaults to untrusted
@@ -207,17 +183,17 @@ test("full .md override replaces lower layer completely and project layer beats 
 
 	// Trusted project applies project layer on top of user layer
 	const trusted = await loadAgentCatalog({ agentDir, projectRoot, isProjectTrusted: true });
-	assert.equal(trusted.agents.scout?.source, "project");
-	assert.equal(trusted.agents.scout?.overrideKind, "overlay");
-	assert.deepEqual(trusted.agents.scout?.layers, ["bundled", "user", "project"]);
-	assert.equal(trusted.agents.scout?.tier, "fast");
-	assert.equal(trusted.agents.scout?.codemodeOnly, true);
-	assert.equal(trusted.agents.scout?.systemPrompt, "User scout prompt.");
+	assert.equal(trusted.agents.explorer?.source, "project");
+	assert.equal(trusted.agents.explorer?.overrideKind, "overlay");
+	assert.deepEqual(trusted.agents.explorer?.layers, ["user", "project"]);
+	assert.equal(trusted.agents.explorer?.tier, "fast");
+	assert.equal(trusted.agents.explorer?.codemodeOnly, true);
+	assert.equal(trusted.agents.explorer?.systemPrompt, "User explorer prompt.");
 	assert.equal(trusted.agents["db-migrator"]?.source, "project");
 	assert.equal(trusted.agents["db-migrator"]?.overrideKind, "full");
 });
 
-test("legacy config.profiles merge seamlessly alongside bundled and user agents", async () => {
+test("legacy config.profiles merge seamlessly alongside user agents", async () => {
 	const root = await makeTempDir("herald-legacy-");
 	const agentDir = join(root, "agent");
 	const userAgentsDir = join(agentDir, "herald", "agents");
@@ -231,8 +207,9 @@ test("legacy config.profiles merge seamlessly alongside bundled and user agents"
 			profiles: {
 				coder: {
 					description: "Legacy customized coder",
-					model: "openai-codex/gpt-6.3-astra",
+					model: "provider-b/gpt-5",
 					thinking: "high",
+					systemPrompt: "Legacy coder prompt.",
 				},
 				"legacy-ro": {
 					description: "Legacy read-only profile",
@@ -244,9 +221,9 @@ test("legacy config.profiles merge seamlessly alongside bundled and user agents"
 	});
 
 	assert.equal(catalog.agents.coder?.source, "legacy-config");
-	assert.equal(catalog.agents.coder?.overrideKind, "overlay");
-	assert.equal(catalog.agents.coder?.model, "openai-codex/gpt-6.3-astra");
-	assert.ok(catalog.agents.coder?.systemPrompt?.includes("Own backend"));
+	assert.equal(catalog.agents.coder?.overrideKind, "full");
+	assert.equal(catalog.agents.coder?.model, "provider-b/gpt-5");
+	assert.equal(catalog.agents.coder?.systemPrompt, "Legacy coder prompt.");
 
 	assert.equal(catalog.agents["legacy-ro"]?.source, "user");
 	assert.equal(catalog.agents["legacy-ro"]?.overrideKind, "overlay");
@@ -271,20 +248,32 @@ test("rejects orphan .yml, same-scope .md + .yml conflicts, and systemPrompt in 
 	await assert.rejects(loadAgentCatalog({ agentDir: conflictRoot }), /Conflicting agent definitions/);
 
 	const promptOverlayRoot = await makeTempDir("herald-prompt-overlay-");
+	const projectRoot = join(promptOverlayRoot, "repo");
 	await mkdir(join(promptOverlayRoot, "herald", "agents"), { recursive: true });
-	await writeFile(join(promptOverlayRoot, "herald", "agents", "coder.yml"), "systemPrompt: Sneaky override\n");
-	await assert.rejects(loadAgentCatalog({ agentDir: promptOverlayRoot }), /\.yml overlay cannot set "systemPrompt"/);
+	await mkdir(join(projectRoot, ".pi", "herald", "agents"), { recursive: true });
+	await writeFile(
+		join(promptOverlayRoot, "herald", "agents", "coder.md"),
+		"---\nname: coder\ndescription: User coder\n---\nBody\n",
+	);
+	await writeFile(join(projectRoot, ".pi", "herald", "agents", "coder.yml"), "systemPrompt: Sneaky override\n");
+	await assert.rejects(
+		loadAgentCatalog({ agentDir: promptOverlayRoot, projectRoot, isProjectTrusted: true }),
+		/\.yml overlay cannot set "systemPrompt"/,
+	);
 });
 
-test("enforceAuthorityToolCeiling strips bash/write/delegation on read & artifact while preserving web-access, codemode, and MCP read resources", async () => {
+test("enforceAuthorityToolCeiling strips bash/write/delegation/mutating-packages on read & artifact while preserving read tools and MCP read resources", async () => {
 	const root = await makeTempDir("herald-ceiling-");
 	const userAgentsDir = join(root, "herald", "agents");
 	await mkdir(userAgentsDir, { recursive: true });
 
-	// Overlay attempts to escalate a read-only agent with bash, write, group:write, herald_ctl, and mcp:cua-driver
 	await writeFile(
-		join(userAgentsDir, "researcher.yml"),
+		join(userAgentsDir, "researcher.md"),
 		[
+			"---",
+			"name: researcher",
+			"description: Research agent attempting disallowed tool escalation",
+			"authority: read",
 			"tools:",
 			"  allow:",
 			"    - read",
@@ -297,14 +286,14 @@ test("enforceAuthorityToolCeiling strips bash/write/delegation on read & artifac
 			"    - herald_space",
 			"    - codemode",
 			"    - load_skill",
-			"    - fffind",
-			"    - ffgrep",
-			"    - package:pi-web-access",
-			"    - package:@ff-labs/pi-fff",
-			"    - package:pi-smart-compact",
+			"    - package:example-web",
+			"    - package:example-search",
 			"    - read_mcp_resource",
 			"    - list_mcp_resources",
-			"    - mcp:cua-driver",
+			"    - mcp:example-gui",
+			"---",
+			"",
+			"Stay read-only.",
 		].join("\n"),
 	);
 
@@ -318,7 +307,7 @@ test("enforceAuthorityToolCeiling strips bash/write/delegation on read & artifac
 		"herald",
 		"herald_ctl",
 		"herald_space",
-		"mcp:cua-driver",
+		"mcp:example-gui",
 	]) {
 		assert.equal(researcherAllow.includes(forbidden), false, `expected ${forbidden} to be stripped`);
 	}
@@ -326,11 +315,8 @@ test("enforceAuthorityToolCeiling strips bash/write/delegation on read & artifac
 		"read",
 		"codemode",
 		"load_skill",
-		"fffind",
-		"ffgrep",
-		"package:pi-web-access",
-		"package:@ff-labs/pi-fff",
-		"package:pi-smart-compact",
+		"package:example-web",
+		"package:example-search",
 		"read_mcp_resource",
 		"list_mcp_resources",
 	]) {
@@ -347,10 +333,10 @@ test("enforceAuthorityToolCeiling strips bash/write/delegation on read & artifac
 		"group:write",
 		"herald_artifact",
 		"codemode",
-		"package:pi-web-access",
+		"package:example-web",
 		"herald_space",
 	]);
-	assert.deepEqual(artifactCeiling.allowedTools, ["read", "herald_artifact", "codemode", "package:pi-web-access"]);
+	assert.deepEqual(artifactCeiling.allowedTools, ["read", "herald_artifact", "codemode", "package:example-web"]);
 	assert.deepEqual(artifactCeiling.stripped, ["bash", "write", "edit", "group:write", "herald_space"]);
 
 	// Read authority strips herald_artifact as well as wildcards matching forbidden tools
@@ -358,35 +344,52 @@ test("enforceAuthorityToolCeiling strips bash/write/delegation on read & artifac
 	assert.deepEqual(readWildcard.allowedTools, ["read", "codemode"]);
 	assert.deepEqual(readWildcard.stripped, ["*", "herald_artifact"]);
 
-	// Bare host (no optional packages/MCP installed) gracefully skips uninstalled optional selectors
+	// Dynamic capability check: a package exposing bash/write on host is stripped for read authority
+	const hostWithMutatingPkg: PolicyTool[] = [
+		makeBuiltinTool("read"),
+		makePackageTool("bash", "example-shell-pkg"),
+		makePackageTool("web_fetch", "example-web"),
+	];
+	const dynamicRead = enforceAuthorityToolCeiling(
+		"read",
+		["read", "package:example-shell-pkg", "package:example-web"],
+		hostWithMutatingPkg,
+	);
+	assert.deepEqual(dynamicRead.allowedTools, ["read", "package:example-web"]);
+	assert.deepEqual(dynamicRead.stripped, ["package:example-shell-pkg"]);
+
+	// Bare host gracefully skips uninstalled optional package/MCP selectors
 	const bareHostTools: PolicyTool[] = [
 		makeBuiltinTool("read"),
 		makeBuiltinTool("edit"),
 		makeBuiltinTool("write"),
 		makeBuiltinTool("bash"),
 	];
-	const bareCoder = enforceAuthorityToolCeiling("write", catalog.agents.coder?.tools?.allow, bareHostTools);
-	assert.deepEqual(bareCoder.allowedTools, ["read", "group:write", "bash"]);
-	assert.deepEqual(bareCoder.stripped, []);
-	assert.ok(bareCoder.skippedUnavailable.includes("package:realtasks"));
-	assert.ok(bareCoder.skippedUnavailable.includes("package:@ff-labs/pi-fff"));
-	assert.ok(bareCoder.skippedUnavailable.includes("package:pi-smart-compact"));
+	const bareWriter = enforceAuthorityToolCeiling(
+		"write",
+		["read", "group:write", "bash", "package:example-tasks", "package:example-search"],
+		bareHostTools,
+	);
+	assert.deepEqual(bareWriter.allowedTools, ["read", "group:write", "bash"]);
+	assert.deepEqual(bareWriter.stripped, []);
+	assert.ok(bareWriter.skippedUnavailable.includes("package:example-tasks"));
+	assert.ok(bareWriter.skippedUnavailable.includes("package:example-search"));
 
-	// Rich host keeps installed packages & MCP tools on write/operator
+	// Rich host keeps installed packages & MCP tools on write
 	const richHostTools: PolicyTool[] = [
 		...bareHostTools,
 		makeBuiltinTool("codemode"),
-		makePackageTool("web_search", "pi-web-access"),
-		makePackageTool("fffind", "@ff-labs/pi-fff"),
-		makeMcpTool("cua_click", "cua-driver"),
+		makePackageTool("web_search", "example-web"),
+		makePackageTool("search_code", "example-search"),
+		makeMcpTool("gui_click", "example-gui"),
 	];
 	const richResearcher = enforceAuthorityToolCeiling("read", catalog.agents.researcher?.tools?.allow, richHostTools);
-	assert.ok(richResearcher.allowedTools?.includes("package:pi-web-access"));
-	assert.ok(richResearcher.allowedTools?.includes("package:@ff-labs/pi-fff"));
+	assert.ok(richResearcher.allowedTools?.includes("package:example-web"));
+	assert.ok(richResearcher.allowedTools?.includes("package:example-search"));
 	assert.ok(richResearcher.allowedTools?.includes("codemode"));
 
-	const richOperator = enforceAuthorityToolCeiling("write", catalog.agents.operator?.tools?.allow, richHostTools);
-	assert.deepEqual(richOperator.allowedTools, ["codemode", "mcp:cua-driver"]);
+	const richGui = enforceAuthorityToolCeiling("write", ["codemode", "mcp:example-gui"], richHostTools);
+	assert.deepEqual(richGui.allowedTools, ["codemode", "mcp:example-gui"]);
 });
 
 test("external .claude and .cursor agents are never auto-loaded and convert cleanly on explicit import", async () => {
@@ -481,15 +484,11 @@ test("external .claude and .cursor agents are never auto-loaded and convert clea
 	const convertedClaude = convertExternalAgentToHeraldMd(claudeCandidate);
 	assert.equal(convertedClaude.targetFilename, "sec-audit.md");
 	assert.ok(convertedClaude.warnings.some((w) => w.includes("color") && w.includes("maxTurns")));
+	assert.ok(convertedClaude.warnings.some((w) => /webfetch/i.test(w)));
 	const parsedClaude = parseAgentMarkdown(convertedClaude.markdown);
 	assert.equal(parsedClaude.frontmatter.authority, "read");
 	assert.equal(parsedClaude.frontmatter.tier, "deep");
-	assert.deepEqual((parsedClaude.frontmatter.tools as { allow: string[] }).allow, [
-		"read",
-		"grep",
-		"find",
-		"package:pi-web-access",
-	]);
+	assert.deepEqual((parsedClaude.frontmatter.tools as { allow: string[] }).allow, ["read", "grep", "find"]);
 	assert.equal(parsedClaude.body, "Audit authentication boundaries carefully.");
 
 	const cursorCandidate = trustedCandidates.find((c) => c.format === "cursor")!;
@@ -517,7 +516,7 @@ test("zero-dependency YAML parser handles quoted strings, booleans, null, flow a
 			"  allow:",
 			"    - read",
 			"    - group:write # inline comment",
-			"    - package:@ff-labs/pi-fff",
+			"    - package:example-search",
 		].join("\n"),
 	);
 	assert.deepEqual(parsed, {
@@ -527,7 +526,7 @@ test("zero-dependency YAML parser handles quoted strings, booleans, null, flow a
 		exclusiveGroup: null,
 		tags: ["alpha", "beta", "gamma, delta"],
 		tools: {
-			allow: ["read", "group:write", "package:@ff-labs/pi-fff"],
+			allow: ["read", "group:write", "package:example-search"],
 		},
 	});
 
@@ -540,17 +539,21 @@ test("agent catalog directory scan and parse stays well under 15ms median latenc
 	const projectRoot = join(root, "repo");
 	await mkdir(join(agentDir, "herald", "agents"), { recursive: true });
 	await mkdir(join(projectRoot, ".pi", "herald", "agents"), { recursive: true });
-	await writeFile(join(agentDir, "herald", "agents", "coder.yml"), "tier: deep\n");
+	await writeFile(
+		join(agentDir, "herald", "agents", "coder.md"),
+		"---\nname: coder\ndescription: Coder\nauthority: write\ntier: deep\n---\nImplement cleanly.\n",
+	);
+	await writeFile(
+		join(agentDir, "herald", "agents", "reviewer.md"),
+		"---\nname: reviewer\ndescription: Reviewer\nauthority: read\ntier: deep\n---\nReview cleanly.\n",
+	);
 	await writeFile(join(projectRoot, ".pi", "herald", "agents", "reviewer.yml"), "diversity: cross-family\n");
 
-	// Cold load
-	clearBundledAgentCache();
 	const coldStart = performance.now();
 	await loadAgentCatalog({ agentDir, projectRoot, isProjectTrusted: true });
 	const coldElapsedMs = performance.now() - coldStart;
 	assert.ok(coldElapsedMs < 50, `expected cold load < 50ms, got ${coldElapsedMs.toFixed(2)}ms`);
 
-	// Warm median over 15 runs
 	const samples: number[] = [];
 	for (let i = 0; i < 15; i++) {
 		const start = performance.now();

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { type AgentDefinition, enforceAuthorityToolCeiling, loadAgentCatalog } from "../src/agent-catalog.ts";
+import { enforceAuthorityToolCeiling } from "../src/agent-catalog.ts";
 import { decodeConfigFile, type RawHeraldConfig } from "../src/config.ts";
 import { errorMessage, isPlainRecord } from "../src/io.ts";
 import type { TaskAuthority } from "../src/types.ts";
@@ -11,19 +11,13 @@ export interface MigrationOptions {
 	configPath: string;
 	agentsDir?: string;
 	apply: boolean;
-	keepCustomPrompts: boolean;
 }
 
 export interface PlannedAgentFile {
 	name: string;
-	kind: "overlay" | "full";
+	kind: "full";
 	path: string;
 	content: string;
-	reason: string;
-}
-
-export interface SkippedProfile {
-	name: string;
 	reason: string;
 }
 
@@ -32,10 +26,8 @@ export interface MigrationPlan {
 	targetPath: string;
 	agentsDir: string;
 	missing: boolean;
-	wiredFallbacks: Array<{ preset: string; fallback: string }>;
 	removedKeys: string[];
 	agentFiles: PlannedAgentFile[];
-	skippedProfiles: SkippedProfile[];
 	slimConfig: RawHeraldConfig;
 	slimConfigText: string;
 }
@@ -50,7 +42,6 @@ Options:
   --agents-dir <path>    Output directory for agent files (default: <config-dir>/agents)
   --dry-run              Preview changes without writing to disk (default)
   --apply                Write migrated config.json and agent files atomically
-  --keep-custom-prompts  Emit full .md files for bundled agents with custom prompts
   -h, --help             Show this help text`;
 
 function defaultConfigPath(): string {
@@ -62,7 +53,6 @@ function parseCliArgs(argv: readonly string[]): MigrationOptions | "help" {
 	let agentsDir: string | undefined;
 	let sawDryRun = false;
 	let sawApply = false;
-	let keepCustomPrompts = false;
 
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -73,10 +63,6 @@ function parseCliArgs(argv: readonly string[]): MigrationOptions | "help" {
 		}
 		if (arg === "--apply") {
 			sawApply = true;
-			continue;
-		}
-		if (arg === "--keep-custom-prompts") {
-			keepCustomPrompts = true;
 			continue;
 		}
 		if (arg === "--config") {
@@ -114,7 +100,6 @@ function parseCliArgs(argv: readonly string[]): MigrationOptions | "help" {
 		configPath: resolve(configPath),
 		agentsDir: agentsDir ? resolve(agentsDir) : undefined,
 		apply: sawApply,
-		keepCustomPrompts,
 	};
 }
 
@@ -170,29 +155,10 @@ function renderYamlFields(fields: Record<string, unknown>): string {
 	return lines.join("\n");
 }
 
-function arraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
-	if (a === b) return true;
-	if (!a || !b || a.length !== b.length) return false;
-	return a.every((val, idx) => val === b[idx]);
-}
-
 function inferAuthorityFromTools(allow: readonly string[] | undefined): TaskAuthority {
 	if (!allow || allow.length === 0) return "write";
 	const readCeiling = enforceAuthorityToolCeiling("read", allow);
 	return readCeiling.stripped.length === 0 ? "read" : "write";
-}
-
-function hasExtraAllowedTools(
-	authority: TaskAuthority,
-	profileAllow: readonly string[] | undefined,
-	bundledAllow: readonly string[] | undefined,
-): string[] | undefined {
-	if (!profileAllow) return undefined;
-	const filtered = enforceAuthorityToolCeiling(authority, profileAllow).allowedTools ?? [];
-	const bundledSet = new Set(bundledAllow ?? []);
-	const extras = filtered.filter((entry) => !bundledSet.has(entry));
-	if (extras.length === 0) return undefined;
-	return [...new Set([...(bundledAllow ?? []), ...extras])];
 }
 
 async function resolveProfilePromptText(
@@ -210,61 +176,18 @@ async function resolveProfilePromptText(
 	return undefined;
 }
 
-function buildBundledOverlayFields(
-	profile: NonNullable<RawHeraldConfig["profiles"]>[string],
-	bundled: AgentDefinition,
-): Record<string, unknown> {
-	const fields: Record<string, unknown> = {};
-
-	if (profile.preset !== undefined) {
-		fields.preset = profile.preset;
-	} else {
-		if (profile.model !== undefined) fields.model = profile.model;
-		if (profile.thinking !== undefined) fields.thinking = profile.thinking;
-	}
-
-	if (profile.allowResume !== undefined && profile.allowResume !== bundled.allowResume) {
-		fields.allowResume = profile.allowResume;
-	}
-	if (profile.skills !== undefined && profile.skills !== bundled.skills) {
-		fields.skills = profile.skills;
-	}
-	if (profile.codemodeOnly !== undefined && profile.codemodeOnly !== bundled.codemodeOnly) {
-		fields.codemodeOnly = profile.codemodeOnly;
-	}
-	if (profile.exclusiveGroup === false && bundled.exclusiveGroup !== undefined) {
-		fields.exclusiveGroup = null;
-	} else if (typeof profile.exclusiveGroup === "string" && profile.exclusiveGroup !== bundled.exclusiveGroup) {
-		fields.exclusiveGroup = profile.exclusiveGroup;
-	}
-	if (profile.preflightChecks && !arraysEqual(profile.preflightChecks, bundled.preflightChecks)) {
-		fields.preflightChecks = [...profile.preflightChecks];
-	}
-
-	const mergedTools = hasExtraAllowedTools(bundled.authority, profile.tools?.allow, bundled.tools?.allow);
-	if (mergedTools) {
-		fields.tools = { allow: mergedTools };
-	}
-
-	return fields;
-}
-
 function buildFullAgentMarkdown(
 	name: string,
 	profile: NonNullable<RawHeraldConfig["profiles"]>[string],
-	bundled: AgentDefinition | undefined,
 	promptBody: string | undefined,
 ): string {
-	const authority = bundled?.authority ?? inferAuthorityFromTools(profile.tools?.allow);
+	const authority = inferAuthorityFromTools(profile.tools?.allow);
 	const fields: Record<string, unknown> = {
 		name,
 		description: profile.description,
 		authority,
 	};
 
-	if (bundled?.tier && !profile.preset && !profile.model) fields.tier = bundled.tier;
-	if (bundled?.diversity && !profile.preset && !profile.model) fields.diversity = bundled.diversity;
-
 	if (profile.preset !== undefined) {
 		fields.preset = profile.preset;
 	} else {
@@ -272,7 +195,7 @@ function buildFullAgentMarkdown(
 		if (profile.thinking !== undefined) fields.thinking = profile.thinking;
 	}
 
-	fields.allowResume = profile.allowResume ?? bundled?.allowResume ?? true;
+	fields.allowResume = profile.allowResume ?? true;
 	if (profile.skills !== undefined) fields.skills = profile.skills;
 	if (profile.codemodeOnly !== undefined) fields.codemodeOnly = profile.codemodeOnly;
 	if (typeof profile.exclusiveGroup === "string") fields.exclusiveGroup = profile.exclusiveGroup;
@@ -281,12 +204,10 @@ function buildFullAgentMarkdown(
 	if (profile.tools?.allow) {
 		const filtered = enforceAuthorityToolCeiling(authority, profile.tools.allow).allowedTools ?? [];
 		fields.tools = { allow: filtered };
-	} else if (bundled?.tools?.allow) {
-		fields.tools = { allow: [...bundled.tools.allow] };
 	}
 
 	const frontmatter = renderYamlFields(fields);
-	const body = promptBody ?? bundled?.systemPrompt ?? profile.description;
+	const body = promptBody ?? profile.description;
 	return `---\n${frontmatter}\n---\n\n${body.trim()}\n`;
 }
 
@@ -301,10 +222,8 @@ export async function buildMigrationPlan(options: MigrationOptions): Promise<Mig
 			targetPath: target.targetPath,
 			agentsDir,
 			missing: true,
-			wiredFallbacks: [],
 			removedKeys: [],
 			agentFiles: [],
-			skippedProfiles: [],
 			slimConfig: {},
 			slimConfigText: "{}\n",
 		};
@@ -312,85 +231,44 @@ export async function buildMigrationPlan(options: MigrationOptions): Promise<Mig
 
 	const rawText = await readFile(target.targetPath, "utf8");
 	const realConfigDir = dirname(target.targetPath);
-	// Validate the input file with Herald's own config decoder before migrating.
 	await decodeConfigFile(configPath, rawText, realConfigDir);
 	const raw = JSON.parse(rawText) as RawHeraldConfig;
 
-	const bundledCatalog = await loadAgentCatalog();
-	const wiredFallbacks: Array<{ preset: string; fallback: string }> = [];
 	const removedKeys: string[] = [];
 	const agentFiles: PlannedAgentFile[] = [];
-	const skippedProfiles: SkippedProfile[] = [];
 
-	// 1. Auto-wire ultra-<name> fallback chains on modelPresets.
 	let nextPresets: NonNullable<RawHeraldConfig["modelPresets"]> | undefined;
 	if (raw.modelPresets) {
 		nextPresets = {};
 		for (const [name, entry] of Object.entries(raw.modelPresets)) {
-			const nextEntry: NonNullable<RawHeraldConfig["modelPresets"]>[string] = {
+			nextPresets[name] = {
 				model: entry.model,
 				thinking: entry.thinking,
 				...(entry.fallback !== undefined
 					? { fallback: Array.isArray(entry.fallback) ? [...entry.fallback] : entry.fallback }
 					: {}),
 			};
-			const ultraKey = `ultra-${name}`;
-			if (nextEntry.fallback === undefined && !name.startsWith("ultra-") && Object.hasOwn(raw.modelPresets, ultraKey)) {
-				nextEntry.fallback = ultraKey;
-				wiredFallbacks.push({ preset: name, fallback: ultraKey });
-			}
-			nextPresets[name] = nextEntry;
 		}
 	}
 
-	// 2. Track removed deprecated blocks.
 	if (raw.strategy !== undefined) removedKeys.push("strategy");
 	if (raw.strategies !== undefined) removedKeys.push("strategies");
 	if (raw.profiles !== undefined) removedKeys.push("profiles");
 
-	// 3. Migrate each profile against the 7 bundled agents.
 	if (raw.profiles) {
 		for (const [name, profile] of Object.entries(raw.profiles)) {
-			const bundled = Object.hasOwn(bundledCatalog.agents, name) ? bundledCatalog.agents[name] : undefined;
 			const promptText = await resolveProfilePromptText(profile, realConfigDir);
-
-			if (bundled && (!options.keepCustomPrompts || !promptText)) {
-				const overlayFields = buildBundledOverlayFields(profile, bundled);
-				const yamlBody = renderYamlFields(overlayFields);
-				if (yamlBody.length === 0) {
-					skippedProfiles.push({
-						name,
-						reason: "Matches bundled agent defaults; no overlay file needed.",
-					});
-				} else {
-					const reason = promptText
-						? "Bundled agent sparse overlay (.yml); pass --keep-custom-prompts to keep custom prompt in .md."
-						: "Bundled agent sparse overlay (.yml).";
-					agentFiles.push({
-						name,
-						kind: "overlay",
-						path: join(agentsDir, `${name}.yml`),
-						content: `${yamlBody}\n`,
-						reason,
-					});
-				}
-				continue;
-			}
-
-			const fullMarkdown = buildFullAgentMarkdown(name, profile, bundled, promptText);
+			const fullMarkdown = buildFullAgentMarkdown(name, profile, promptText);
 			agentFiles.push({
 				name,
 				kind: "full",
 				path: join(agentsDir, `${name}.md`),
 				content: fullMarkdown,
-				reason: bundled
-					? "Full bundled agent override (.md) preserving custom prompt (--keep-custom-prompts)."
-					: "Custom non-bundled agent migrated to full .md definition.",
+				reason: "Migrated v1 profile to agents/<name>.md.",
 			});
 		}
 	}
 
-	// 4. Construct slim v2 config.json with canonical field ordering.
 	const slimConfig: RawHeraldConfig = {};
 	if (raw.mode !== undefined) slimConfig.mode = raw.mode;
 	if (raw.maxConcurrent !== undefined) slimConfig.maxConcurrent = raw.maxConcurrent;
@@ -403,7 +281,6 @@ export async function buildMigrationPlan(options: MigrationOptions): Promise<Mig
 	if (nextPresets && Object.keys(nextPresets).length > 0) slimConfig.modelPresets = nextPresets;
 
 	const slimConfigText = `${JSON.stringify(slimConfig, null, 2)}\n`;
-	// Verify slimmed config validates cleanly before returning the plan.
 	await decodeConfigFile(configPath, slimConfigText, realConfigDir);
 
 	return {
@@ -411,10 +288,8 @@ export async function buildMigrationPlan(options: MigrationOptions): Promise<Mig
 		targetPath: target.targetPath,
 		agentsDir,
 		missing: false,
-		wiredFallbacks,
 		removedKeys,
 		agentFiles,
-		skippedProfiles,
 		slimConfig,
 		slimConfigText,
 	};
@@ -457,45 +332,31 @@ export async function applyMigrationPlan(plan: MigrationPlan): Promise<void> {
 			await writeFileAtomic(file.path, file.content, 0o600);
 		}
 	}
-	// Write directly to targetPath so any symlink at configPath is preserved intact.
-	await writeFileAtomic(plan.targetPath, plan.slimConfigText, 0o600);
+	await writeFileAtomic(plan.configPath, plan.slimConfigText, 0o600);
 }
 
 export function formatMigrationReport(plan: MigrationPlan, applied: boolean): string {
 	if (plan.missing) {
 		return [
-			`No config file found at ${plan.configPath}.`,
-			"Herald v2 requires zero configuration: 7 bundled agents (coder, coder-fast, reviewer, verifier, scout, researcher, operator) are active out of the box.",
+			`No config.json found at ${plan.configPath}.`,
+			"Herald v2 requires zero configuration: tasks run directly with authority, tier, diversity, review, and space primitives.",
 		].join("\n");
 	}
 
-	const lines: string[] = [];
-	const modeLabel = applied ? "APPLIED" : "DRY RUN (no files modified)";
-	lines.push(`Herald v2 config migration [${modeLabel}]`);
-	lines.push(`Config path: ${plan.configPath}`);
+	const lines: string[] = [
+		`Herald v2 config migration [${applied ? "APPLIED" : "DRY RUN (no files modified)"}]`,
+		`Config path: ${plan.configPath}`,
+	];
 	if (plan.targetPath !== plan.configPath) {
 		lines.push(`Symlink target: ${plan.targetPath} (symlink preserved)`);
 	}
 	lines.push(`Agents directory: ${plan.agentsDir}`);
 	lines.push("");
-
 	lines.push("Summary:");
-	lines.push(
-		plan.wiredFallbacks.length > 0
-			? `  Auto-wired fallbacks (${plan.wiredFallbacks.length}): ${plan.wiredFallbacks.map((f) => `${f.preset} -> ${f.fallback}`).join(", ")}`
-			: "  Auto-wired fallbacks: none",
-	);
-	lines.push(
-		plan.removedKeys.length > 0
-			? `  Removed deprecated keys: ${plan.removedKeys.join(", ")}`
-			: "  Removed deprecated keys: none",
-	);
+	lines.push(`  Removed deprecated keys: ${plan.removedKeys.length ? plan.removedKeys.join(", ") : "(none)"}`);
 	lines.push(`  Agent files to write: ${plan.agentFiles.length}`);
 	for (const file of plan.agentFiles) {
 		lines.push(`    - ${file.path} [${file.kind}] (${file.reason})`);
-	}
-	for (const skipped of plan.skippedProfiles) {
-		lines.push(`    - ${skipped.name} [skipped] (${skipped.reason})`);
 	}
 
 	if (!applied) {

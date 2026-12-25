@@ -1,7 +1,5 @@
 # Herald
 
-<!-- impeccable:product-schema 1 -->
-
 ## Platform
 
 adaptive
@@ -26,7 +24,7 @@ The primary scenario is a cross-module code change with implementation, isolated
 
 ## Capabilities and Constraints
 
-Herald ships 7 bundled agents (`coder`, `coder-fast`, `reviewer`, `verifier`, `scout`, `researcher`, and `operator`) that work with zero configuration. Users and trusted projects customize agents through a 3-layer catalog (`project > user > bundled`) using full `.md` files or sparse `.yml` overlays. Authority tool ceilings prevent any overlay from granting shell or write tools to `read` or `artifact` workers.
+Herald works with zero configuration and ships zero bundled agents. Every task runs directly on orthogonal primitives (`authority`, `tier`, `diversity`, `review`, `space`, `outputs`, `checks`, and `topology`). Users and trusted projects can optionally define reusable named agents through a 2-layer catalog (`project > user`) using full `.md` files or sparse `.yml` project overlays, or copy starter templates from `examples/agents/`. Authority tool ceilings prevent any agent definition or overlay from granting shell or write tools to `read` or `artifact` workers.
 
 Every task runs under one of 4 explicit authorities:
 
@@ -49,7 +47,7 @@ Workspace isolation and `verify` checkouts are not OS sandboxes. Shell commands 
 - `test/unit/snap-store.test.ts` verifies delta-pinned `SnapManifestV1` capture, `K=2` `HotWorktreeCache` eviction, cold reconstruction, multi-repo and `jj` handling, and 2 to 16 input `combine`.
 - `test/unit/deliver.test.ts` verifies 3-way `merge` and `exact` delivery, >48 KiB large-diff handling, `deliveries-v2.sqlite` crash recovery, and `reconcile`.
 - `test/unit/space-service.test.ts` verifies `diff`, `combine`, `check`, `check_main`, `stage`, `deliver`, `status`, `export`, and `discard`.
-- `test/unit/agent-catalog.test.ts` verifies the 7 bundled agents, 3-layer `project > user > bundled` loading, untrusted project gating, authority tool ceilings, and external agent import.
+- `test/unit/agent-catalog.test.ts` verifies 2-layer `project > user` loading, `.yml` overlays, untrusted project gating, authority tool ceilings, and external agent import.
 - `test/unit/model-router.test.ts` verifies `tier`, `diversity: "cross-family"`, `classifyModelFamily`, `modelPresets` fallback chains, `QuotaCircuitBreaker`, and cross-provider `resume`/`fork` protection.
 - `test/unit/admission-v2.test.ts` verifies 4-mode authority admission, `race`/`panel` topology expansion, `herald:contract-v1`, and `pi-orchestrator` planning restrictions.
 - `test/unit/artifacts-v2.test.ts` verifies `herald_artifact` (`overwrite`, `append`, `copy`), `staged-outputs` symlink rejection, concurrent sibling publication, collision isolation, and `report.md` generation.

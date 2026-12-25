@@ -166,6 +166,7 @@ export interface PriorAgentIdentity {
 	agent?: string;
 	profile?: string;
 	authority?: TaskAuthority;
+	purpose?: TaskPurpose;
 	group?: string;
 	workId?: string;
 	contractHash?: string;
@@ -478,7 +479,7 @@ function resolveCatalogMap(
 	catalog?: AgentCatalog | Readonly<Record<string, AgentDefinition>>,
 ): Readonly<Record<string, AgentDefinition>> | undefined {
 	if (!catalog) return undefined;
-	if ("agents" in catalog && isPlainRecord(catalog.agents) && "bundledCount" in catalog) {
+	if ("agents" in catalog && isPlainRecord(catalog.agents) && Array.isArray(catalog.warnings)) {
 		return catalog.agents as Readonly<Record<string, AgentDefinition>>;
 	}
 	return catalog as Readonly<Record<string, AgentDefinition>>;
@@ -794,6 +795,9 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 	}
 	if (history.kind === "resume" && agentDef && agentDef.allowResume === false) {
 		throw new RequestRejected({ code: "resume-disabled", profile: agentDef.name });
+	}
+	if (history.kind === "resume" && options.prior?.purpose === "review") {
+		throw new RequestRejected({ code: "resume-disabled", profile: effectiveAgentName ?? "review" });
 	}
 
 	// Normalize outputs & checks
@@ -1220,13 +1224,37 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 		throw new Error("preamble must be a non-empty string or false.");
 	}
 
+	const isIndependentCheck = isReview || authority === "verify";
+	const hasExplicitModelChoice =
+		request.preset !== undefined ||
+		request.model !== undefined ||
+		request.provider !== undefined ||
+		agentDef?.preset !== undefined ||
+		agentDef?.model !== undefined;
+	const defaultTier =
+		history.kind !== "resume" &&
+		isIndependentCheck &&
+		!hasExplicitModelChoice &&
+		request.tier === undefined &&
+		agentDef?.tier === undefined
+			? ("deep" as const)
+			: request.tier;
+	const defaultDiversity =
+		history.kind !== "resume" &&
+		isIndependentCheck &&
+		!hasExplicitModelChoice &&
+		request.diversity === undefined &&
+		agentDef?.diversity === undefined
+			? ("cross-family" as const)
+			: request.diversity;
+
 	const modelRequest = validateModelRequestFields({
 		preset: request.preset,
 		provider: request.provider,
 		model: request.model,
 		thinking: request.thinking,
-		tier: request.tier,
-		diversity: request.diversity,
+		tier: defaultTier,
+		diversity: defaultDiversity,
 	});
 
 	return {
@@ -2042,6 +2070,7 @@ function buildPriorIdentityFromJob(job: AdmissionJob): PriorAgentIdentity {
 		name: entry.name ?? entry.requestedName ?? job.id,
 		...(entry.profile ? { agent: entry.profile, profile: entry.profile } : {}),
 		...(entry.authority ? { authority: entry.authority } : {}),
+		...(entry.purpose ? { purpose: entry.purpose } : {}),
 		...(entry.workId ? { group: entry.workId, workId: entry.workId } : {}),
 		...(entry.contractHash ? { contractHash: entry.contractHash } : {}),
 		...(entry.forkedFrom ? { forkedFrom: entry.forkedFrom } : {}),

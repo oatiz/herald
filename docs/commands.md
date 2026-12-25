@@ -12,7 +12,7 @@ Open the inbox and group desk overlay in TUI mode. Outside TUI mode, print comma
 
 Dispatch a background worker task.
 
-- `@agent`: Select any agent from the 3-layer catalog (for example `@coder`, `@scout`, `@verifier`).
+- `@agent`: Optional agent from your `project > user` catalog (omit to dispatch directly without a named agent).
 - `-w` (or `--worktree`): Isolate edits in a worktree and capture a `SnapId` on completion.
 - `--base REF`: Start from an existing `SnapId` (`s:<24-hex>`) or a Git branch/commit ref.
 - `--fork`: Clone the active parent branch conversation into the worker.
@@ -52,12 +52,12 @@ Launch an independent interactive Pi session in `herdr-core` that outlives the p
 
 ### `/herald agents [import | reload | <name>]`
 
-Manage the 3-layer agent catalog or inspect runs. Alias: `details`.
+Manage the optional 2-layer agent catalog or inspect runs. Alias: `details`.
 
 - `/herald agents`: Open the inbox panel in TUI, or list loaded catalog agents outside TUI.
 - `/herald agents <name>`: Open the panel focused on a run in TUI, or inspect a catalog agent outside TUI.
 - `/herald agents import`: Scan `.claude/agents` and `.cursor/agents` and preview importable Markdown definitions (never auto-loaded; skips untrusted projects and symlinks).
-- `/herald agents reload`: Reload `project > user > bundled` agent definitions live without restarting Pi.
+- `/herald agents reload`: Reload `project > user` agent definitions live without restarting Pi.
 
 ### `/herald config [session | global | mode | contract]`
 

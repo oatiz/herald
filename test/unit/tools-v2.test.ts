@@ -126,9 +126,9 @@ async function createParentHarness(
 		modelRegistry: {
 			getAvailable: () => [
 				model,
-				{ id: "claude-opus-5-5", provider: "antigravity", reasoning: true },
-				{ id: "gpt-6.3-astra", provider: "openai-codex", reasoning: true },
-				{ id: "gemini-4-neon", provider: "google", reasoning: true },
+				{ id: "claude-opus-4", provider: "provider-a", reasoning: true },
+				{ id: "gpt-5-codex", provider: "openai-codex", reasoning: true },
+				{ id: "gemini-2.5-pro", provider: "google", reasoning: true },
 			],
 			hasConfiguredAuth: () => true,
 			find: (provider: string, id: string) => ({ provider, id, reasoning: id !== "mock" }),

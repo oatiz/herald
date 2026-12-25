@@ -1,52 +1,21 @@
 # Configuration
 
-Herald requires zero configuration to start. Without a `config.json` file, Herald loads 7 bundled agents, defaults to `mode: "auto"` and `maxConcurrent: 3`, and auto-symlinks gitignored `node_modules` and `.venv` directories into isolated checkouts.
+Herald requires zero configuration to start and ships zero bundled agents. Without a `config.json` file or any agent files, tasks run directly with orthogonal primitives (`authority`, `tier`, `diversity`, `review`, `space`, `outputs`, `checks`, and `topology`), `mode: "auto"`, `maxConcurrent: 3`, and auto-symlinked gitignored `node_modules` and `.venv` directories in isolated checkouts.
 
-## Bundled agents
+## Optional two-layer agent catalog
 
-Herald ships 7 agents under `src/bundled-agents/`:
-
-| Agent | Authority | Tier | Diversity | Resume | `codemodeOnly` | Extra notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| `coder` | `write` | `deep` | `inherit` | `true` | `lookup` | Full implementation, debugging, and verification |
-| `coder-fast` | `write` | `fast` | `inherit` | `true` | `lookup` | Scoped edits, renames, and mechanical refactors |
-| `reviewer` | `read` | `deep` | `cross-family` | `false` | `false` | Static read-only defect review with structured verdicts |
-| `verifier` | `verify` | `deep` | `cross-family` | `false` | `lookup` | Adversarial reproduction and tests in a disposable checkout |
-| `scout` | `read` | `fast` | `inherit` | `true` | `true` | Fast read-only codebase search and call-site tracing |
-| `researcher` | `read` | `balanced` | `inherit` | `true` | `lookup` | Primary-source local and web research (`package:pi-web-access`) |
-| `operator` | `write` | `deep` | `cross-family` | `true` | `false` | Native GUI automation via `mcp:cua-driver` (`exclusiveGroup: desktop`) |
-
-Optional package, MCP, and extension selectors declared on bundled agents (such as `package:pi-web-access`, `package:@ff-labs/pi-fff`, `package:pi-smart-compact`, `package:realtasks`, and `mcp:cua-driver`) are skipped automatically if those extensions are not installed on your machine.
-
-## Three-layer agent catalog
-
-`src/agent-catalog.ts` resolves agents with strict precedence from highest to lowest:
+When you want reusable named agents, `src/agent-catalog.ts` resolves optional agent files with strict precedence from highest to lowest:
 
 1. Project layer: `<projectRoot>/.pi/herald/agents/` (loaded only when the project is trusted; symlinks must stay inside `<projectRoot>`).
 2. User layer: `~/.pi/agent/herald/agents/` (plus legacy `profiles` in `config.json` for transitional compatibility).
-3. Bundled layer: `src/bundled-agents/*.md`.
 
-Run `/herald agents reload` after adding or editing agent files to reload the catalog without restarting Pi.
+Starter templates using Pi core tools only are included in `examples/agents/` (never auto-loaded). Copy any template into `~/.pi/agent/herald/agents/` or `.pi/herald/agents/` and run `/herald agents reload` to load it live without restarting Pi.
 
 ### Full `.md` definitions vs sparse `.yml` overlays
 
 Each agent file uses its filename stem as the agent name (matching `^[a-z][a-z0-9_-]{0,63}$`). Do not place both `<name>.md` and `<name>.yml` in the same directory.
 
-Use a `.yml` (or `.yaml`) file to override specific fields on an existing lower-layer agent without duplicating its prompt:
-
-```yaml
-# ~/.pi/agent/herald/agents/coder.yml
-preset: primary
-```
-
-Overlay rules:
-
-- A `.yml` overlay cannot exist without a matching agent in a lower layer.
-- A `.yml` overlay cannot set `systemPrompt` or `systemPromptFile`. Use a `.md` file to replace the prompt body.
-- Set an optional field to `null` in a `.yml` overlay to clear it (for example, `preset: null` or `exclusiveGroup: null`).
-- Setting `preset` clears inherited `model` and `thinking`; setting `model` or `thinking` clears inherited `preset`.
-
-Use a `.md` file with YAML frontmatter and a Markdown prompt body to define a new agent or replace a bundled agent in full:
+Use a `.md` file with YAML frontmatter and a Markdown prompt body to define an agent:
 
 ```markdown
 ---
@@ -55,12 +24,28 @@ description: Draft and verify technical documentation.
 authority: artifact
 tier: balanced
 allowResume: true
-tools: { allow: [read, codemode, package:@ff-labs/pi-fff] }
+tools: { allow: [group:read, codemode] }
 ---
 
 Write concise documentation verified against source files.
 Publish output files through herald_artifact only.
 ```
+
+Use a `.yml` (or `.yaml`) file in the project layer to override specific fields on an existing lower-layer user agent without duplicating its prompt:
+
+```yaml
+# <projectRoot>/.pi/herald/agents/coder.yml
+preset: primary
+preflightChecks:
+  - bun run check
+```
+
+Overlay rules:
+
+- A `.yml` overlay cannot exist without a matching agent in a lower layer (`user` or `legacy-config`).
+- A `.yml` overlay cannot set `systemPrompt` or `systemPromptFile`. Use a `.md` file to replace the prompt body.
+- Set an optional field to `null` in a `.yml` overlay to clear it (for example, `preset: null` or `exclusiveGroup: null`).
+- Setting `preset` clears inherited `model` and `thinking`; setting `model` or `thinking` clears inherited `preset`.
 
 Supported agent fields: `name`, `description`, `authority` (`read`, `artifact`, `verify`, `write`), `tier` (`deep`, `balanced`, `fast`), `diversity` (`inherit`, `cross-family`), `preset`, `model`, `thinking`, `allowResume`, `skills`, `codemodeOnly` (`true`, `false`, or `"lookup"`), `exclusiveGroup`, `preflightChecks` (1 to 8 commands), and `tools: { allow: [...] }`.
 
@@ -69,7 +54,7 @@ Supported agent fields: `name`, `description`, `authority` (`read`, `artifact`, 
 `enforceAuthorityToolCeiling` enforces hard security limits regardless of what a user or project file declares:
 
 - Nested delegation tools (`herald`, `herald_ctl`, `herald_space`, `herald_manage`, `herald_wait`, `subagent`, `subagent_herdr`) are stripped on all authorities.
-- `read` and `artifact` strip `bash`, `powershell`, `edit`, `write`, `group:write`, `package:realtasks`, wildcard tool names, and mutating `mcp:*` server namespaces. They keep `group:read`, `codemode`, `load_skill`, `fffind`, `ffgrep`, `package:pi-web-access`, `package:@ff-labs/pi-fff`, `package:pi-smart-compact`, and MCP read-only resource tools (`read_mcp_resource`, `list_mcp_resources`, `list_mcp_resource_templates`).
+- `read` and `artifact` strip `bash`, `powershell`, `edit`, `write`, `group:write`, wildcard tool names, mutating `mcp:*` server namespaces, and any `package:*`/`extension:*` selector that exposes forbidden write/shell tools on the host. They keep `group:read`, `codemode`, `load_skill`, read-only extension packages, and MCP read-only resource tools (`read_mcp_resource`, `list_mcp_resources`, `list_mcp_resource_templates`).
 - `read` also strips `herald_artifact`.
 
 ### Importing external agents
@@ -122,7 +107,7 @@ Set the global default in `config.json`, or switch per branch with `/herald conf
 - `auto`: Work directly by default and delegate parallel work, context isolation, or independent review.
 - `lead`: Keep architecture, integration, and final checks in Main; delegate parallel slices, context-heavy investigations, and independent reviews.
 
-When `pi-orchestrator` emits planning mode, Herald admits only fresh `authority: "read"` tasks until planning mode ends.
+Optional integration: when the `pi-orchestrator` extension emits planning mode over Pi's event bus (`orchestrator:state:changed`), Herald admits only fresh `authority: "read"` tasks until planning mode ends. Herald does not require `pi-orchestrator`.
 
 ## Worktree settings
 
@@ -162,9 +147,8 @@ bun scripts/migrate-config-v2.ts --apply
 
 What the migration script does:
 
-1. Auto-wires matching `ultra-<name>` entries into `modelPresets[name].fallback` when `fallback` is unset.
-2. Removes deprecated `strategy`, `strategies`, and `profiles` blocks from `config.json`.
-3. Compares each v1 profile against the 7 bundled agents and emits sparse `agents/<name>.yml` overlays for bundled agents (or full `agents/<name>.md` files for custom agents, or for bundled agents when `--keep-custom-prompts` is passed).
-4. Writes files atomically on `--apply` while preserving symlinks on `config.json`.
+1. Removes deprecated `strategy`, `strategies`, and `profiles` blocks from `config.json` while keeping `modelPresets` intact.
+2. Converts each v1 profile into a standalone `agents/<name>.md` file (preserving prompts and enforcing authority tool ceilings).
+3. Writes files atomically on `--apply` while preserving symlinks on `config.json`.
 
 If no `config.json` exists, the script prints a message noting that zero configuration is required in v2 and exits `0`.

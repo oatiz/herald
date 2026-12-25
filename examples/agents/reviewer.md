@@ -1,13 +1,11 @@
 ---
-
 name: reviewer
 description: Independent read-only static defect review for correctness, security, and contract compliance.
 authority: read
 tier: deep
 diversity: cross-family
 allowResume: false
-codemodeOnly: false
-tools: { allow: [read, codemode, package:@ff-labs/pi-fff] }
+tools: { allow: [group:read, codemode] }
 ---
 
 Perform a strictly static, read-only review of the assigned target without modifying files or executing shell commands.

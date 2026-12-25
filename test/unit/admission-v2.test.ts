@@ -53,29 +53,29 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 const PARENT_MODEL: ModelChoice = {
-	provider: "antigravity",
-	model: "claude-opus-5-5",
+	provider: "provider-a",
+	model: "claude-opus-4",
 	thinking: "high",
 };
 
 const MULTI_FAMILY_CATALOG: CatalogModel[] = [
 	{
-		provider: "antigravity",
-		id: "claude-opus-5-5",
+		provider: "provider-a",
+		id: "claude-opus-4",
 		reasoning: true,
 		authenticated: true,
 		cost: { input: 15, output: 75 },
 	},
 	{
 		provider: "openai-codex",
-		id: "gpt-6.3-astra",
+		id: "gpt-5-codex",
 		reasoning: true,
 		authenticated: true,
 		cost: { input: 10, output: 30 },
 	},
 	{
-		provider: "antigravity",
-		id: "gemini-4-neon",
+		provider: "provider-a",
+		id: "gemini-2.5-pro",
 		reasoning: true,
 		authenticated: true,
 		cost: { input: 7, output: 21 },
@@ -84,17 +84,17 @@ const MULTI_FAMILY_CATALOG: CatalogModel[] = [
 
 const MODEL_PRESETS: ModelPresets = {
 	opus: {
-		model: "antigravity/claude-opus-5-5",
+		model: "provider-a/claude-opus-4",
 		thinking: "high",
 		fallback: ["codex", "gemini"],
 	},
 	codex: {
-		model: "openai-codex/gpt-6.3-astra",
+		model: "openai-codex/gpt-5-codex",
 		thinking: "high",
 		fallback: "gemini",
 	},
 	gemini: {
-		model: "antigravity/gemini-4-neon",
+		model: "provider-a/gemini-2.5-pro",
 		thinking: "high",
 	},
 };
@@ -165,7 +165,56 @@ function makeFakeSnapManifest(
 }
 
 async function loadDefaultCatalog(): Promise<AgentCatalog> {
-	return loadAgentCatalog();
+	const base = await loadAgentCatalog();
+	return {
+		...base,
+		agents: {
+			coder: {
+				name: "coder",
+				description: "Test coder",
+				authority: "write",
+				tier: "deep",
+				diversity: "inherit",
+				allowResume: true,
+				source: "user",
+				overrideKind: "full",
+				layers: ["user"],
+			},
+			reviewer: {
+				name: "reviewer",
+				description: "Test reviewer",
+				authority: "read",
+				tier: "deep",
+				diversity: "cross-family",
+				allowResume: false,
+				source: "user",
+				overrideKind: "full",
+				layers: ["user"],
+			},
+			verifier: {
+				name: "verifier",
+				description: "Test verifier",
+				authority: "verify",
+				tier: "deep",
+				diversity: "cross-family",
+				allowResume: false,
+				source: "user",
+				overrideKind: "full",
+				layers: ["user"],
+			},
+			scout: {
+				name: "scout",
+				description: "Test scout",
+				authority: "read",
+				tier: "fast",
+				diversity: "inherit",
+				allowResume: true,
+				source: "user",
+				overrideKind: "full",
+				layers: ["user"],
+			},
+		},
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +362,38 @@ test("parseTaskSpecV2 enforces all 4 authority × space rules, default artifact 
 		/forbids space/i,
 	);
 
-	// Agent catalog default authority resolution (e.g., bundled "reviewer" -> read, "verifier" -> verify)
+	// Zero-config primitive defaults (no catalog agent needed): review & verify default to deep + cross-family and forbid resume
+	const emptyCatalog = await loadAgentCatalog();
+	const primitiveReview = parseTaskSpecV2(
+		{ task: "Audit PR", review: true },
+		{ catalog: emptyCatalog, isProjectTrusted: false },
+	);
+	assert.equal(primitiveReview.env.authority, "read");
+	assert.equal(primitiveReview.modelRequest.tier, "deep");
+	assert.equal(primitiveReview.modelRequest.diversity, "cross-family");
+	assert.throws(
+		() =>
+			parseTaskSpecV2(
+				{ task: "Follow up review", resume: "rev-1", review: true },
+				{
+					catalog: emptyCatalog,
+					isProjectTrusted: true,
+					prior: { agentId: "a-rev", name: "rev-1", authority: "read", purpose: "review" },
+				},
+			),
+		/cannot be resumed|resume/i,
+	);
+
+	const primitiveVerify = parseTaskSpecV2(
+		{ task: "Repro bug", authority: "verify" },
+		{ catalog: emptyCatalog, isProjectTrusted: true },
+	);
+	assert.equal(primitiveVerify.env.authority, "verify");
+	assert.equal(primitiveVerify.env.space, "ephemeral");
+	assert.equal(primitiveVerify.modelRequest.tier, "deep");
+	assert.equal(primitiveVerify.modelRequest.diversity, "cross-family");
+
+	// Optional user catalog agent default authority resolution
 	const reviewerSpec = parseTaskSpecV2({ task: "Audit PR", agent: "reviewer" }, { catalog, isProjectTrusted: false });
 	assert.equal(reviewerSpec.env.authority, "read");
 	const verifierSpec = parseTaskSpecV2(
@@ -501,7 +581,7 @@ test("expandTaskTopologiesV2 expands race & panel with family diversity, degrada
 
 	// When only 1 family is healthy, panel degrades gracefully and flags diversityDegraded: true on duplicate seats
 	const singleFamilyCatalog: CatalogModel[] = [
-		{ provider: "antigravity", id: "claude-opus-5-5", reasoning: true, authenticated: true },
+		{ provider: "provider-a", id: "claude-opus-4", reasoning: true, authenticated: true },
 	];
 	const degradedPanel = expandTaskTopologiesV2(
 		[{ task: "Review", authority: "read", topology: { kind: "panel", seats: ["a", "b"] } }],
@@ -866,7 +946,7 @@ test("QuotaCircuitBreaker executes 1-shot transparent failover when startedToolC
 				runDir: launch.runDir,
 			});
 			// Case 1: opus fails with quota at 0 tool calls -> fallback to codex succeeds
-			if (launch.agent.name === "failover-ok" && launch.selection.model === "claude-opus-5-5") {
+			if (launch.agent.name === "failover-ok" && launch.selection.model === "claude-opus-4") {
 				return makeRunDetails(launch, {
 					status: "failed",
 					failureKind: "quota",
@@ -902,12 +982,12 @@ test("QuotaCircuitBreaker executes 1-shot transparent failover when startedToolC
 	]);
 	assert.equal(res1.output.ok, true);
 	assert.equal(attempts.length, 2);
-	assert.equal(attempts[0]?.model, "claude-opus-5-5");
-	assert.equal(attempts[1]?.model, "gpt-6.3-astra");
+	assert.equal(attempts[0]?.model, "claude-opus-4");
+	assert.equal(attempts[1]?.model, "gpt-5-codex");
 	assert.notEqual(attempts[0]?.runDir, attempts[1]?.runDir);
-	assert.equal(res1.output.runs[0]?.model.model, "gpt-6.3-astra");
+	assert.equal(res1.output.runs[0]?.model.model, "gpt-5-codex");
 	assert.equal(res1.output.runs[0]?.model.fallbackUsed, true);
-	assert.equal(breaker.isCoolingDown("antigravity", "claude-opus-5-5", 1_700_000_000_000), true);
+	assert.equal(breaker.isCoolingDown("provider-a", "claude-opus-4", 1_700_000_000_000), true);
 
 	// 2) No retry when startedToolCalls > 0
 	const beforeCount2 = attempts.length;
@@ -918,7 +998,7 @@ test("QuotaCircuitBreaker executes 1-shot transparent failover when startedToolC
 	assert.equal(attempts.length, beforeCount2 + 1);
 	assert.equal(res2.output.runs[0]?.failureKind, "quota");
 	assert.equal(res2.output.runs[0]?.model.fallbackUsed, undefined);
-	assert.equal(breaker.isCoolingDown("openai-codex", "gpt-6.3-astra", 1_700_000_000_000), true);
+	assert.equal(breaker.isCoolingDown("openai-codex", "gpt-5-codex", 1_700_000_000_000), true);
 
 	// 3) No retry on resume (even when startedToolCalls === 0)
 	const seedRes = await coordinator.dispatch([
@@ -1320,8 +1400,8 @@ test("artifact concurrent sibling writes succeed while collisions quarantine; ve
 	assert.equal(dqRes.output.ok, false);
 	assert.equal(doubleAttempts, 2); // primary (opus) + 1 fallback (codex), never 3rd attempt (gemini)
 	assert.equal(dqRes.output.runs[0]?.model.fallbackUsed, true);
-	assert.equal(doubleBreaker.isCoolingDown("antigravity", "claude-opus-5-5", 1_700_000_000_000), true);
-	assert.equal(doubleBreaker.isCoolingDown("openai-codex", "gpt-6.3-astra", 1_700_000_000_000), true);
+	assert.equal(doubleBreaker.isCoolingDown("provider-a", "claude-opus-4", 1_700_000_000_000), true);
+	assert.equal(doubleBreaker.isCoolingDown("openai-codex", "gpt-5-codex", 1_700_000_000_000), true);
 
 	// 4) Cold checkout reconstruction on resume after worktree eviction sets reconstructedCheckout: true
 	let reconstructedCalls = 0;
@@ -1544,14 +1624,14 @@ test("audit regressions: detached group/shared-write block, object space & revie
 	const b1 = new QuotaCircuitBreaker(sharedCooldownPath);
 	const b2 = new QuotaCircuitBreaker(sharedCooldownPath);
 	const now = 1_700_000_000_000;
-	b1.recordQuotaFailure("antigravity", "claude-opus-5-5", "Resets in 60m", now);
-	b2.recordQuotaFailure("openai-codex", "gpt-6.3-astra", "Resets in 30m", now);
-	// Shorter update on claude-opus-5-5 must preserve the longer 60m untilMs
-	b2.recordQuotaFailure("antigravity", "claude-opus-5-5", "Resets in 10m", now);
+	b1.recordQuotaFailure("provider-a", "claude-opus-4", "Resets in 60m", now);
+	b2.recordQuotaFailure("openai-codex", "gpt-5-codex", "Resets in 30m", now);
+	// Shorter update on claude-opus-4 must preserve the longer 60m untilMs
+	b2.recordQuotaFailure("provider-a", "claude-opus-4", "Resets in 10m", now);
 
 	const reader = new QuotaCircuitBreaker(sharedCooldownPath);
-	const opusCd = reader.getCooldown("antigravity", "claude-opus-5-5", now);
-	const codexCd = reader.getCooldown("openai-codex", "gpt-6.3-astra", now);
+	const opusCd = reader.getCooldown("provider-a", "claude-opus-4", now);
+	const codexCd = reader.getCooldown("openai-codex", "gpt-5-codex", now);
 	assert.ok(opusCd && codexCd, "both concurrent processes' cooldowns must be preserved");
 	assert.equal(opusCd.untilMs, now + 60 * 60_000, "max untilMs must be kept per key");
 	assert.equal(codexCd.untilMs, now + 30 * 60_000);

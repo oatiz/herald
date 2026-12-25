@@ -631,9 +631,9 @@ test("HeraldConfigView shows effective catalog agents alongside config profiles 
 					authority: "read",
 					tier: "fast",
 					allowResume: true,
-					source: "bundled",
+					source: "user",
 					overrideKind: "full",
-					layers: ["bundled"],
+					layers: ["user"],
 				},
 			],
 			getBranchOverride: () => undefined,
@@ -652,7 +652,7 @@ test("HeraldConfigView shows effective catalog agents alongside config profiles 
 
 	const rendered = view.render(80).join("\n");
 	assert.match(rendered, /scout/);
-	assert.match(rendered, /bundled/);
+	assert.match(rendered, /user/);
 	view.handleInput("\x1b");
 	assert.equal(exited, true);
 	view.dispose();

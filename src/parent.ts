@@ -590,7 +590,13 @@ function buildTaskSchema(agentDescriptions: string, resumeRule: string, modelPre
 
 	return strictObject({
 		task: stringSchema("Assignment, or follow-up when resuming"),
-		agent: optional(stringSchema(`Catalog agent name:\n${agentDescriptions || "(default)"}`)),
+		agent: optional(
+			stringSchema(
+				agentDescriptions
+					? `Optional catalog agent name:\n${agentDescriptions}`
+					: "Optional agent name from project/user catalog (omit to use authority, tier, and diversity primitives directly).",
+			),
+		),
 		profile: optional(stringSchema("Legacy alias for agent")),
 		authority: optional(
 			Type.Unsafe<TaskAuthority>(
@@ -1960,10 +1966,7 @@ export async function registerParent(
 					if (trimmed === "reload") {
 						const catalog = await manager.reloadAgents(ctx);
 						registerDispatchTool(currentConfig);
-						ctx.ui.notify(
-							`Reloaded ${Object.keys(catalog.agents).length} effective agents (${catalog.bundledCount} bundled).`,
-							"info",
-						);
+						ctx.ui.notify(`Reloaded ${Object.keys(catalog.agents).length} effective agents.`, "info");
 					} else if (trimmed === "import") {
 						const found = await discoverImportableExternalAgents({
 							projectRoot: ctx.cwd,

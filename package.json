@@ -18,9 +18,14 @@
   "files": [
     "index.ts",
     "src/",
+    "examples/",
     "profiles.example.json",
     "CONTRIBUTING.md",
-    "docs/*.md",
+    "docs/architecture.md",
+    "docs/commands.md",
+    "docs/configuration.md",
+    "docs/delegation.md",
+    "docs/models.md",
     "README.md",
     "LICENSE"
   ],

@@ -2,7 +2,7 @@
 
 Multi-agent orchestration for [Pi](https://pi.dev) built on [herdr-core](https://github.com/herdrdev/herdr-core).
 
-Herald runs independent Pi processes in local Core terminals. It gives you 7 built-in agents with zero configuration, 3 core tools (`herald`, `herald_ctl`, and `herald_space`), 4 task authority levels, and automatic `SnapId` snapshots for isolated code edits. Each worker has its own provider runtime. Workspace isolation is not an OS sandbox.
+Herald runs independent Pi processes in local Core terminals. It works with zero configuration through 3 core tools (`herald`, `herald_ctl`, and `herald_space`), 4 orthogonal task authorities, tier/cross-family model routing, and automatic `SnapId` snapshots for isolated code edits. Each worker has its own provider runtime. Workspace isolation is not an OS sandbox.
 
 ## Requirements
 
@@ -22,21 +22,17 @@ pi install "$PWD"
 
 You can also add the absolute path of this checkout to the `packages` array in Pi settings. Reload Pi after installation. Configure a working model in Pi and start Core with `hc server start` if it is not running.
 
-For long-running workers, install [`pi-smart-compact`](https://www.npmjs.com/package/pi-smart-compact) with `pi install npm:pi-smart-compact` for automatic context compaction.
-
 ## Quick start
 
-Herald works without a configuration file. Seven bundled agents are available immediately: `coder`, `coder-fast`, `reviewer`, `verifier`, `scout`, `researcher`, and `operator`.
-
-Ask Pi to delegate a read-only lookup, or invoke `herald` directly:
+Herald works without a configuration file or any bundled agent prompts. Dispatch workers directly with orthogonal primitives (`authority`, `tier`, `diversity`, `review`, `space`, `outputs`, `checks`, and `topology`):
 
 ```js
 herald({
 	tasks: [
 		{
-			agent: "scout",
 			name: "docs",
 			authority: "read",
+			tier: "fast",
 			task: "Read README.md and list the installation commands.",
 		},
 	],
@@ -77,7 +73,7 @@ Compare 2 to 6 competing implementations in isolated worktrees:
 Run a cross-family adversarial verification panel in disposable checkouts without touching Main:
 
 ```text
-/herald race --verify verifier,reviewer Reproduce the pagination failure on main
+/herald race --verify primary,secondary Reproduce the pagination failure on main
 ```
 
 Compare candidates blind before inspecting models with `/herald admin compare <agent> --blind --diff`.
@@ -98,13 +94,12 @@ Review the net diff and confirm one write-back to Main in a trusted TUI session:
 
 `deliver` defaults to 3-way merge (`mode: "merge"`) so clean edits on unrelated files still land. Pass `--exact` when Main must match the snapshot base tree byte for byte. If a delivery is interrupted, inspect it with `herald_space({ action: "status" })` or `/herald admin recover` before taking another action.
 
-## Customize agents and config
+## Optional custom agents and config
 
-Override any bundled agent with a sparse YAML file or add a full agent in Markdown:
+Herald ships zero bundled agents so the core stays free of opinionated prompts and third-party tool assumptions. If you want reusable named agents, copy starter templates from [examples/agents/](examples/agents/README.md) or create Markdown definitions (with optional project `.yml` overlays):
 
 - Project layer (trusted projects only): `.pi/herald/agents/<name>.{yml,md}`
-- User layer: `~/.pi/agent/herald/agents/<name>.{yml,md}`
-- Bundled layer: `src/bundled-agents/*.md`
+- User layer: `~/.pi/agent/herald/agents/<name>.md`
 
 Keep `~/.pi/agent/herald/config.json` slim for global `mode`, `maxConcurrent`, `worktree` settings, and `modelPresets` with `fallback` chains. See [profiles.example.json](profiles.example.json) for a starting template.
 
@@ -118,7 +113,7 @@ Pass `--apply` when you are ready to write the slimmed `config.json` and generat
 
 ## Documentation
 
-- [Configuration](docs/configuration.md): bundled agents, 3-layer `.md` and `.yml` overlays, `modelPresets`, `worktree` defaults, and delegation modes
+- [Configuration](docs/configuration.md): zero-config primitives, optional 2-layer `project > user` agents, `modelPresets`, `worktree` defaults, and delegation modes
 - [Delegation](docs/delegation.md): `herald`, `herald_ctl`, `herald_space`, 4 authorities, `herald_artifact`, `race` and `panel`, `codemode`, `stage`, `deliver`, `grant`, `detach`, and `peers`
 - [Commands](docs/commands.md): the 8 + 1 `/herald` commands, `Alt+H` TUI controls, and terminal ownership
 - [Models](docs/models.md): `tier`, `diversity`, `classifyModelFamily`, `modelPresets` fallbacks, and `QuotaCircuitBreaker`

@@ -406,8 +406,14 @@ for (const template of [false, true]) {
 		() =>
 			withCore(async ({ node, home, dir, env }) => {
 				const config = path.join(dir, "herald/config.json");
-				if (template) await copyFile(path.join(repo, "profiles.example.json"), config);
-				else await rm(config);
+				if (template) {
+					await copyFile(path.join(repo, "profiles.example.json"), config);
+					const agentsDir = path.join(dir, "herald/agents");
+					await mkdir(agentsDir, { recursive: true });
+					await copyFile(path.join(repo, "examples/agents/coder.md"), path.join(agentsDir, "coder.md"));
+				} else {
+					await rm(config);
+				}
 				const { tools, stderr } = await runPi(node, home, env, template ? "exercise-template" : "exercise-default");
 				assert.deepEqual(
 					tools.map((t) => t.toolName),

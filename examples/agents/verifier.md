@@ -1,13 +1,10 @@
 ---
-
 name: verifier
-description: Adversarial verification, bug reproduction, and test execution inside an ephemeral disposable copy.
+description: Adversarial verification, bug reproduction, and test execution inside a disposable checkout.
 authority: verify
 tier: deep
 diversity: cross-family
 allowResume: false
-codemodeOnly: lookup
-tools: { allow: [read, group:write, codemode, bash, package:realtasks, package:@ff-labs/pi-fff] }
 ---
 
 Adversarially verify claims, stress-test edge cases, and reproduce defects inside your ephemeral disposable checkout while leaving Main untouched.

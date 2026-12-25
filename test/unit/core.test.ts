@@ -223,7 +223,7 @@ test("coreExecutor passes --no-mcp when allowedTools excludes MCP and sets PI_HE
 		assert.ok(readOnlyRun.argv?.includes("--no-mcp"));
 		assert.equal(readOnlyRun.env?.PI_HERALD_FORKED, "1");
 
-		const mcpRun = await captureLaunch({ allowedTools: ["codemode", "mcp:cua-driver"] });
+		const mcpRun = await captureLaunch({ allowedTools: ["codemode", "mcp:example-gui"] });
 		assert.equal(mcpRun.argv?.includes("--no-mcp"), false);
 		assert.equal(mcpRun.env?.PI_HERALD_FORKED, undefined);
 

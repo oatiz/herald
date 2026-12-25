@@ -1,7 +1,7 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	defaultReadOnlyAllowedTools,
@@ -25,7 +25,7 @@ import {
 // Types & constants
 // ---------------------------------------------------------------------------
 
-export type AgentSourceLayer = "bundled" | "legacy-config" | "user" | "project";
+export type AgentSourceLayer = "legacy-config" | "user" | "project";
 export type AgentOverrideKind = "full" | "overlay";
 export type AgentCodemodeOnly = boolean | "lookup";
 
@@ -56,7 +56,6 @@ export interface AgentDefinition {
 export interface AgentCatalog {
 	agents: Record<string, AgentDefinition>;
 	warnings: string[];
-	bundledCount: number;
 }
 
 export interface LoadAgentCatalogOptions {
@@ -65,7 +64,6 @@ export interface LoadAgentCatalogOptions {
 	projectRoot?: string;
 	isProjectTrusted?: boolean;
 	legacyConfig?: Pick<HeraldConfig, "profiles" | "modelPresets">;
-	bundledAgentsDir?: string;
 }
 
 export interface ToolCeilingResult {
@@ -100,7 +98,6 @@ export interface ConvertedExternalAgent {
 	warnings: string[];
 }
 
-const DEFAULT_BUNDLED_DIR = fileURLToPath(new URL("./bundled-agents", import.meta.url));
 const AGENT_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const RESERVED_AGENT_NAMES = new Set(["constructor", "__proto__", "prototype", "toString", "valueOf"]);
 const PRESET_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -128,12 +125,9 @@ const ALLOWED_AGENT_FIELDS = new Set([
 ]);
 
 const READ_AND_ARTIFACT_FORBIDDEN_TOOLS = new Set(["bash", "powershell", "edit", "write", ...NESTED_DELEGATION_TOOLS]);
-const READ_AND_ARTIFACT_FORBIDDEN_PACKAGES = new Set(["realtasks"]);
 const OPTIONAL_HOST_TOOLS = new Set([
 	"codemode",
 	"load_skill",
-	"fffind",
-	"ffgrep",
 	"read_mcp_resource",
 	"list_mcp_resources",
 	"list_mcp_resource_templates",
@@ -613,10 +607,10 @@ function isSelectorForbiddenForAuthority(authority: TaskAuthority, entry: string
 		return rest === "write";
 	}
 	if (prefix === "package") {
-		return READ_AND_ARTIFACT_FORBIDDEN_PACKAGES.has(rest);
+		return false;
 	}
 	if (prefix === "mcp") {
-		// Arbitrary MCP server namespaces can execute state-mutating actions (e.g. cua-driver).
+		// Arbitrary MCP server namespaces can execute state-mutating actions (e.g. desktop or browser automation).
 		// Read-only MCP resource tools (read_mcp_resource, list_mcp_resources) are exact tool names.
 		return true;
 	}
@@ -657,8 +651,8 @@ function selectorMatchesHost(entry: string, availableHostTools: readonly PolicyT
  *
  * - Strips `NESTED_DELEGATION_TOOLS` on all authorities.
  * - For `read` and `artifact`, strips `bash`, `powershell`, `edit`, `write`, `group:write`,
- *   `package:realtasks`, and mutating `mcp:*` selectors while preserving `codemode`, `load_skill`,
- *   `fffind`, `ffgrep`, `package:pi-web-access`, `package:@ff-labs/pi-fff`, `package:pi-smart-compact`,
+ *   mutating `mcp:*` selectors, and any package/extension selector exposing forbidden tools on the host,
+ *   while preserving `group:read`, `codemode`, `load_skill`, read-only packages/extensions,
  *   and MCP read resource tools (`read_mcp_resource`, `list_mcp_resources`, `list_mcp_resource_templates`).
  * - When `availableHostTools` is provided, gracefully skips uninstalled optional `package:*`, `mcp:*`,
  *   `extension:*`, and optional tool selectors rather than failing zero-config startup.
@@ -691,8 +685,6 @@ export function enforceAuthorityToolCeiling(
 			"group:read",
 			"codemode",
 			"load_skill",
-			"fffind",
-			"ffgrep",
 			"read_mcp_resource",
 			"list_mcp_resources",
 			"list_mcp_resource_templates",
@@ -1062,14 +1054,8 @@ function cloneAgentDefinition(def: AgentDefinition): AgentDefinition {
 }
 
 // ---------------------------------------------------------------------------
-// Directory scanning & bundled cache
+// Directory scanning
 // ---------------------------------------------------------------------------
-
-let bundledCache: ReadonlyMap<string, AgentDefinition> | undefined;
-
-export function clearBundledAgentCache(): void {
-	bundledCache = undefined;
-}
 
 interface DiscoveredLayerFile {
 	stem: string;
@@ -1131,37 +1117,6 @@ async function scanAgentDirectory(
 	}
 
 	return [...byStem.values()];
-}
-
-async function loadBundledAgents(bundledDir: string): Promise<ReadonlyMap<string, AgentDefinition>> {
-	const isDefaultDir = bundledDir === DEFAULT_BUNDLED_DIR;
-	if (isDefaultDir && bundledCache) {
-		return bundledCache;
-	}
-
-	const files = await scanAgentDirectory(bundledDir, { allowSymlinks: false });
-	const map = new Map<string, AgentDefinition>();
-
-	const parsed = await Promise.all(
-		files.map(async (file) => {
-			if (file.kind !== "md") {
-				throw new Error(`Bundled agent "${file.filePath}" must be a .md file`);
-			}
-			const content = await readFile(file.filePath, "utf8");
-			const { frontmatter, body } = parseAgentMarkdown(content, file.filePath);
-			const fields = validateAgentFields(frontmatter, "full", file.filePath);
-			return buildFullAgent(file.stem, fields, body, "bundled", file.filePath);
-		}),
-	);
-
-	for (const agent of parsed) {
-		map.set(agent.name, agent);
-	}
-
-	if (isDefaultDir) {
-		bundledCache = map;
-	}
-	return map;
 }
 
 function inferLegacyAuthority(allowlist: readonly string[] | undefined): TaskAuthority {
@@ -1271,19 +1226,12 @@ async function applyDirectoryLayer(
 }
 
 /**
- * Loads the 3-layer Herald agent catalog with strict precedence:
+ * Loads the optional 2-layer Herald agent catalog with strict precedence:
  *   project (<projectRoot>/.pi/herald/agents/, ONLY when isProjectTrusted === true)
  *   > user (<agentDir>/herald/agents/, plus legacy config.profiles fallback)
- *   > bundled (src/bundled-agents/*.md)
  */
 export async function loadAgentCatalog(options: LoadAgentCatalogOptions = {}): Promise<AgentCatalog> {
-	const bundledDir = options.bundledAgentsDir ?? DEFAULT_BUNDLED_DIR;
-	const bundled = await loadBundledAgents(bundledDir);
 	const agents = new Map<string, AgentDefinition>();
-
-	for (const [name, def] of bundled) {
-		agents.set(name, cloneAgentDefinition(def));
-	}
 
 	mergeLegacyProfiles(agents, options.legacyConfig);
 
@@ -1322,7 +1270,6 @@ export async function loadAgentCatalog(options: LoadAgentCatalogOptions = {}): P
 	return {
 		agents: { ...record },
 		warnings,
-		bundledCount: bundled.size,
 	};
 }
 
@@ -1431,11 +1378,7 @@ const EXTERNAL_TOOL_MAP: Record<string, string> = {
 	multiedit: "edit",
 	write: "write",
 	bash: "bash",
-	webfetch: "package:pi-web-access",
-	websearch: "package:pi-web-access",
 	codemode: "codemode",
-	fffind: "fffind",
-	ffgrep: "ffgrep",
 	load_skill: "load_skill",
 	skill: "load_skill",
 };
@@ -1449,8 +1392,6 @@ const EXTERNAL_READ_ONLY_TOOLS = new Set([
 	"webfetch",
 	"websearch",
 	"codemode",
-	"fffind",
-	"ffgrep",
 	"load_skill",
 	"skill",
 ]);

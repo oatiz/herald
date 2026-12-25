@@ -473,13 +473,13 @@ test("allowsMcpTools detects whether an allowlist can permit any MCP tool", () =
 			"codemode",
 			"bash",
 			"load_skill",
-			"package:realtasks",
+			"package:example-tasks",
 			"package:@ff-labs/pi-fff",
 		]),
 		false,
 	);
 	assert.equal(allowsMcpTools(["extension:*", "package:*", "task_*", "ff*"]), false);
-	assert.equal(allowsMcpTools(["codemode", "mcp:cua-driver"]), true);
+	assert.equal(allowsMcpTools(["codemode", "mcp:example-gui"]), true);
 	assert.equal(allowsMcpTools(["mcp:*"]), true);
 	assert.equal(allowsMcpTools(["mcp__rea__inspect_macho"]), true);
 	assert.equal(allowsMcpTools(["mcp__*"]), true);

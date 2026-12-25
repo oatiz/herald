@@ -412,8 +412,8 @@ const OPENAI_O_SERIES_RE = /^o[1-9](?:$|[-._])/;
 
 /**
  * Normalizes a model ID (with or without a provider prefix) into its canonical vendor family
- * so two providers serving the same family (e.g. antigravity/gemini-4-neon and
- * google-ai-ultra/gemini-4-neon) are recognized as the same family.
+ * so two providers serving the same family (e.g. provider-a/gemini-2.5-pro and
+ * provider-b/gemini-2.5-pro) are recognized as the same family.
  */
 export function classifyModelFamily(modelId: string): string {
 	const trimmed = modelId.trim().toLowerCase();
@@ -512,7 +512,7 @@ function isFastModelId(id: string): boolean {
 }
 
 function isFlagshipModelId(id: string): boolean {
-	return /(?:^|[-._])(?:opus|pro|astra|neon|fable|max|ultra|r1|o3|o1|sonnet|gpt-6|gpt-5)(?:$|[-._])/i.test(id);
+	return /(?:^|[-._])(?:opus|pro|codex|max|ultra|r1|o3|o1|sonnet|gpt-[5-9]|gpt-4o)(?:$|[-._])/i.test(id);
 }
 
 function scoreModelForTier(
@@ -525,7 +525,7 @@ function scoreModelForTier(
 	const lower = model.toLowerCase();
 	let score = 0;
 
-	if (fromPreset) score += 25;
+	if (fromPreset) score += 65;
 	const fast = isFastModelId(lower);
 	const flagship = isFlagshipModelId(lower);
 	const reasoning = catalogEntry?.reasoning !== false;
@@ -535,18 +535,18 @@ function scoreModelForTier(
 	if (tier === "deep") {
 		if (reasoning) score += 40;
 		if (flagship) score += 35;
-		if (/(?:opus|astra|neon|fable|r1|o3|max|ultra)/i.test(lower)) score += 20;
+		if (/(?:opus|codex|r1|o3|max|ultra)/i.test(lower)) score += 20;
 		if (fast) score -= 45;
 		score += Math.min(20, outputCost * 1.5);
 		score += contextBonus;
 	} else if (tier === "fast") {
 		if (fast) score += 60;
-		if (/(?:opus|ultra|fable|o1)/i.test(lower)) score -= 25;
+		if (/(?:opus|ultra|o1)/i.test(lower)) score -= 25;
 		if (outputCost > 0) score += Math.max(0, 20 - outputCost * 2);
 		score += Math.min(5, contextBonus);
 	} else {
 		// balanced
-		if (/(?:sonnet|pro|balanced|plus|gpt-4o|gpt-5|neon)/i.test(lower)) score += 35;
+		if (/(?:sonnet|pro|balanced|plus|gpt-4o|gpt-5)/i.test(lower)) score += 35;
 		if (reasoning) score += 20;
 		if (fast) score -= 10;
 		if (/(?:opus|ultra)/i.test(lower)) score += 10;

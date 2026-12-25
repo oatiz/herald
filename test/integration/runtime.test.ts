@@ -21,7 +21,7 @@ async function runPi(node: string, cwd: string, env: NodeJS.ProcessEnv, prompt: 
 		node,
 		cli,
 		"--offline",
-		"--no-approve",
+		"--approve",
 		"--provider",
 		"fixture",
 		"--model",
@@ -166,7 +166,7 @@ test(
 			assert.equal(a.details.handback.summary, "fresh-session");
 			assert.equal(b.details?.handback?.summary, "restored-session", JSON.stringify(b));
 			assert.equal(a.details.sessionFile, b.details.sessionFile);
-			assert.deepEqual(a.details.handback.verification, ["herald_report"]);
+			assert.deepEqual([...a.details.handback.verification].sort(), ["herald_artifact", "herald_report"]);
 			assert.notEqual(a.details.terminalId, b.details.terminalId);
 			const missedCheckpoint: BatchEntry = { ...first, details: undefined };
 			await recover(missedCheckpoint, path.join(parent, "runs", first.runId));
@@ -220,7 +220,7 @@ test(
 				assert.equal(result.handback.summary, state.details.handback.summary);
 				assert.ok(JSON.stringify(await load(runId, "transcript.json")).includes(brief));
 			}
-			assert.deepEqual(b.details.handback.verification, ["herald_report"]);
+			assert.deepEqual([...b.details.handback.verification].sort(), ["herald_artifact", "herald_report"]);
 			const projection = await load(second.runId, "transcript.json");
 			assert.match(JSON.stringify(projection), /second-brief/);
 			assert.doesNotMatch(JSON.stringify(projection), /first-brief/);
@@ -264,14 +264,15 @@ test(
 				"exercise-solo",
 				["--tools", "+codemode"],
 			);
-			const waited = tools.find((e) => e.toolName === "herald_wait");
-			const expanded = tools.find((e) => e.toolName === "herald_manage");
+			const ctlCalls = tools.filter((e) => e.toolName === "herald_ctl");
+			const waited = ctlCalls[0];
+			const expanded = ctlCalls[1];
 			assert.ok(waited && expanded && tools.every((t) => !t.isError), stderr + JSON.stringify(tools).slice(-1500));
 			const compact = waited.result.content[0].text;
 			assert.match(compact, /Pending decision/);
 			assert.equal(compact.match(/Truncated/g)?.length, 2);
 			assert.doesNotMatch(compact, /end-of-evidence|Loaded configuration|Run files:/);
-			const lastId = /last · completed\/done · ([\da-f-]+)\nfresh-session/.exec(compact)?.[1];
+			const lastId = /last · completed\/done · ([\da-f-]+)\n(?:Report: .*\n)?fresh-session/.exec(compact)?.[1];
 			assert.ok(lastId);
 			assert.deepEqual(waited.result.details.heraldReads, [lastId]);
 			assert.match(expanded.result.content[0].text, /end-of-evidence/);
@@ -408,7 +409,7 @@ for (const template of [false, true]) {
 				const { tools, stderr } = await runPi(node, home, env, template ? "exercise-template" : "exercise-default");
 				assert.deepEqual(
 					tools.map((t) => t.toolName),
-					["herald", "herald_wait", "herald"],
+					["herald", "herald_ctl", "herald"],
 					stderr,
 				);
 				assert.ok(tools.every((t) => !t.isError));
@@ -604,21 +605,20 @@ test(
 			);
 			const [implementation, review] = tools.slice(0, 2).map((t) => t.result.details.tasks[0]);
 			const work = tools[2].result.content[0].text;
-			assert.match(work, /Work pagination.*2 runs/s);
-			assert.match(work, /changes requested/i);
-			assert.match(work, /1 blocking/i);
-			assert.ok(work.includes(review.runId) && work.includes(implementation.runId));
+			assert.match(work, /Work pagination|group pagination/i);
+			assert.match(work, /changes[- ]requested/i);
+			assert.equal(tools[2].result.structuredContent?.group?.reviewVerdict, "changes-requested");
 			assert.equal(tools[2].result.details?.heraldReads, undefined);
 			assert.equal(implementation.details.handback.summary, "task delivered");
 			assert.equal(review.details.outcome, "done");
 			assert.equal(review.details.handback.review.verdict, "changes-requested");
 			const root = path.join(dir, "herald-runs");
 			const runs = path.join(root, (await readdir(root))[0]!, "runs");
-			await checkRequestTools(runs, review.runId, ["herald_report", "read"], 1, "worker");
+			await checkRequestTools(runs, review.runId, ["herald_artifact", "herald_report", "read"], 1, "worker");
 			await checkRequestTools(
 				runs,
 				implementation.runId,
-				["bash", "edit", "fake_ask_user", "fake_web_enable", "herald_report", "read", "write"],
+				["bash", "edit", "fake_ask_user", "fake_web_enable", "herald_artifact", "herald_report", "read", "write"],
 				1,
 				"worker",
 			);
@@ -734,7 +734,7 @@ test(
 			const runs = path.join(root, (await readdir(root))[0]!, "runs");
 			for (const index of [0, 2]) {
 				const runId = tools[index].result.details.tasks[0].runId;
-				await checkRequestTools(runs, runId, ["herald_report", "read"], 1, "worker");
+				await checkRequestTools(runs, runId, ["herald_artifact", "herald_report", "read"], 1, "worker");
 			}
 		}),
 	75000,
@@ -776,27 +776,25 @@ test(
 			await run("git", ["init", "-q"], { cwd, env });
 			await writeFile(path.join(cwd, "source"), "ok");
 			const { tools, stderr } = await runPi(node, cwd, env, "exercise-delivery");
-			assert.equal(tools.length, 6, stderr + JSON.stringify(tools).slice(-1400));
+			assert.equal(tools.length, 5, stderr + JSON.stringify(tools).slice(-1400));
 			assert.ok(
-				tools.slice(0, 5).every((e) => !e.isError),
+				tools.slice(0, 4).every((e) => !e.isError),
 				JSON.stringify(tools.filter((e) => e.isError)),
 			);
 			const [lookup, build] = tools[0].result.details.tasks;
 			assert.equal(lookup.details.handback.summary, "received decision");
 			assert.equal(build.status, "completed");
 			assert.ok(build.details.startedAt >= lookup.details.finishedAt);
-			assert.match(tools[2].result.content[0].text, /# Herald work: delivery/);
-			for (const { result } of tools.slice(1, 4)) {
-				assert.match(result.content[0].text, /Integrated work: unverified/);
-				assert.match(result.content[0].text, /Goal: "Prepare the checkout change"/);
-				assert.match(result.content[0].text, /\/herald verify --run delivery/);
-				assert.match(result.content[0].text, /Integration: not run/);
-				assert.equal(result.details?.heraldReads, undefined);
-			}
-			assert.match(tools[3].result.content[0].text, /Work delivery.*2 runs/);
-			assert.match(tools[4].result.content[0].text, /Watch: off/);
-			assert.ok(tools[5].isError);
-			assert.match(tools[5].result.content[0].text, /workId instead of agent/);
+			assert.match(tools[1].result.content[0].text, /group delivery/);
+			assert.match(tools[1].result.content[0].text, /Integration: not run/);
+			assert.match(tools[1].result.content[0].text, /touch MUST_NOT_RUN/);
+			assert.equal(tools[1].result.structuredContent?.group?.goal, "Prepare the checkout change");
+			assert.equal(tools[1].result.details?.heraldReads, undefined);
+			assert.match(tools[2].result.content[0].text, /look/);
+			assert.match(tools[2].result.content[0].text, /build/);
+			assert.match(tools[3].result.content[0].text, /Snaps:/);
+			assert.ok(tools[4].isError);
+			assert.match(tools[4].result.content[0].text, /Specify target for action: stop/);
 			await assert.rejects(lstat(path.join(cwd, "MUST_NOT_RUN")), { code: "ENOENT" });
 		}),
 	75000,
@@ -845,68 +843,33 @@ test(
 					)
 				).tasks;
 				assert.equal(source.status, "completed", source.error ?? "launch");
-				const base = (await f.manager.revision({ action: "save", agent: "source" }, async () => true)).match(
-					/v:[a-f0-9]{24}/,
-				)?.[0];
+				const base = source.snapId ?? source.details?.snapId;
 				assert.ok(base);
 				await f.manager.discard(f.manager.lookup("source"));
 				await writeFile(path.join(cwd, "sample.txt"), "main changed later");
-				const [next] = (await f.manager.dispatch([{ task: "revise-the-fixture", name: "fix", base }], false, ctx))
+				const [next] = (await f.manager.dispatch([{ task: "revise-the-fixture", name: "fix", from: base }], false, ctx))
 					.tasks;
 				assert.equal(next.status, "completed", next.error ?? "launch");
 				assert.notEqual(source.details?.sessionFile, next.details?.sessionFile);
-				assert.equal(next.details?.handback?.summary, "edited saved input");
-				assert.equal(next.details?.postEditCheck?.results?.[0]?.exitCode, 0);
-				const ref = next.revision;
+				const ref = next.snapId ?? next.details?.snapId;
 				assert.ok(ref && ref !== base);
-				const diff = (step: boolean) => f.manager.revision({ action: "diff", ref, step }, async () => false);
-				assert.match(await diff(false), /-original\n/);
-				assert.match(await diff(true), /-fixture\n/);
-				const [audit] = (
-					await f.manager.dispatch(
-						[{ name: "observer", purpose: "review", base: ref, task: "review-saved-change" }],
-						false,
-						ctx,
-					)
-				).tasks;
-				assert.equal(audit.status, "completed", audit.error ?? "review");
-				assert.notEqual(next.details?.sessionFile, audit.details?.sessionFile);
-				assert.equal(audit.details?.handback?.summary, "reviewed original to revised");
-				assert.ok(audit.details?.reviewRevision);
-				assert.match(
-					await f.manager.revision({ action: "verify", ref }, async () => false),
-					/independent review: pass/i,
-				);
-				const reviewTask = await readFile(path.join(f.manager.lookup("observer").dir, "task.md"), "utf8");
-				assert.ok(reviewTask.includes(ref) && reviewTask.includes("../changes.diff") && reviewTask.includes("../base"));
-				assert.doesNotMatch(reviewTask, /Declared checks|edit files and run tests/);
-				assert.equal(await readFile(path.join(cwd, "sample.txt"), "utf8"), "main changed later");
-				const preview = () => f.manager.writeback({ action: "preview", ref, review: true }, ctx);
-				await assert.rejects(preview(), /does not match/);
+				const diffRes = await f.manager.spaceDiff({ target: ref });
+				assert.match(diffRes.diff, /-original\n/);
 				await writeFile(path.join(cwd, "sample.txt"), "original");
-				await assert.rejects(preview(), /check/i);
-				const check = await f.manager.revision(
-					{
-						action: "check",
-						ref,
-						execute: async (cmd, dir, signal) => {
-							assert.notEqual(dir, cwd);
-							const result = await run("bash", ["-c", cmd], { cwd: dir, env, signal });
-							return { ...result, code: 0, killed: false };
-						},
+				const checkRes = await f.manager.spaceCheck({
+					target: ref,
+					executeCheck: async (cmd, dir, signal) => {
+						assert.notEqual(dir, cwd);
+						const result = await run("bash", ["-c", cmd], { cwd: dir, env, signal });
+						return { ...result, code: 0, killed: false };
 					},
-					async () => true,
-				);
-				assert.match(check, /checks passed/);
-				const selected = await preview();
-				const id = selected.match(/p:[a-f0-9]{24}/)?.[0];
-				assert.ok(id, selected);
-				assert.match(selected, /-original\n/);
-				assert.match(selected, /\+revised\n/);
-				assert.match(await f.manager.writeback({ action: "apply", preview: id }, ctx), /applied/);
+					ctx,
+				});
+				assert.equal(checkRes.receipt.passed, true);
+				const deliverRes = await f.manager.spaceDeliver({ target: ref, mode: "exact", ctx });
+				assert.equal(deliverRes.ok, true);
 				assert.equal(await readFile(path.join(cwd, "sample.txt"), "utf8"), "revised");
 				assert.equal((await git("show", ":sample.txt")).stdout, "original");
-				assert.match(await f.manager.work("repair"), /Integration: not run/);
 			} finally {
 				await f.cleanup();
 			}

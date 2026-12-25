@@ -5,7 +5,6 @@ import { type ExtensionAPI, type ExtensionContext, SessionManager } from "@earen
 import { type HeraldProfiles, loadHeraldConfig, type ModelPresets } from "../../src/config.ts";
 import type { CoreLaunch, Executor } from "../../src/core.ts";
 import { HeraldManager } from "../../src/manager.ts";
-import type { WorkStrategy } from "../../src/strategy.ts";
 import type { RunDetails } from "../../src/types.ts";
 
 export function details(launch: CoreLaunch): RunDetails {
@@ -32,7 +31,6 @@ export async function fixture(
 	roles: HeraldProfiles = {},
 	models: { modelPresets?: ModelPresets; allowCrossProviderResume?: boolean } = {},
 	persist = false,
-	strategy?: () => WorkStrategy | undefined,
 ) {
 	const cwd = await realpath(await mkdtemp(path.join(tmpdir(), "herald-jobs-")));
 	const configPath = path.join(cwd, "config.json");
@@ -78,7 +76,6 @@ export async function fixture(
 			execute,
 			() => {},
 			(context, title, body, signal) => context.ui.confirm(title, body, { signal }),
-			strategy,
 		);
 	const manager = open();
 	await manager.selectBranch(ctx);

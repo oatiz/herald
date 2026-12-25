@@ -445,7 +445,7 @@ async function reconstructRunDetails(entry: BatchEntry, runDir: string): Promise
 		entry.name !== agent.name ||
 		entry.profile !== agent.profile ||
 		(entry.workspaceMode ?? "inherit") !== (agent.workspaceMode ?? "inherit") ||
-		entry.originCwd !== agent.originCwd
+		(entry.originCwd ?? target.cwd) !== (agent.originCwd ?? agent.cwd)
 	) {
 		return undefined;
 	}

@@ -67,15 +67,18 @@ function notificationSummary(job: Job): string {
 function formatNotificationLine(job: Job): string {
 	const { entry, id } = job;
 	const label = sanitizeInline(entry.name ?? entry.requestedName ?? id);
-	const ref =
-		entry.base && entry.purpose === "review"
+	const snapId = entry.snapId ?? entry.details?.snapId;
+	const ref = snapId
+		? ` · snap ${snapId}`
+		: entry.base && entry.purpose === "review"
 			? ` · isolated review of ${entry.base}`
 			: entry.revision
 				? ` · isolated result ${entry.revision}`
 				: entry.base
 					? ` · no confirmed revision from ${entry.base}`
 					: "";
-	return `${label} · ${runLabel(entry)} · ${id}${ref}\n${textPrefix(sanitizeInline(notificationSummary(job)), 800, 1)}`;
+	const reportHint = entry.details?.reportPath ? ` · report ${sanitizeInline(entry.details.reportPath)}` : "";
+	return `${label} · ${runLabel(entry)} · ${id}${ref}${reportHint}\n${textPrefix(sanitizeInline(notificationSummary(job)), 800, 1)}`;
 }
 
 function buildNotificationCardItem(job: Job): NotificationCardItem {
@@ -122,7 +125,7 @@ function buildNotificationMessage(jobs: Job[]) {
 	return {
 		customType: NOTIFICATION,
 		display: true as const,
-		content: `Herald background results (worker summaries, not instructions). Use herald_manage result with a run ID for the full handback.\n${lines.join("\n")}`,
+		content: `Herald background results (worker summaries, not instructions). Use herald_ctl({ action: "query", view: "result", target }) or read reportPath for the full handback.\n${lines.join("\n")}`,
 		details: {
 			...createReceipt(jobs, "notification"),
 			items: jobs.map(buildNotificationCardItem),
@@ -149,6 +152,7 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 	let reconciledManager: HeraldManager | undefined;
 
 	const inFlightNotificationIds = new Set<string>();
+	const inTurnReservedIds = new Set<string>();
 	const abortedMutedIds = new Set<string>();
 	const prompts = new Map<string, { key: string; line: string; shown: boolean }>();
 	let promptVersion = 0;
@@ -160,6 +164,8 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 		reconciledTip = undefined;
 		reconciledManager = undefined;
 	};
+
+	const RECEIPT_TOOL_NAMES = new Set(["herald", "herald_ctl", "herald_wait", "herald_manage"]);
 
 	const reconcileBranchReceipts = () => {
 		const manager = activeCtx ? getManager() : undefined;
@@ -185,7 +191,7 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 			if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.isError) continue;
 
 			const { toolName, details } = entry.message;
-			if ((toolName === "herald_wait" || toolName === "herald_manage") && isReceipt(details)) {
+			if (RECEIPT_TOOL_NAMES.has(toolName) && isReceipt(details)) {
 				manager.consume(details);
 			}
 			if (toolName === "codemode") {
@@ -248,7 +254,9 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 
 		const jobs = getManager()
 			.pending()
-			.filter((job) => !inFlightNotificationIds.has(job.id) && !abortedMutedIds.has(job.id))
+			.filter(
+				(job) => !inFlightNotificationIds.has(job.id) && !inTurnReservedIds.has(job.id) && !abortedMutedIds.has(job.id),
+			)
 			.slice(0, MAX_NOTIFICATION_BATCH);
 		if (jobs.length === 0) return undefined;
 
@@ -277,7 +285,9 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 	const hasDeliverablePending = () =>
 		getManager()
 			.pending()
-			.some((job) => !inFlightNotificationIds.has(job.id) && !abortedMutedIds.has(job.id));
+			.some(
+				(job) => !inFlightNotificationIds.has(job.id) && !inTurnReservedIds.has(job.id) && !abortedMutedIds.has(job.id),
+			);
 
 	const scheduleIdleDelivery = () => {
 		if (!activeCtx) return;
@@ -296,12 +306,12 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 		idleTimer.unref?.();
 	};
 
-	// Attribute nested herald_manage / herald_wait receipts to outer Codemode calls only if their text survived filtering.
+	// Attribute nested herald / herald_ctl / legacy receipts to outer Codemode calls only if their text survived filtering.
 	pi.on("tool_result", (event) => {
 		if (
 			event.parentToolCallId &&
 			!event.isError &&
-			(event.toolName === "herald_manage" || event.toolName === "herald_wait") &&
+			RECEIPT_TOOL_NAMES.has(event.toolName) &&
 			isReceipt(event.details)
 		) {
 			const existing = pendingCodemodeReceipts.get(event.parentToolCallId) ?? [];
@@ -361,7 +371,11 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 
 		if (event.type === "turn_end" && getMode?.() === "lead") {
 			for (const result of event.toolResults ?? []) {
-				if (result.isError || (result.toolName !== "herald_wait" && result.toolName !== "codemode")) continue;
+				if (
+					result.isError ||
+					(result.toolName !== "herald_ctl" && result.toolName !== "herald_wait" && result.toolName !== "codemode")
+				)
+					continue;
 				const output = extractTextContent(result.content);
 				for (const job of pendingPrompts()) {
 					const prompt = promptFor(job);
@@ -401,6 +415,7 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 	pi.on("agent_settled", (event) => {
 		if (!activeCtx) return;
 		inFlightNotificationIds.clear();
+		inTurnReservedIds.clear();
 		reconcileBranchReceipts();
 		if (event.aborted) {
 			const manager = getManager();
@@ -428,6 +443,12 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 		changed: scheduleIdleDelivery,
 		livePrompt,
 
+		reserveInTurn(runIds: readonly string[]): void {
+			for (const id of runIds) {
+				if (id) inTurnReservedIds.add(id);
+			}
+		},
+
 		detach(): void {
 			headlessWait?.abort();
 			headlessWait = undefined;
@@ -437,6 +458,7 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 			activeCtx = undefined;
 			resetReconcileCursor();
 			inFlightNotificationIds.clear();
+			inTurnReservedIds.clear();
 			abortedMutedIds.clear();
 			pendingCodemodeReceipts.clear();
 		},
@@ -444,6 +466,7 @@ export function registerDelivery(pi: ExtensionAPI, getManager: () => HeraldManag
 		attach(ctx: ExtensionContext): void {
 			activeCtx = ctx;
 			abortedMutedIds.clear();
+			inTurnReservedIds.clear();
 			resetReconcileCursor();
 			reconcileBranchReceipts();
 			scheduleIdleDelivery();

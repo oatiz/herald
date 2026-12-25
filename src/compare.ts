@@ -85,8 +85,9 @@ const COLUMN_WIDTH = 52;
 
 async function patchLines(manager: HeraldManager, job: Job, blind: boolean): Promise<string[]> {
 	const tree = settledTree(job);
-	if (!tree) return ["Diff unavailable"];
-	if (tree.state === "empty") return ["No changes"];
+	const snapId = job.entry.snapId ?? job.entry.details?.snapId;
+	if (!tree && !snapId) return ["Diff unavailable"];
+	if (tree?.state === "empty") return ["No changes"];
 	let patch: string;
 	try {
 		patch = await manager.diff(job);
@@ -121,12 +122,52 @@ function diffExcerpt(patch: string, blind: boolean) {
 	return lines.length ? lines : ["No text diff available"];
 }
 
-function labelCandidates(latest: Job[], group: string) {
+function labelCandidates(latest: Job[], group: string, byCandidateGroup: boolean) {
 	return latest
-		.filter((item) => item.entry.candidateGroupId === group)
+		.filter((item) => (byCandidateGroup ? item.entry.candidateGroupId === group : item.entry.workId === group))
 		.map((item) => ({ job: item, key: createHash("sha256").update(`${group}:${item.entry.agentId}`).digest("hex") }))
 		.sort((a, b) => a.key.localeCompare(b.key))
 		.map(({ job }, i) => ({ job, label: `Candidate ${String.fromCharCode(65 + i)}` }));
+}
+
+function isPanelGroup(candidates: ReadonlyArray<{ job: Job }>): boolean {
+	return candidates.every(({ job }) => {
+		const { entry } = job;
+		const hasTreeOrSnap = Boolean(entry.snapId ?? entry.details?.snapId ?? entry.details?.worktree);
+		if (hasTreeOrSnap) return false;
+		return (
+			entry.purpose === "review" ||
+			entry.authority === "read" ||
+			entry.authority === "verify" ||
+			Boolean(entryReview(entry))
+		);
+	});
+}
+
+function panelReviewLines(entry: BatchEntry, blind: boolean): string[] {
+	const review = entryReview(entry);
+	const handback = entry.details?.handback;
+	const out: string[] = [];
+	if (review) {
+		const findings = review.findings ?? [];
+		const blocking = findings.filter((f) => f.blocking);
+		out.push(`Verdict: ${review.verdict} (${blocking.length} blocking, ${findings.length} total)`);
+		for (const finding of blocking.slice(0, 3)) {
+			out.push(`  - [blocking] ${inline(finding.description, 240)}`);
+		}
+		if (review.missingEvidence) {
+			out.push(`Missing evidence: ${inline(review.missingEvidence, 240)}`);
+		}
+	} else {
+		out.push("Verdict: none");
+	}
+	if (handback?.blockers?.length) {
+		out.push(`Blockers: ${inline(handback.blockers.join("; "), 320)}`);
+	}
+	if (!blind && entry.details?.diversityDegraded) {
+		out.push("Diversity: degraded (model family repeated after fallback)");
+	}
+	return out;
 }
 
 export async function compareCandidates(
@@ -134,13 +175,22 @@ export async function compareCandidates(
 	job: Job,
 	{ blind = false, diff = false }: { blind?: boolean; diff?: boolean } = {},
 ): Promise<string> {
-	const group = job.entry.candidateGroupId;
+	const byCandidateGroup = Boolean(job.entry.candidateGroupId);
+	const isPanelCandidate =
+		!byCandidateGroup &&
+		Boolean(job.entry.workId) &&
+		!job.entry.snapId &&
+		!job.entry.details?.snapId &&
+		!job.entry.details?.worktree &&
+		(job.entry.purpose === "review" || job.entry.authority === "read" || job.entry.authority === "verify");
+	const group = byCandidateGroup ? job.entry.candidateGroupId : isPanelCandidate ? job.entry.workId : undefined;
 	if (!group) return "No candidate group recorded for this run.";
 	const visible = manager.jobs();
 	if (!visible.includes(job)) return "Candidate is not visible on this branch.";
 	const latest = visible.filter((item) => admitted(item.entry) && manager.isLatestRunForAgent(item));
-	const candidates = labelCandidates(latest, group);
+	const candidates = labelCandidates(latest, group, byCandidateGroup);
 	if (candidates.length < 2) return "Fewer than two candidates are visible in this group.";
+	const panel = isPanelGroup(candidates);
 	const files = new Map<string, number>();
 	const complete = candidates.every(({ job }) => settledTree(job));
 	for (const { job } of candidates) {
@@ -150,31 +200,46 @@ export async function compareCandidates(
 	const lines = [
 		blind
 			? "Blind comparison. Source text may identify its author. Cost and duration are hidden until reveal."
-			: "Candidate comparison",
+			: panel
+				? "Panel comparison"
+				: "Candidate comparison",
 	];
 	for (const { job, label } of candidates) {
 		const { entry } = job;
 		const tree = settledTree(job);
-		lines.push("", `${label}${blind ? "" : ` · ${identity(entry)}`} · ${runLabel(entry)}`);
+		const snapId = entry.snapId ?? entry.details?.snapId;
+		lines.push(
+			"",
+			`${label}${blind ? "" : ` · ${identity(entry)}`} · ${runLabel(entry)}${snapId && !blind ? ` · ${snapId}` : ""}`,
+		);
 		if (!blind) lines.push(metrics(entry));
-		if (tree) {
-			const count = tree.changedFiles.length;
-			lines.push(
-				`Changes: ${count} file${count === 1 ? "" : "s"} (+${tree.additions} -${tree.deletions}) · ${tree.state}`,
-			);
-			const unique = tree.changedFiles.filter((file) => files.get(file.path) === 1);
-			const other = complete ? tree.changedFiles.filter((file) => files.get(file.path) !== 1) : tree.changedFiles;
-			const list = (changes: typeof tree.changedFiles) =>
-				blind
-					? changes.length
-					: inline(changes.map((f) => `${f.status} ${f.path} (+${f.additions} -${f.deletions})`).join(", ")) || "none";
-			lines.push(`Unique files: ${complete ? list(unique) : "unknown"}`);
-			if (other.length) lines.push(`${complete ? "Shared files" : "Files"}: ${list(other)}`);
-		} else lines.push("Changes: unknown");
-		lines.push(`Checks: ${checks(entry, blind)}`, `Blocking reviews: ${blockingReviews(job, latest)}`);
+		if (panel) {
+			lines.push(...panelReviewLines(entry, blind));
+		} else {
+			if (tree) {
+				const count = tree.changedFiles.length;
+				lines.push(
+					`Changes: ${count} file${count === 1 ? "" : "s"} (+${tree.additions} -${tree.deletions}) · ${tree.state}`,
+				);
+				const unique = tree.changedFiles.filter((file) => files.get(file.path) === 1);
+				const other = complete ? tree.changedFiles.filter((file) => files.get(file.path) !== 1) : tree.changedFiles;
+				const list = (changes: typeof tree.changedFiles) =>
+					blind
+						? changes.length
+						: inline(changes.map((f) => `${f.status} ${f.path} (+${f.additions} -${f.deletions})`).join(", ")) ||
+							"none";
+				lines.push(`Unique files: ${complete ? list(unique) : "unknown"}`);
+				if (other.length) lines.push(`${complete ? "Shared files" : "Files"}: ${list(other)}`);
+			} else if (snapId) {
+				lines.push(`Changes: snapshot ${snapId}`);
+			} else {
+				lines.push("Changes: unknown");
+			}
+			lines.push(`Checks: ${checks(entry, blind)}`, `Blocking reviews: ${blockingReviews(job, latest)}`);
+		}
 		if (!blind) lines.push(`Approach: ${inline(entry.details?.handback?.summary ?? "") || "unknown"}`);
 	}
-	if (diff) {
+	if (diff && !panel) {
 		lines.push("", "Diff excerpts (each against the base)");
 		for (let i = 0; i < candidates.length; i += 2) {
 			const [left, right] = await Promise.all(

@@ -14,13 +14,8 @@ import { details } from "../fixtures/manager.ts";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
 const textOf = (res: { content: Array<{ type: string; text: string }> }) => res.content[0]?.text ?? "";
-const refOf = (text: string) => {
-	const match = text.match(/v:[a-f0-9]{24}/);
-	assert.ok(match, text);
-	return match[0];
-};
-const previewOf = (text: string) => {
-	const match = text.match(/p:[a-f0-9]{24}/);
+const snapOf = (text: string) => {
+	const match = text.match(/s:[a-f0-9]{24}/);
 	assert.ok(match, text);
 	return match[0];
 };
@@ -195,12 +190,11 @@ if (a !== 'old' && b !== 'old' && a !== b) {
 				: undefined;
 		if (launch.purpose === "review") {
 			const reviewRevision = await sourceRevision(launch.agent.cwd);
-			assert.ok(reviewRevision);
 			const review: Review = { verdict: "pass" };
 			return {
 				...details(launch),
 				...(usage ? { usage } : {}),
-				reviewRevision,
+				...(reviewRevision ? { reviewRevision } : {}),
 				handback: { summary: "Independent review passed.", outcome: "done", review },
 			};
 		}
@@ -240,7 +234,8 @@ if (a !== 'old' && b !== 'old' && a !== b) {
 		session,
 		ctx,
 		herald: tools.get("herald")!,
-		manage: tools.get("herald_manage")!,
+		ctl: tools.get("herald_ctl")!,
+		space: tools.get("herald_space")!,
 		prompts,
 		execCalls,
 		notifications,
@@ -389,38 +384,33 @@ test("issuing a grant requires confirmWriteback approval and declining issues no
 	}
 });
 
-test("active grant auto-approves check, base repair, base review and preview with zero prompts while apply still prompts", async () => {
+test("active grant auto-approves check, snap repair, snap review and stage with zero prompts while deliver still prompts", async () => {
 	const h = await createGrantHarness();
 	try {
-		await h.herald.execute(
+		const initial = await h.herald.execute(
 			"dispatch-initial",
 			{
 				tasks: [
-					{ name: "api", workId: "orders", workspace: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
-					{ name: "web", workId: "orders", workspace: "worktree", task: "web:cursor", checks: ["node pair.mjs"] },
+					{ name: "api", group: "orders", space: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
+					{ name: "web", group: "orders", space: "worktree", task: "web:cursor", checks: ["node pair.mjs"] },
 				],
 			},
 			undefined,
 			undefined,
 			h.ctx,
 		);
-		const apiRef = refOf(
-			textOf(await h.manage.execute("save-api", { action: "save", agent: "api" }, undefined, undefined, h.ctx)),
+		const initRuns = (initial.structuredContent as { runs: Array<{ name: string; snapId?: string }> }).runs;
+		const apiRef = initRuns.find((r) => r.name === "api")!.snapId!;
+		const webRef = initRuns.find((r) => r.name === "web")!.snapId!;
+		const combinedRes = await h.space.execute(
+			"combine",
+			{ action: "combine", target: [apiRef, webRef], group: "orders" },
+			undefined,
+			undefined,
+			h.ctx,
 		);
-		const webRef = refOf(
-			textOf(await h.manage.execute("save-web", { action: "save", agent: "web" }, undefined, undefined, h.ctx)),
-		);
-		const combined = refOf(
-			textOf(
-				await h.manage.execute(
-					"compose",
-					{ action: "compose", revisions: [apiRef, webRef] },
-					undefined,
-					undefined,
-					h.ctx,
-				),
-			),
-		);
+		const combined = (combinedRes.structuredContent as { snapId?: string }).snapId!;
+		assert.match(combined, /^s:[a-f0-9]{24}$/);
 
 		h.setApproveOverlay(true);
 		const issued = await h.runCommand("grant orders checks=2 repairs=1 reviews=1 usd=5");
@@ -432,7 +422,7 @@ test("active grant auto-approves check, base repair, base review and preview wit
 		h.prompts.length = 0;
 
 		const failedCheck = textOf(
-			await h.manage.execute("chk-1", { action: "check", revision: combined }, undefined, undefined, h.ctx),
+			await h.space.execute("chk-1", { action: "check", target: combined }, undefined, undefined, h.ctx),
 		);
 		assert.match(failedCheck, /failed/i);
 		assert.equal(h.prompts.length, 0);
@@ -443,7 +433,7 @@ test("active grant auto-approves check, base repair, base review and preview wit
 				tasks: [
 					{
 						name: "fix-web",
-						base: combined,
+						from: combined,
 						task: "repair:nextCursor",
 						scope: { access: "write", paths: ["web"] },
 					},
@@ -453,11 +443,11 @@ test("active grant auto-approves check, base repair, base review and preview wit
 			undefined,
 			h.ctx,
 		);
-		const repairedRef = refOf(textOf(repairRes));
+		const repairedRef = snapOf(textOf(repairRes));
 		assert.equal(h.prompts.length, 0);
 
 		const passedCheck = textOf(
-			await h.manage.execute("chk-2", { action: "check", revision: repairedRef }, undefined, undefined, h.ctx),
+			await h.space.execute("chk-2", { action: "check", target: repairedRef }, undefined, undefined, h.ctx),
 		);
 		assert.match(passedCheck, /passed/i);
 		assert.equal(h.prompts.length, 0);
@@ -468,8 +458,9 @@ test("active grant auto-approves check, base repair, base review and preview wit
 				tasks: [
 					{
 						name: "audit",
-						purpose: "review",
-						base: repairedRef,
+						authority: "read",
+						review: true,
+						from: repairedRef,
 						task: "Review repaired orders integration.",
 					},
 				],
@@ -481,56 +472,47 @@ test("active grant auto-approves check, base repair, base review and preview wit
 		assert.match(textOf(reviewRes), /pass/i);
 		assert.equal(h.prompts.length, 0);
 
-		const workSummary = textOf(
-			await h.manage.execute("work-1", { action: "work", workId: "orders" }, undefined, undefined, h.ctx),
-		);
+		const grantStatus = await h.runCommand("grant status orders");
 		assert.match(
-			workSummary,
+			grantStatus?.text ?? "",
 			/Grant g:[a-f0-9]{24} · work orders · active · checks 2\/2 · repairs 1\/1 · reviews 1\/1/,
 		);
 
-		const previewText = textOf(
-			await h.manage.execute(
-				"prev-1",
-				{ action: "preview", revision: repairedRef, requireReview: true },
-				undefined,
-				undefined,
-				h.ctx,
-			),
+		const stageRes = await h.space.execute(
+			"stage-1",
+			{ action: "stage", target: repairedRef, group: "orders" },
+			undefined,
+			undefined,
+			h.ctx,
 		);
-		const previewId = previewOf(previewText);
-		assert.equal(h.prompts.length, 0, "preview staging should auto-approve under active grant");
+		assert.equal((stageRes.structuredContent as { ok: boolean }).ok, true);
+		assert.equal(h.prompts.length, 0, "staging should be non-blocking under active grant");
 
 		h.setApproveOverlay(false);
-		const declinedApply = textOf(
-			await h.manage.execute("apply-no", { action: "apply", preview: previewId }, undefined, undefined, h.ctx),
+		const declinedDeliver = await h.space.execute(
+			"deliver-no",
+			{ action: "deliver", target: repairedRef, requireReview: true },
+			undefined,
+			undefined,
+			h.ctx,
 		);
-		assert.match(declinedApply, /Declined/i);
+		assert.match(textOf(declinedDeliver), /Declined|cancelled/i);
 		assert.equal(h.prompts.length, 1);
 		assert.equal(h.prompts[0]?.kind, "overlay");
-		assert.equal(h.prompts[0]?.title, "Apply this exact preview to Main once?");
+		assert.match(h.prompts[0]?.title ?? "", /Deliver s:[a-f0-9]{24} to Main\?/);
 		assert.equal(await readFile(path.join(h.repo, "api"), "utf8"), "old");
 
-		const previewId2 = previewOf(
-			textOf(
-				await h.manage.execute(
-					"prev-2",
-					{ action: "preview", revision: repairedRef, requireReview: true },
-					undefined,
-					undefined,
-					h.ctx,
-				),
-			),
-		);
-		assert.equal(h.prompts.length, 1, "re-staging preview under active grant still needs no prompt");
-
 		h.setApproveOverlay(true);
-		const applied = textOf(
-			await h.manage.execute("apply-ok", { action: "apply", preview: previewId2 }, undefined, undefined, h.ctx),
+		const delivered = await h.space.execute(
+			"deliver-ok",
+			{ action: "deliver", target: repairedRef, requireReview: true },
+			undefined,
+			undefined,
+			h.ctx,
 		);
-		assert.match(applied, /applied/i);
+		assert.equal((delivered.structuredContent as { ok: boolean }).ok, true);
 		assert.equal(h.prompts.length, 2);
-		assert.equal(h.prompts[1]?.title, "Apply this exact preview to Main once?");
+		assert.match(h.prompts[1]?.title ?? "", /Deliver s:[a-f0-9]{24} to Main\?/);
 		assert.equal(await readFile(path.join(h.repo, "api"), "utf8"), "nextCursor");
 		assert.equal(await readFile(path.join(h.repo, "web"), "utf8"), "nextCursor");
 	} finally {
@@ -541,44 +523,44 @@ test("active grant auto-approves check, base repair, base review and preview wit
 test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to interactive confirmation", async () => {
 	const h = await createGrantHarness();
 	try {
-		await h.herald.execute(
+		const initial = await h.herald.execute(
 			"dispatch-initial",
 			{
 				tasks: [
-					{ name: "api", workId: "orders", workspace: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
-					{ name: "web", workId: "orders", workspace: "worktree", task: "web:nextCursor", checks: ["node pair.mjs"] },
+					{ name: "api", group: "orders", space: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
+					{ name: "web", group: "orders", space: "worktree", task: "web:nextCursor", checks: ["node pair.mjs"] },
 				],
 			},
 			undefined,
 			undefined,
 			h.ctx,
 		);
-		const apiRef = refOf(
-			textOf(await h.manage.execute("s1", { action: "save", agent: "api" }, undefined, undefined, h.ctx)),
+		const initRuns = (initial.structuredContent as { runs: Array<{ name: string; snapId?: string }> }).runs;
+		const apiRef = initRuns.find((r) => r.name === "api")!.snapId!;
+		const webRef = initRuns.find((r) => r.name === "web")!.snapId!;
+		const combinedRes = await h.space.execute(
+			"cmp",
+			{ action: "combine", target: [apiRef, webRef], group: "orders" },
+			undefined,
+			undefined,
+			h.ctx,
 		);
-		const webRef = refOf(
-			textOf(await h.manage.execute("s2", { action: "save", agent: "web" }, undefined, undefined, h.ctx)),
-		);
-		const combined = refOf(
-			textOf(
-				await h.manage.execute("cmp", { action: "compose", revisions: [apiRef, webRef] }, undefined, undefined, h.ctx),
-			),
-		);
+		const combined = (combinedRes.structuredContent as { snapId?: string }).snapId!;
 
 		h.setApproveOverlay(true);
 		await h.runCommand('grant orders --check "node pair.mjs" checks=1 repairs=1 reviews=1');
 		h.prompts.length = 0;
 
-		await h.manage.execute("chk-1", { action: "check", revision: combined }, undefined, undefined, h.ctx);
+		await h.space.execute("chk-1", { action: "check", target: combined }, undefined, undefined, h.ctx);
 		assert.equal(h.prompts.length, 0);
 
 		h.setApproveOverlay(false);
 		const secondCheck = textOf(
-			await h.manage.execute("chk-2", { action: "check", revision: combined }, undefined, undefined, h.ctx),
+			await h.space.execute("chk-2", { action: "check", target: combined }, undefined, undefined, h.ctx),
 		);
-		assert.match(secondCheck, /Cancelled/i);
+		assert.match(secondCheck, /Cancelled|declined/i);
 		assert.equal(h.prompts.length, 1);
-		assert.equal(h.prompts[0]?.title, "Check isolated candidate?");
+		assert.match(h.prompts[0]?.title ?? "", /Run isolated checks on s:[a-f0-9]{24}\?/);
 
 		h.setApproveConfirm(false);
 		const unapprovedRepair = await h.herald.execute(
@@ -587,7 +569,7 @@ test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to
 				tasks: [
 					{
 						name: "fix-extra",
-						base: combined,
+						from: combined,
 						task: "repair:nextCursor",
 						checks: ["echo unapproved"],
 					},
@@ -600,24 +582,24 @@ test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to
 		assert.match(textOf(unapprovedRepair), /Cancelled/i);
 		assert.equal(h.prompts.length, 2);
 		assert.equal(h.prompts[1]?.kind, "confirm");
-		assert.equal(h.prompts[1]?.title, "Start a worker from this revision?");
+		assert.equal(h.prompts[1]?.title, "Start a worker from this snapshot?");
 
 		const repair1 = await h.herald.execute(
 			"rep-1",
 			{
-				tasks: [{ name: "fix-1", base: combined, task: "repair:nextCursor" }],
+				tasks: [{ name: "fix-1", from: combined, task: "repair:nextCursor" }],
 			},
 			undefined,
 			undefined,
 			h.ctx,
 		);
 		assert.equal(h.prompts.length, 2);
-		assert.match(textOf(repair1), /v:[a-f0-9]{24}/);
+		assert.match(textOf(repair1), /s:[a-f0-9]{24}/);
 
 		const repair2 = await h.herald.execute(
 			"rep-2",
 			{
-				tasks: [{ name: "fix-2", base: combined, task: "repair:nextCursor" }],
+				tasks: [{ name: "fix-2", from: combined, task: "repair:nextCursor" }],
 			},
 			undefined,
 			undefined,
@@ -625,12 +607,12 @@ test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to
 		);
 		assert.match(textOf(repair2), /Cancelled/i);
 		assert.equal(h.prompts.length, 3);
-		assert.equal(h.prompts[2]?.title, "Start a worker from this revision?");
+		assert.equal(h.prompts[2]?.title, "Start a worker from this snapshot?");
 
 		await h.herald.execute(
 			"rev-1",
 			{
-				tasks: [{ name: "rev-1", purpose: "review", base: combined, task: "Review 1" }],
+				tasks: [{ name: "rev-1", authority: "read", review: true, from: combined, task: "Review 1" }],
 			},
 			undefined,
 			undefined,
@@ -641,7 +623,7 @@ test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to
 		const rev2 = await h.herald.execute(
 			"rev-2",
 			{
-				tasks: [{ name: "rev-2", purpose: "review", base: combined, task: "Review 2" }],
+				tasks: [{ name: "rev-2", authority: "read", review: true, from: combined, task: "Review 2" }],
 			},
 			undefined,
 			undefined,
@@ -649,13 +631,13 @@ test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to
 		);
 		assert.match(textOf(rev2), /Cancelled/i);
 		assert.equal(h.prompts.length, 4);
-		assert.equal(h.prompts[3]?.title, "Review this revision read-only?");
+		assert.equal(h.prompts[3]?.title, "Review this snapshot read-only?");
 
 		h.setCostPerRunUsd(2.0);
 		await h.herald.execute(
 			"cost-run",
 			{
-				tasks: [{ name: "costly", workId: "orders", workspace: "worktree", task: "web:nextCursor" }],
+				tasks: [{ name: "costly", group: "orders", space: "worktree", task: "web:nextCursor" }],
 			},
 			undefined,
 			undefined,
@@ -667,18 +649,11 @@ test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to
 
 		h.setApproveOverlay(false);
 		const usdBlockedCheck = textOf(
-			await h.manage.execute("chk-usd", { action: "check", revision: combined }, undefined, undefined, h.ctx),
+			await h.space.execute("chk-usd", { action: "check", target: combined }, undefined, undefined, h.ctx),
 		);
-		assert.match(usdBlockedCheck, /Cancelled/i);
+		assert.match(usdBlockedCheck, /Cancelled|declined/i);
 		assert.equal(h.prompts.length, 1);
-		assert.equal(h.prompts[0]?.title, "Check isolated candidate?");
-
-		const usdBlockedPreview = textOf(
-			await h.manage.execute("prev-usd", { action: "preview", revision: combined }, undefined, undefined, h.ctx),
-		);
-		assert.match(usdBlockedPreview, /Cancelled/i);
-		assert.equal(h.prompts.length, 2);
-		assert.equal(h.prompts[1]?.title, "Select this write-back preview?");
+		assert.match(h.prompts[0]?.title ?? "", /Run isolated checks on s:[a-f0-9]{24}\?/);
 
 		h.setApproveOverlay(true);
 		await h.runCommand('grant orders --check "node pair.mjs" checks=3 repairs=2 reviews=2 usd=50');
@@ -690,11 +665,11 @@ test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to
 		h.prompts.length = 0;
 		h.setApproveOverlay(false);
 		const postRevokeCheck = textOf(
-			await h.manage.execute("chk-revoked", { action: "check", revision: combined }, undefined, undefined, h.ctx),
+			await h.space.execute("chk-revoked", { action: "check", target: combined }, undefined, undefined, h.ctx),
 		);
-		assert.match(postRevokeCheck, /Cancelled/i);
+		assert.match(postRevokeCheck, /Cancelled|declined/i);
 		assert.equal(h.prompts.length, 1);
-		assert.equal(h.prompts[0]?.title, "Check isolated candidate?");
+		assert.match(h.prompts[0]?.title ?? "", /Run isolated checks on s:[a-f0-9]{24}\?/);
 	} finally {
 		await h.cleanup();
 	}
@@ -703,29 +678,29 @@ test("quota exhaustion, unapproved commands, USD ceiling and revoke fall back to
 test("branch rewind cannot revive spent grant permits stored in SQLite", async () => {
 	const h = await createGrantHarness();
 	try {
-		await h.herald.execute(
+		const initial = await h.herald.execute(
 			"dispatch-initial",
 			{
 				tasks: [
-					{ name: "api", workId: "orders", workspace: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
-					{ name: "web", workId: "orders", workspace: "worktree", task: "web:nextCursor", checks: ["node pair.mjs"] },
+					{ name: "api", group: "orders", space: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
+					{ name: "web", group: "orders", space: "worktree", task: "web:nextCursor", checks: ["node pair.mjs"] },
 				],
 			},
 			undefined,
 			undefined,
 			h.ctx,
 		);
-		const apiRef = refOf(
-			textOf(await h.manage.execute("s1", { action: "save", agent: "api" }, undefined, undefined, h.ctx)),
+		const initRuns = (initial.structuredContent as { runs: Array<{ name: string; snapId?: string }> }).runs;
+		const apiRef = initRuns.find((r) => r.name === "api")!.snapId!;
+		const webRef = initRuns.find((r) => r.name === "web")!.snapId!;
+		const combinedRes = await h.space.execute(
+			"cmp",
+			{ action: "combine", target: [apiRef, webRef], group: "orders" },
+			undefined,
+			undefined,
+			h.ctx,
 		);
-		const webRef = refOf(
-			textOf(await h.manage.execute("s2", { action: "save", agent: "web" }, undefined, undefined, h.ctx)),
-		);
-		const combined = refOf(
-			textOf(
-				await h.manage.execute("cmp", { action: "compose", revisions: [apiRef, webRef] }, undefined, undefined, h.ctx),
-			),
-		);
+		const combined = (combinedRes.structuredContent as { snapId?: string }).snapId!;
 
 		h.setApproveOverlay(true);
 		await h.runCommand('grant orders --check "node pair.mjs" checks=1 repairs=0 reviews=0');
@@ -733,7 +708,7 @@ test("branch rewind cannot revive spent grant permits stored in SQLite", async (
 		h.prompts.length = 0;
 
 		const first = textOf(
-			await h.manage.execute("chk-1", { action: "check", revision: combined }, undefined, undefined, h.ctx),
+			await h.space.execute("chk-1", { action: "check", target: combined }, undefined, undefined, h.ctx),
 		);
 		assert.match(first, /passed/i);
 		assert.equal(h.prompts.length, 0);
@@ -745,11 +720,11 @@ test("branch rewind cannot revive spent grant permits stored in SQLite", async (
 
 		h.setApproveOverlay(false);
 		const retried = textOf(
-			await h.manage.execute("chk-after-rewind", { action: "check", revision: combined }, undefined, undefined, h.ctx),
+			await h.space.execute("chk-after-rewind", { action: "check", target: combined }, undefined, undefined, h.ctx),
 		);
-		assert.match(retried, /Cancelled/i);
+		assert.match(retried, /Cancelled|declined/i);
 		assert.equal(h.prompts.length, 1);
-		assert.equal(h.prompts[0]?.title, "Check isolated candidate?");
+		assert.match(h.prompts[0]?.title ?? "", /Run isolated checks on s:[a-f0-9]{24}\?/);
 	} finally {
 		await h.cleanup();
 	}
@@ -758,8 +733,10 @@ test("branch rewind cannot revive spent grant permits stored in SQLite", async (
 test("model tools cannot issue grants, planning mode blocks issuing grants, and completions include grant", async () => {
 	const h = await createGrantHarness();
 	try {
-		const manageActions: string[] = h.manage.parameters.properties.action.enum ?? [];
-		assert.equal(manageActions.includes("grant"), false);
+		const ctlActions: string[] = h.ctl.parameters.properties.action.enum ?? [];
+		const spaceActions: string[] = h.space.parameters.properties.action.enum ?? [];
+		assert.equal(ctlActions.includes("grant"), false);
+		assert.equal(spaceActions.includes("grant"), false);
 
 		h.setPlanning(true);
 		h.setApproveOverlay(true);
@@ -770,7 +747,7 @@ test("model tools cannot issue grants, planning mode blocks issuing grants, and 
 		assert.equal(h.prompts.length, 0);
 
 		h.setPlanning(false);
-		assert.match(formatHeraldCommandHelp(), /\/herald grant /);
+		assert.match(formatHeraldCommandHelp(), /\/herald admin <.*grant.*>/);
 		const completionCtx = {
 			mode: "lead" as const,
 			config: { profiles: {} },
@@ -784,65 +761,65 @@ test("model tools cannot issue grants, planning mode blocks issuing grants, and 
 			],
 			models: [],
 		};
-		const rootCompletions = buildHeraldCompletions("gr", completionCtx);
-		assert.equal(rootCompletions?.[0]?.value, "grant ");
+		const adminCompletions = buildHeraldCompletions("admin gr", completionCtx);
+		assert.equal(adminCompletions?.[0]?.value, "admin grant ");
 		assert.deepEqual(
-			buildHeraldCompletions("grant ", completionCtx)?.map((item) => item.label),
-			["list", "status", "revoke", "orders"],
+			buildHeraldCompletions("admin grant ", completionCtx)?.map((item) => item.label),
+			["orders", "list", "revoke"],
 		);
-		assert.deepEqual(
-			buildHeraldCompletions("grant revoke ", completionCtx)?.map((item) => item.value),
-			["grant revoke orders"],
-		);
-		assert.deepEqual(
-			buildHeraldCompletions("grant status ", completionCtx)?.map((item) => item.value),
-			["grant status orders"],
-		);
-		assert.ok(buildHeraldCompletions("grant orders ", completionCtx)?.some((item) => item.label === "--check"));
 	} finally {
 		await h.cleanup();
 	}
 });
 
-test("preview staging does not auto-approve when replacing an open preview from another workId", async () => {
+test("group staging keeps staged SnapIds isolated per group without clobbering another group", async () => {
 	const h = await createGrantHarness();
 	try {
-		await h.herald.execute(
+		const initial = await h.herald.execute(
 			"dispatch-two-works",
 			{
 				tasks: [
-					{ name: "other-a", workId: "billing", workspace: "worktree", task: "api:billing", checks: ["node pair.mjs"] },
-					{ name: "ord-a", workId: "orders", workspace: "worktree", task: "api:orders", checks: ["node pair.mjs"] },
+					{ name: "other-a", group: "billing", space: "worktree", task: "api:billing", checks: ["node pair.mjs"] },
+					{ name: "ord-a", group: "orders", space: "worktree", task: "api:orders", checks: ["node pair.mjs"] },
 				],
 			},
 			undefined,
 			undefined,
 			h.ctx,
 		);
-		const billingRef = refOf(
-			textOf(await h.manage.execute("s-b", { action: "save", agent: "other-a" }, undefined, undefined, h.ctx)),
-		);
-		const ordersRef = refOf(
-			textOf(await h.manage.execute("s-o", { action: "save", agent: "ord-a" }, undefined, undefined, h.ctx)),
-		);
+		const runs = (initial.structuredContent as { runs: Array<{ name: string; snapId?: string }> }).runs;
+		const billingRef = runs.find((r) => r.name === "other-a")!.snapId!;
+		const ordersRef = runs.find((r) => r.name === "ord-a")!.snapId!;
 
 		h.setApproveOverlay(true);
-		await h.manage.execute("chk-b", { action: "check", revision: billingRef }, undefined, undefined, h.ctx);
-		await h.manage.execute("prev-b", { action: "preview", revision: billingRef }, undefined, undefined, h.ctx);
+		await h.space.execute("chk-b", { action: "check", target: billingRef }, undefined, undefined, h.ctx);
+		await h.space.execute(
+			"stg-b",
+			{ action: "stage", target: billingRef, group: "billing" },
+			undefined,
+			undefined,
+			h.ctx,
+		);
 
 		await h.runCommand('grant orders --check "node pair.mjs" checks=2 repairs=0 reviews=0');
 		h.prompts.length = 0;
 
-		await h.manage.execute("chk-o", { action: "check", revision: ordersRef }, undefined, undefined, h.ctx);
+		await h.space.execute("chk-o", { action: "check", target: ordersRef }, undefined, undefined, h.ctx);
 		assert.equal(h.prompts.length, 0);
 
-		h.setApproveOverlay(false);
-		const blockedPreview = textOf(
-			await h.manage.execute("prev-o", { action: "preview", revision: ordersRef }, undefined, undefined, h.ctx),
+		const stagedOrders = await h.space.execute(
+			"stg-o",
+			{ action: "stage", target: ordersRef, group: "orders" },
+			undefined,
+			undefined,
+			h.ctx,
 		);
-		assert.match(blockedPreview, /Cancelled/i);
-		assert.equal(h.prompts.length, 1);
-		assert.equal(h.prompts[0]?.title, "Select this write-back preview?");
+		assert.equal((stagedOrders.structuredContent as { ok: boolean }).ok, true);
+		const status = await h.space.execute("stat", { action: "status" }, undefined, undefined, h.ctx);
+		const staged = (status.structuredContent as { status: { stagedGroups: Record<string, { snapId: string }> } }).status
+			.stagedGroups;
+		assert.equal(staged.billing?.snapId, billingRef);
+		assert.equal(staged.orders?.snapId, ordersRef);
 	} finally {
 		await h.cleanup();
 	}

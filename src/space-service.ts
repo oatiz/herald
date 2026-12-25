@@ -978,9 +978,10 @@ export class SpaceService {
 					const siblingSnap = entrySnapId(entry);
 					if (siblingSnap && excludedSnaps.has(siblingSnap)) continue;
 
-					const sameCandidateGroup = Boolean(winnerCandidateGroup && entry.candidateGroupId === winnerCandidateGroup);
-					const sameWorkGroup = Boolean(winnerGroupId && entry.workId === winnerGroupId);
-					if (!sameCandidateGroup && !sameWorkGroup) continue;
+					const isSibling = winnerCandidateGroup
+						? entry.candidateGroupId === winnerCandidateGroup
+						: Boolean(winnerGroupId && entry.workId === winnerGroupId && !entry.candidateGroupId);
+					if (!isSibling) continue;
 
 					seenAgents.add(entry.agentId);
 					const hot = this.snapStore.hotCache.get(entry.agentId);

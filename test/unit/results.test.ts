@@ -77,29 +77,34 @@ test("worker reports preserve outcomes, actionable details, legacy replies and a
 });
 
 test("a long first line and many lines each get an independent budget; only complete results are acknowledged", () => {
-	const long = run("unicode", "🔍证据".repeat(8000));
+	const long = run("unicode", "🔍证据".repeat(12000));
 	const lines = run("lines", "verification\n".repeat(2100));
 	const last = run("last", "Visible final worker");
 	const { text, heraldReads } = workerReports([long, lines, last]);
 	assertBounded(text);
-	assert.ok(Buffer.byteLength(text) < 3 * 4096 + 100);
 	assert.match(text, /🔍证据/);
 	assert.equal(text.match(/Truncated/g)?.length, 2);
-	assert.match(text, /herald_manage result/);
+	assert.match(text, /herald_ctl/);
 	assert.ok(text.endsWith(last.details.output));
 	assert.deepEqual(heraldReads, [last.runId]);
 	const full = workerReports([long], { runDir: "/runs/unicode" });
 	assertBounded(full.text);
 	assert.match(full.text, /Run files: \/runs\/unicode/);
-	assert.match(full.text, /Truncated.*run files/);
+	assert.match(full.text, /Truncated/);
 	assert.deepEqual(full.heraldReads, []);
 });
 
 test("explicit result expands compact reports without changing stored data", () => {
-	const entry = run("changes", `${"x".repeat(8000)}IMPORTANT TAIL`);
-	const compact = workerReports([entry]);
-	assert.doesNotMatch(compact.text, /IMPORTANT TAIL/);
-	assert.deepEqual(compact.heraldReads, []);
+	const entry = run("changes", `${"x".repeat(12000)}IMPORTANT TAIL`);
+	const single = workerReports([entry]);
+	// Under v2 50 KiB dynamic fair-share budget, a single 12 KiB report renders in full without truncation
+	assert.match(single.text, /IMPORTANT TAIL/);
+	assert.deepEqual(single.heraldReads, [entry.runId]);
+	// When concurrent reports exceed 50 KiB total, fair-share truncates while explicit single-run query expands fully
+	const peer1 = run("peer1", "a".repeat(25000));
+	const peer2 = run("peer2", "b".repeat(25000));
+	const crowded = workerReports([entry, peer1, peer2]);
+	assertBounded(crowded.text);
 	const full = workerReports([entry], { runDir: "/runs/changes" });
 	assert.ok(full.text.endsWith(entry.details.output));
 	assert.match(full.text, /IMPORTANT TAIL/);
@@ -114,7 +119,7 @@ test("large batches omit only whole runs and never receipt a missing or partial 
 	assert.ok(heraldReads.length > 0 && heraldReads.length < entries.length);
 	assert.deepEqual(
 		heraldReads,
-		entries.filter((e) => text.includes(`${e.runId}\ntail`)).map((e) => e.runId),
+		entries.filter((e) => text.includes(`${e.runId}\n${e.details.output}`)).map((e) => e.runId),
 	);
 });
 

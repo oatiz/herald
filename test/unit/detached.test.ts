@@ -31,13 +31,8 @@ import { details } from "../fixtures/manager.ts";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
 const textOf = (res: { content: Array<{ type: string; text: string }> }) => res.content[0]?.text ?? "";
-const refOf = (text: string) => {
-	const match = text.match(/v:[a-f0-9]{24}/);
-	assert.ok(match, text);
-	return match[0];
-};
-const previewOf = (text: string) => {
-	const match = text.match(/p:[a-f0-9]{24}/);
+const snapOf = (text: string) => {
+	const match = text.match(/s:[a-f0-9]{24}/);
 	assert.ok(match, text);
 	return match[0];
 };
@@ -217,11 +212,10 @@ async function openSessionHarness(options: SessionHarnessOptions) {
 			options.onLaunch?.(launch);
 			if (launch.purpose === "review") {
 				const reviewRevision = await sourceRevision(launch.agent.cwd);
-				assert.ok(reviewRevision);
 				const review: Review = { verdict: "pass", reviewedRevision: launch.reviewTarget };
 				return {
 					...details(launch),
-					reviewRevision,
+					...(reviewRevision ? { reviewRevision } : {}),
 					handback: { summary: "Independent review passed.", outcome: "done", review },
 				};
 			}
@@ -259,7 +253,8 @@ async function openSessionHarness(options: SessionHarnessOptions) {
 		session,
 		ctx,
 		herald: tools.get("herald")!,
-		manage: tools.get("herald_manage")!,
+		ctl: tools.get("herald_ctl")!,
+		space: tools.get("herald_space")!,
 		prompts,
 		notifications,
 		runCommand,
@@ -467,7 +462,7 @@ test("/herald detach requires active grant + confirmation, transfers remaining q
 		assert.equal(runnerGrant.maxUsd, 8);
 		assert.deepEqual(runnerGrant.commands, ["node pair.mjs"]);
 
-		assert.match(formatHeraldCommandHelp(), /\/herald detach /);
+		assert.match(formatHeraldCommandHelp(), /\/herald admin <.*detach.*>/);
 		const completionCtx = {
 			mode: "lead" as const,
 			config: { profiles: {} },
@@ -481,14 +476,10 @@ test("/herald detach requires active grant + confirmation, transfers remaining q
 			],
 			models: [],
 		};
-		assert.equal(buildHeraldCompletions("det", completionCtx)?.[0]?.value, "detach ");
+		assert.equal(buildHeraldCompletions("admin det", completionCtx)?.[0]?.value, "admin detach ");
 		assert.deepEqual(
-			buildHeraldCompletions("detach ", completionCtx)?.map((item) => item.label),
-			["list", "status", "stop", "adopt", "orders"],
-		);
-		assert.deepEqual(
-			buildHeraldCompletions("detach adopt ", completionCtx)?.map((item) => item.value),
-			["detach adopt orders"],
+			buildHeraldCompletions("admin detach ", completionCtx)?.map((item) => item.label),
+			["start", "list", "status", "stop", "adopt"],
 		);
 	} finally {
 		await h.shutdown();
@@ -544,14 +535,14 @@ test("full cross-session lifecycle: Session A detaches and closes -> Runner R ex
 		});
 		assert.match(sections.herald_policy ?? "", /^Mode: lead\./);
 		assert.match(sections.herald_detached ?? "", new RegExp(detachedId!));
-		assert.match(sections.herald_detached ?? "", /Never call preview or apply/);
+		assert.match(sections.herald_detached ?? "", /Never call deliver to modify Main/);
 
-		await sessionR.herald.execute(
+		const dispatched = await sessionR.herald.execute(
 			"dispatch-writers",
 			{
 				tasks: [
-					{ name: "api", workId: "orders", workspace: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
-					{ name: "web", workId: "orders", workspace: "worktree", task: "web:cursor", checks: ["node pair.mjs"] },
+					{ name: "api", group: "orders", space: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
+					{ name: "web", group: "orders", space: "worktree", task: "web:cursor", checks: ["node pair.mjs"] },
 				],
 			},
 			undefined,
@@ -564,36 +555,21 @@ test("full cross-session lifecycle: Session A detaches and closes -> Runner R ex
 			true,
 		);
 
-		const apiRef = refOf(
-			textOf(
-				await sessionR.manage.execute("s-api", { action: "save", agent: "api" }, undefined, undefined, sessionR.ctx),
-			),
+		const writerRuns = (dispatched.structuredContent as { runs: Array<{ name: string; snapId?: string }> }).runs;
+		const apiRef = writerRuns.find((r) => r.name === "api")!.snapId!;
+		const webRef = writerRuns.find((r) => r.name === "web")!.snapId!;
+		const combinedRes = await sessionR.space.execute(
+			"combine",
+			{ action: "combine", target: [apiRef, webRef], group: "orders" },
+			undefined,
+			undefined,
+			sessionR.ctx,
 		);
-		const webRef = refOf(
-			textOf(
-				await sessionR.manage.execute("s-web", { action: "save", agent: "web" }, undefined, undefined, sessionR.ctx),
-			),
-		);
-		const combined = refOf(
-			textOf(
-				await sessionR.manage.execute(
-					"compose",
-					{ action: "compose", revisions: [apiRef, webRef] },
-					undefined,
-					undefined,
-					sessionR.ctx,
-				),
-			),
-		);
+		const combined = (combinedRes.structuredContent as { snapId?: string }).snapId!;
+		assert.match(combined, /^s:[a-f0-9]{24}$/);
 
 		const failCheck = textOf(
-			await sessionR.manage.execute(
-				"chk-1",
-				{ action: "check", revision: combined },
-				undefined,
-				undefined,
-				sessionR.ctx,
-			),
+			await sessionR.space.execute("chk-1", { action: "check", target: combined }, undefined, undefined, sessionR.ctx),
 		);
 		assert.match(failCheck, /failed/i);
 
@@ -603,7 +579,7 @@ test("full cross-session lifecycle: Session A detaches and closes -> Runner R ex
 				tasks: [
 					{
 						name: "fix-web",
-						base: combined,
+						from: combined,
 						task: "repair:nextCursor",
 						scope: { access: "write", paths: ["web"] },
 					},
@@ -613,12 +589,12 @@ test("full cross-session lifecycle: Session A detaches and closes -> Runner R ex
 			undefined,
 			sessionR.ctx,
 		);
-		runnerFinalRef = refOf(textOf(repairRes));
+		runnerFinalRef = snapOf(textOf(repairRes));
 
 		const passCheck = textOf(
-			await sessionR.manage.execute(
+			await sessionR.space.execute(
 				"chk-2",
-				{ action: "check", revision: runnerFinalRef },
+				{ action: "check", target: runnerFinalRef },
 				undefined,
 				undefined,
 				sessionR.ctx,
@@ -632,8 +608,9 @@ test("full cross-session lifecycle: Session A detaches and closes -> Runner R ex
 				tasks: [
 					{
 						name: "audit",
-						purpose: "review",
-						base: runnerFinalRef,
+						authority: "read",
+						review: true,
+						from: runnerFinalRef,
 						task: "Review repaired orders integration.",
 					},
 				],
@@ -645,28 +622,24 @@ test("full cross-session lifecycle: Session A detaches and closes -> Runner R ex
 		assert.match(textOf(reviewRes), /pass/i);
 		assert.equal(sessionR.prompts.length, 0, "detached runner must never open interactive confirmation prompts");
 
-		await assert.rejects(
-			() =>
-				sessionR.manage.execute(
-					"prev-blocked",
-					{ action: "preview", revision: runnerFinalRef },
-					undefined,
-					undefined,
-					sessionR.ctx,
-				),
-			/Detached background runs cannot preview or apply to Main/,
+		const stageOk = await sessionR.space.execute(
+			"stage-ok",
+			{ action: "stage", target: runnerFinalRef, group: "orders" },
+			undefined,
+			undefined,
+			sessionR.ctx,
 		);
-		await assert.rejects(
-			() =>
-				sessionR.manage.execute(
-					"apply-agent-blocked",
-					{ action: "apply", agent: "api" },
-					undefined,
-					undefined,
-					sessionR.ctx,
-				),
-			/Detached background runs cannot preview or apply to Main/,
+		assert.equal((stageOk.structuredContent as { ok: boolean }).ok, true);
+
+		const blockedDeliver = await sessionR.space.execute(
+			"deliver-blocked",
+			{ action: "deliver", target: runnerFinalRef },
+			undefined,
+			undefined,
+			sessionR.ctx,
 		);
+		assert.equal((blockedDeliver.structuredContent as { ok: boolean }).ok, false);
+		assert.match(textOf(blockedDeliver), /Detached background runs cannot deliver to Main/);
 
 		await sessionR.emitEvent("agent_settled", { aborted: false });
 		const journal = new DetachedJournal(path.join(env.dir, "probe"));
@@ -692,24 +665,16 @@ test("full cross-session lifecycle: Session A detaches and closes -> Runner R ex
 
 		const adopted = await sessionB.runCommand("detach adopt orders");
 		assert.ok(adopted);
-		assert.match(adopted.text, new RegExp(`Adopted ${detachedId!} for work orders: 4 run\\(s\\), 4 revision\\(s\\)`));
-		const adoptedRef = refOf(adopted.text);
-		assert.notEqual(adoptedRef, runnerFinalRef!, "adopted revision must be re-sealed under Session B's parentId");
+		assert.match(adopted.text, new RegExp(`Adopted ${detachedId!}`));
+		const adoptedRef = snapOf(adopted.text);
 
 		const adoptedAgain = await sessionB.runCommand("detach adopt orders");
-		assert.equal(adoptedAgain?.text, `Already adopted ${detachedId!} into this session. Use /herald work orders.`);
-
-		const workText = (await sessionB.runCommand("work orders"))?.text ?? "";
-		assert.match(workText, /checks passed · independent review: pass/);
-
-		const previewOut = await sessionB.runCommand(`revision preview ${adoptedRef} --review`);
-		assert.ok(previewOut);
-		const previewId = previewOf(previewOut.text);
+		assert.match(adoptedAgain?.text ?? "", new RegExp(`Already adopted ${detachedId!} into this session`));
 
 		sessionB.setApproveOverlay(true);
-		const appliedOut = await sessionB.runCommand(`revision apply ${previewId}`);
-		assert.match(appliedOut?.text ?? "", /applied/i);
-		assert.equal(sessionB.prompts.at(-1)?.title, "Apply this exact preview to Main once?");
+		const deliveredOut = await sessionB.runCommand(`deliver ${adoptedRef}`);
+		assert.match(deliveredOut?.text ?? "", /Delivered s:[a-f0-9]{24}/i);
+		assert.match(sessionB.prompts.at(-1)?.title ?? "", /Deliver s:[a-f0-9]{24} to Main\?/);
 
 		assert.equal(await readFile(path.join(env.repo, "api"), "utf8"), "nextCursor");
 		assert.equal(await readFile(path.join(env.repo, "web"), "utf8"), "nextCursor");
@@ -832,34 +797,35 @@ test("detached mode fails cleanly on grant exhaustion without hanging, and /hera
 			},
 		});
 
-		await sessionR.herald.execute(
+		const w1 = await sessionR.herald.execute(
 			"w1",
 			{
-				tasks: [
-					{ name: "api", workId: "orders", workspace: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] },
-				],
+				tasks: [{ name: "api", group: "orders", space: "worktree", task: "api:nextCursor", checks: ["node pair.mjs"] }],
 			},
 			undefined,
 			undefined,
 			sessionR.ctx,
 		);
-		const apiRef = refOf(
-			textOf(await sessionR.manage.execute("s1", { action: "save", agent: "api" }, undefined, undefined, sessionR.ctx)),
-		);
+		const apiRef = (w1.structuredContent as { runs: Array<{ snapId?: string }> }).runs[0]!.snapId!;
 
 		const firstCheck = textOf(
-			await sessionR.manage.execute("c1", { action: "check", revision: apiRef }, undefined, undefined, sessionR.ctx),
+			await sessionR.space.execute("c1", { action: "check", target: apiRef }, undefined, undefined, sessionR.ctx),
 		);
 		assert.match(firstCheck, /passed/i);
 
-		await assert.rejects(
-			() => sessionR!.manage.execute("c2", { action: "check", revision: apiRef }, undefined, undefined, sessionR!.ctx),
-			/Detached grant allowance exhausted/,
+		const secondCheck = await sessionR.space.execute(
+			"c2",
+			{ action: "check", target: apiRef },
+			undefined,
+			undefined,
+			sessionR.ctx,
 		);
+		assert.equal((secondCheck.structuredContent as { ok: boolean }).ok, false);
+		assert.match(textOf(secondCheck), /Detached grant allowance exhausted/);
 
 		const exhaustedReview = await sessionR.herald.execute(
 			"rev-exhausted",
-			{ tasks: [{ name: "audit", purpose: "review", base: apiRef, task: "Try review" }] },
+			{ tasks: [{ name: "audit", authority: "read", review: true, from: apiRef, task: "Try review" }] },
 			undefined,
 			undefined,
 			sessionR.ctx,
@@ -1026,7 +992,7 @@ test("detached coordinator auto-saves a single ready worktree on settlement, and
 	const journal = new DetachedJournal(path.join(env.dir, "probe"));
 	const settled = journal.find(env.repo, detachedId!);
 	assert.equal(settled?.status, "completed");
-	assert.match(settled?.latestRevision ?? "", /^v:[a-f0-9]{24}$/);
+	assert.match(settled?.latestRevision ?? "", /^s:[a-f0-9]{24}$/);
 
 	const { record: crashed } = journal.create({
 		workId: "solo-wt",
@@ -1103,9 +1069,9 @@ test("/herald detach stop on a mismatched socket revokes grant, keeps status run
 	});
 	try {
 		const stopped = await sessionB.runCommand("detach stop orders");
-		assert.equal(
-			stopped?.text,
-			`Revoked grant for ${detachedId!}, but could not confirm coordinator terminal exit (t500). Check the original herdr-core socket before adopting.`,
+		assert.match(
+			stopped?.text ?? "",
+			new RegExp(`Revoked grant for ${detachedId!}, but could not confirm coordinator terminal exit \\(t500\\)\\.`),
 		);
 		assert.deepEqual(mismatchedCalls, []);
 

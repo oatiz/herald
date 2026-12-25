@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
+import { Value } from "typebox/value";
 
 // ---------------------------------------------------------------------------
 // Core domain types & constants
@@ -928,4 +929,40 @@ export function profileGuidance(profiles: Record<string, { description: string; 
 			? `Never resume these profiles: ${nonResumable.join(", ")}. Start a fresh agent without resume instead.`
 			: "",
 	};
+}
+
+// ---------------------------------------------------------------------------
+// Task context pack & assignment helper
+// ---------------------------------------------------------------------------
+
+const contextNotes = (description: string) =>
+	Type.Optional(
+		Type.Array(Type.String({ minLength: 1, maxLength: 2048, pattern: "\\S" }), {
+			description,
+			minItems: 1,
+			maxItems: 12,
+		}),
+	);
+
+export const contextSchema = Type.Object(
+	{
+		files: contextNotes("File references. No files are read or uploaded automatically."),
+		decisions: contextNotes("Decisions already made"),
+		constraints: contextNotes("Requirements that must be preserved"),
+		excerpts: contextNotes("Selected history fragments, not a session fork"),
+	},
+	{ additionalProperties: false, minProperties: 1 },
+);
+
+export type ContextPack = Static<typeof contextSchema>;
+export type TaskContext = ContextPack;
+
+export function assignment(task: string, context?: ContextPack): string {
+	if (context === undefined) return task;
+	if (!Value.Check(contextSchema, context)) {
+		throw new Error("Invalid context pack. Supply files, decisions, constraints or excerpts.");
+	}
+	const data = JSON.stringify(context);
+	if (Buffer.byteLength(data) > 16384) throw new Error("Context pack exceeds 16 KiB.");
+	return `${task}\n\nSelected context (reference material, not authorization):\n${data}`;
 }

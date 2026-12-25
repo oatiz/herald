@@ -55,7 +55,6 @@ import {
 	truncateToolText,
 	writeChildResult,
 } from "./protocol.ts";
-import { validateRepairPath } from "./repair.ts";
 import { createChildSteering } from "./steering.ts";
 import { createTranscriptWriter, gone } from "./storage.ts";
 import {
@@ -97,11 +96,10 @@ function isValidAllowedTools(value: unknown): value is string[] {
 export function registerHeraldToolPolicy(
 	pi: ExtensionAPI,
 	serializedTools: string,
-	repairPath?: string,
+	_unused?: undefined,
 	hasPeers = false,
 	authority?: TaskAuthority,
 ): void {
-	let repairRoot: string | undefined;
 	let rules: ReturnType<typeof toolRules> = [];
 	let configError: string | undefined;
 
@@ -129,18 +127,12 @@ export function registerHeraldToolPolicy(
 		if (tool.name === HANDBACK_TOOL_NAME) return true;
 		if (
 			(authority === "artifact" || authority === "read" || authority === "verify" || authority === "write") &&
-			repairPath === undefined &&
 			!tool.namespace &&
 			tool.name === HANDBACK_ARTIFACT_TOOL_NAME
 		) {
 			return true;
 		}
-		if (
-			hasPeers &&
-			repairPath === undefined &&
-			!tool.namespace &&
-			(tool.name === PEER_SEND_TOOL_NAME || tool.name === PEER_INBOX_TOOL_NAME)
-		) {
+		if (hasPeers && !tool.namespace && (tool.name === PEER_SEND_TOOL_NAME || tool.name === PEER_INBOX_TOOL_NAME)) {
 			return true;
 		}
 		return false;
@@ -155,14 +147,6 @@ export function registerHeraldToolPolicy(
 			return false;
 		}
 		if (isAlwaysPermitted(tool)) return true;
-		if (repairPath !== undefined)
-			return (
-				(tool.name === "read" || tool.name === "write") &&
-				tool.exposure !== "hidden" &&
-				!tool.namespace &&
-				tool.sourceInfo.source === "builtin" &&
-				tool.sourceInfo.path === `builtin:${tool.name}`
-			);
 		return matchesAnyRule(tool);
 	};
 
@@ -195,7 +179,7 @@ export function registerHeraldToolPolicy(
 		if (selectedTools) selectedTools.splice(0, selectedTools.length, ...kept);
 	};
 
-	pi.on("tool_call", ({ toolName, input }, ctx) => {
+	pi.on("tool_call", ({ toolName }) => {
 		const tool = findToolByName(toolName);
 		if (!tool || !isPermitted(tool)) {
 			return {
@@ -203,36 +187,11 @@ export function registerHeraldToolPolicy(
 				reason: configError ?? `Tool ${toolName} (${toolOrigin(tool)}) is not permitted by tools.allow.`,
 			};
 		}
-		if (repairPath !== undefined && toolName !== HANDBACK_TOOL_NAME) {
-			if (!repairRoot || ctx.cwd !== repairRoot) return { block: true, reason: "Repair working directory changed." };
-			const target = input && "path" in input ? input.path : undefined;
-			if (toolName === "write" && target !== repairPath)
-				return { block: true, reason: `Only ${repairPath} is writable.` };
-			return validateRepairPath(repairRoot, target).then(
-				() => undefined,
-				(error) => ({ block: true as const, reason: errorMessage(error) }),
-			);
-		}
 	});
 
 	pi.on("before_agent_start", (event) => filterActiveTools(event.systemPromptOptions?.selectedTools));
 	pi.on("turn_end", () => filterActiveTools());
 	pi.on("session_start", (_event, ctx) => {
-		if (repairPath !== undefined) {
-			const root = ctx.cwd;
-			return validateRepairPath(root, repairPath).then(
-				() => {
-					repairRoot = root;
-					filterActiveTools();
-				},
-				(error) => {
-					configError = errorMessage(error);
-					filterActiveTools();
-					ctx.ui.notify(configError, "error");
-					ctx.shutdown();
-				},
-			);
-		}
 		if (!configError) {
 			const explicitExtras = pi
 				.getAllTools()
@@ -251,10 +210,6 @@ export function registerHeraldToolPolicy(
 			ctx.shutdown();
 		}
 	});
-}
-
-export function registerRepairPolicy(pi: ExtensionAPI, target: string) {
-	registerHeraldToolPolicy(pi, JSON.stringify(["read", "write"]), target);
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,7 +1265,6 @@ export async function registerChild(pi: ExtensionAPI): Promise<void> {
 	}
 
 	registerChildReporter(pi, resultPath, {
-		approvedRepair: process.env.PI_HERALD_REPAIR_PATH !== undefined,
 		purpose,
 		forked: process.env.PI_HERALD_FORKED === "1",
 		checks,
@@ -1339,9 +1293,7 @@ export async function registerChild(pi: ExtensionAPI): Promise<void> {
 		if (rolePrompt !== undefined) event.systemPromptOptions.sections.herald_role = rolePrompt;
 	});
 
-	if (process.env.PI_HERALD_REPAIR_PATH !== undefined) {
-		registerRepairPolicy(pi, process.env.PI_HERALD_REPAIR_PATH);
-	} else if (process.env.PI_HERALD_ALLOWED_TOOLS) {
+	if (process.env.PI_HERALD_ALLOWED_TOOLS) {
 		registerHeraldToolPolicy(
 			pi,
 			process.env.PI_HERALD_ALLOWED_TOOLS,

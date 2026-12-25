@@ -747,7 +747,7 @@ test("Work inspection preserves unread runs until Tab opens the focused agent", 
 		click("w Work");
 		assert.match(frame(), /No work/);
 		key("\r");
-		assert.match(frame(), /Herald Work/);
+		assert.match(frame(), /Herald Groups/);
 
 		await f.manager.dispatch(
 			[{ name: "writer", task: "write", workId: "feature", workGoal: "展示订单运费" }],
@@ -757,9 +757,9 @@ test("Work inspection preserves unread runs until Tab opens the focused agent", 
 		await f.manager.dispatch([{ name: "critic", task: "review", purpose: "review", workId: "feature" }], false, ctx);
 		ui.changed();
 		const work = frame();
-		assert.match(work, /展示订单运费.*checks failed/);
-		assert.match(work, /Work feature/);
-		assert.match(work, /Herald Work history/);
+		assert.match(work, /展示订单运费.*checks-failed/);
+		assert.match(work, /Group feature/);
+		assert.match(work, /Group runs/);
 		assert.match(work, /Enter.*[Ii]nspect/);
 		assert.match(work, /writer.*checks: failed.*bun test.*exit 1/);
 		assert.match(work, /critic.*review: pass/);
@@ -779,13 +779,13 @@ test("Work inspection preserves unread runs until Tab opens the focused agent", 
 				assert.ok(!row.replaceAll("\x1b[0m", "").includes("\x1b"));
 			}
 		}
-		key("\x1b[A");
+		key("\x1b[B");
 		assert.doesNotMatch(frame(), /critic/);
 		click("展示订单运费");
 		assert.match(frame(), /critic/);
-		key("1");
+		key("2");
 		assert.doesNotMatch(frame(), /critic/);
-		key("j");
+		key("k");
 		assert.match(frame(), /critic/);
 		overlay.handleMouse?.({
 			type: "wheel",
@@ -799,22 +799,22 @@ test("Work inspection preserves unread runs until Tab opens the focused agent", 
 			shift: false,
 			alt: false,
 			ctrl: false,
-			wheelDelta: -1,
+			wheelDelta: 1,
 		});
 		assert.doesNotMatch(frame(), /critic/);
-		key("\x1b[B");
+		key("\x1b[A");
 		for (const shortcut of ["a", "D", "s", "r", "n", "x"]) key(shortcut);
 		assert.match(frame(), /critic/);
 		assert.equal(ui.dockJobs().length, 3);
 		key("\r");
-		assert.match(frame(), /Inspecting work/);
+		assert.match(frame(), /Inspecting group/);
 		await new Promise<void>((resolve) => setImmediate(resolve));
-		assert.match(frame(), /Work · feature/);
-		assert.match(frame(), /Goal: 展示订单运费/);
-		assert.match(frame(), /Open focused agent/);
+		assert.match(frame(), /Group · feature/);
+		assert.match(frame(), /Status: checks-failed/);
+		assert.match(frame(), /Review: pass · Checks: failed/);
 		assert.equal(ui.dockJobs().length, 3, "reading Work does not mark a worker seen");
 		key("\x1b");
-		assert.match(frame(), /Herald Work/);
+		assert.match(frame(), /Herald Groups/);
 		key("\t");
 		assert.match(frame(), /Herald Agents/);
 		assert.match(frame(), /Summary for write/);

@@ -12,6 +12,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import type { AgentDefinition } from "./agent-catalog.ts";
 import {
 	buildProfileTemplateAllowlist,
 	type ConfigMutation,
@@ -304,8 +305,7 @@ export interface HeraldConfigHost {
 	setMode(mode: HeraldMode): void;
 	hasModeOverride(): boolean;
 	resetMode(): void;
-	strategy?(): string | null | undefined;
-	setStrategy?(value: string | null | undefined): void;
+	effectiveAgents?(): readonly AgentDefinition[];
 	getBranchOverride(profile?: string): ModelChoice | undefined;
 	setBranchOverride(profile: string | undefined, choice: ModelChoice | null): void;
 	parentChoice(): ModelChoice | undefined;
@@ -315,13 +315,13 @@ export interface HeraldConfigHost {
 
 type ConfigRowAction =
 	| { kind: "session-mode" }
-	| { kind: "session-strategy" }
 	| { kind: "session-model"; profile?: string }
 	| { kind: "global-mode" }
 	| { kind: "global-concurrency" }
 	| { kind: "global-cross-provider" }
 	| { kind: "global-worktree-backend" }
 	| { kind: "global-worktree-auto-jj" }
+	| { kind: "global-agent"; agent: string }
 	| { kind: "global-profile"; profile: string }
 	| { kind: "global-new-profile" }
 	| { kind: "global-preset"; preset: string }
@@ -475,44 +475,30 @@ export class HeraldConfigView {
 			},
 		];
 
-		const strategies = cfg.strategies ?? {};
-		const override = this.host.strategy?.();
-		if (this.host.setStrategy && (Object.keys(strategies).length || override !== undefined)) {
-			const name = override === undefined ? cfg.strategy : override;
-			const item = name && Object.hasOwn(strategies, name) ? strategies[name] : undefined;
-			const paused = item && mode !== "lead";
-			rows.push({
-				section: "Branch Policy",
-				label: "Lead strategy",
-				value: !name ? "off" : !item ? `${name} (unavailable)` : paused ? `${name} · paused (lead only)` : name,
-				badge: override === undefined ? "global" : "branch",
-				details: [
-					...(item
-						? [item.description]
-						: name
-							? ["Strategy unavailable. Choose another or reset to the default."]
-							: []),
-					...(paused ? ["Switch to lead mode to use this strategy."] : []),
-					`Default: ${cfg.strategy ?? "off"}. Enter to choose${override === undefined ? "" : ", R to reset"}.`,
-				],
-				action: { kind: "session-strategy" },
-				canReset: override !== undefined,
-			});
-		}
-
+		const catalogAgents = this.host.effectiveAgents?.() ?? [];
+		const agentNames = new Set<string>(Object.keys(cfg.profiles));
+		for (const def of catalogAgents) agentNames.add(def.name);
+		const catalogByName = new Map(catalogAgents.map((def) => [def.name, def]));
 		const profileEntries: Array<{ profile?: string; label: string }> = [
-			{ profile: undefined, label: "<default> (no profile)" },
-			...Object.keys(cfg.profiles).map((name) => ({ profile: name, label: name })),
+			{ profile: undefined, label: "<default> (no agent)" },
+			...[...agentNames].sort().map((name) => ({ profile: name, label: name })),
 		];
 
 		for (const item of profileEntries) {
 			const branchOverride = this.host.getBranchOverride(item.profile);
 			const profileSpec = item.profile ? cfg.profiles[item.profile] : undefined;
+			const catalogSpec = item.profile ? catalogByName.get(item.profile) : undefined;
 			const inheritedLabel = profileSpec?.preset
 				? `@${profileSpec.preset} (${profileSpec.model ?? "—"} · ${profileSpec.thinking ?? "—"})`
 				: profileSpec?.model
 					? `${profileSpec.model} · ${profileSpec.thinking ?? parent?.thinking ?? "off"}`
-					: formatChoice(parent);
+					: catalogSpec?.preset
+						? `@${catalogSpec.preset}`
+						: catalogSpec?.model
+							? `${catalogSpec.model}${catalogSpec.thinking ? ` · ${catalogSpec.thinking}` : ""}`
+							: catalogSpec?.tier
+								? `tier:${catalogSpec.tier}`
+								: formatChoice(parent);
 			const value = branchOverride ? formatChoice(branchOverride) : inheritedLabel;
 			const badge = branchOverride
 				? "branch"
@@ -520,13 +506,16 @@ export class HeraldConfigView {
 					? `@${profileSpec.preset}`
 					: profileSpec?.model
 						? "profile"
-						: "parent";
+						: catalogSpec
+							? catalogSpec.source
+							: "parent";
 			const details = [
 				branchOverride
 					? `Temporary branch override for fresh runs. Press R to clear back to ${inheritedLabel}.`
 					: `Applies to new runs on this branch only. Press Enter to override model/thinking.`,
 			];
-			if (profileSpec?.description) details.push(profileSpec.description);
+			const description = catalogSpec?.description ?? profileSpec?.description;
+			if (description) details.push(description);
 			rows.push({
 				section: "Branch Model Overrides (new runs)",
 				label: item.label,
@@ -624,6 +613,30 @@ export class HeraldConfigView {
 			});
 		}
 
+		const catalogAgents = this.host.effectiveAgents?.() ?? [];
+		for (const def of catalogAgents) {
+			if (Object.hasOwn(config.profiles, def.name)) continue;
+			const modelLabel = def.preset
+				? `@${def.preset}`
+				: def.model
+					? `${def.model}${def.thinking ? ` · ${def.thinking}` : ""}`
+					: def.tier
+						? `tier:${def.tier}`
+						: "inherit parent";
+			rows.push({
+				section: "Effective Agents (catalog)",
+				label: def.name,
+				value: `${def.authority} · ${modelLabel}`,
+				badge: def.source,
+				details: [
+					def.description,
+					`Authority: ${def.authority} · Layer: ${def.source}`,
+					...(def.filePath ? [`Source: ${shortenHome(def.filePath)}`] : []),
+				],
+				action: { kind: "global-agent", agent: def.name },
+			});
+		}
+
 		rows.push({
 			section: "Profiles",
 			label: "+ New profile",
@@ -686,33 +699,6 @@ export class HeraldConfigView {
 				onConfirm: (val) => {
 					this.host.setMode(val as HeraldMode);
 					this.setNotice(`Branch mode set to ${val}.`, "success");
-				},
-			};
-			return;
-		}
-
-		if (action.kind === "session-strategy") {
-			const { strategy, strategies = {} } = this.host.getConfig();
-			const current = this.host.strategy?.();
-			const options = [
-				{ value: "reset", label: `inherit · Use global default (${strategy ?? "off"})` },
-				{ value: "off", label: "off · Disable on this branch" },
-				...Object.entries(strategies).map(([value, spec]) => ({ value, label: `${value} · ${spec.description}` })),
-			];
-			if (current && !Object.hasOwn(strategies, current)) {
-				options.push({ value: current, label: `${current} · unavailable` });
-			}
-			this.menu = {
-				title: this.host.mode() === "lead" ? "Lead strategy" : "Lead strategy · paused until lead mode",
-				options,
-				selectedIndex: options.findIndex((o) => o.value === (current === undefined ? "reset" : (current ?? "off"))),
-				onConfirm: (value) => {
-					if (value !== "reset" && value !== "off" && !Object.hasOwn(this.host.getConfig().strategies ?? {}, value)) {
-						this.setNotice("Strategy unavailable. Choose another or reset.", "warning");
-						return;
-					}
-					this.host.setStrategy?.(value === "reset" ? undefined : value === "off" ? null : value);
-					this.setNotice(value === "reset" ? "Using the default strategy." : `Branch strategy: ${value}.`, "success");
 				},
 			};
 			return;
@@ -936,11 +922,6 @@ export class HeraldConfigView {
 		if (row.action.kind === "session-mode") {
 			this.host.resetMode();
 			this.setNotice(`Branch mode reset to global default (${this.host.mode()}).`, "success");
-			return;
-		}
-		if (row.action.kind === "session-strategy") {
-			this.host.setStrategy?.(undefined);
-			this.setNotice("Using the default strategy.", "success");
 			return;
 		}
 		if (row.action.kind === "session-model") {

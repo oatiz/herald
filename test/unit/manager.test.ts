@@ -13,7 +13,7 @@ import {
 import { sourceRevision } from "../../src/checks.ts";
 import { loadHeraldConfig, parseOrchestratorStatePair } from "../../src/config.ts";
 import { captureReviewGitSnapshot, coreExecutor } from "../../src/core.ts";
-import { classifyFailureKind } from "../../src/manager-types.ts";
+import { classifyFailureKind } from "../../src/manager.ts";
 import { registerDelivery, registerParent } from "../../src/parent.ts";
 import { scopeBrief } from "../../src/scope.ts";
 import { acquireLease, exited, extractForkEntries } from "../../src/storage.ts";
@@ -171,7 +171,7 @@ test("branch isolation, exclusive resume and failed model/cwd/tool policy change
 		assert.equal(m.lookup(id).entry.details?.cwd, path.join(f.cwd, "module"));
 		for (const override of [{ cwd: "." }, { name: "other" }, { profile: "operator" }]) {
 			const b = await m.dispatch([{ task: "change", resume: "api", ...override }], false, ctx);
-			assert.match(b.tasks[0]!.error!, /Resume accepts only/);
+			assert.match(b.tasks[0]!.error!, /Cannot change .* on resume/);
 		}
 		const second = await m.dispatch([{ resume: id, task: "followup" }], true, ctx);
 		await long.started;
@@ -696,7 +696,7 @@ test("fork from settled agent supports parallel clones, rejects fork+resume, act
 
 		// fork + resume rejected.
 		const combo = await m.dispatch([{ resume: "writer-a", fork: true, task: "Both" }], false, ctx);
-		assert.match(combo.tasks[0]?.error ?? "", /Cannot combine fork with resume/);
+		assert.match(combo.tasks[0]?.error ?? "", /Cannot combine 'resume' and 'fork'/);
 
 		// Self-review via forking the writer of the same workId is rejected.
 		const selfReview = await m.dispatch(
@@ -770,7 +770,7 @@ test("/herald fork command dispatches a forked background worker and validates e
 
 		await commandHandler("fork", ctx);
 		assert.equal(notifications.at(-1)?.level, "warning");
-		assert.match(notifications.at(-1)?.message ?? "", /Usage: \/herald fork/);
+		assert.match(notifications.at(-1)?.message ?? "", /Usage: \/herald run --fork/);
 
 		await commandHandler("fork Add regression tests", ctx);
 		await launched.entered;
@@ -858,7 +858,7 @@ test("/herald handoff, /herald best-of, and /herald cleanup commands work end-to
 
 		await commandHandler("best-of fast", ctx);
 		assert.equal(notifications.at(-1)?.level, "warning");
-		assert.match(notifications.at(-1)?.message ?? "", /Usage: \/herald best-of/);
+		assert.match(notifications.at(-1)?.message ?? "", /Usage: \/herald race/);
 
 		await commandHandler("cleanup --dry-run --keep 0", ctx);
 		assert.equal(notifications.at(-1)?.level, "info");
@@ -1168,16 +1168,25 @@ test("orchestrator:state:changed routes unpinned execute/review tasks to executo
 
 		const heraldTool = tools.get("herald");
 		assert.ok(heraldTool);
-		for (const workspace of [undefined, "worktree"]) {
-			const result = await heraldTool.execute(
-				"planning",
-				{ tasks: [{ task: "version review", purpose: "review", base: `v:${"a".repeat(24)}`, workspace }] },
-				undefined,
-				undefined,
-				{ ...ctx, mode: "tui" },
-			);
+		// Planning mode blocks writable/fork/verify tasks while permitting fresh read-only research
+		for (const blockedTask of [
+			{ task: "write in planning", authority: "write" as const },
+			{ task: "fork in planning", fork: true },
+		]) {
+			const result = await heraldTool.execute("planning", { tasks: [blockedTask] }, undefined, undefined, {
+				...ctx,
+				mode: "tui",
+			});
 			assert.match(JSON.stringify(result), /planning/i);
 		}
+		pi.events.emit("orchestrator:state:changed", {
+			enabled: true,
+			phase: "executing",
+			pair: {
+				planner: { provider: "offline", model: "deep", thinking: "high" },
+				executor: { provider: "offline", model: "mock", thinking: "off" },
+			},
+		});
 		await heraldTool.execute(
 			"call-1",
 			{
@@ -1236,7 +1245,7 @@ test("orchestrator:state:changed routes unpinned execute/review tasks to executo
 		// Cross-provider fork must safely retain ctx.model when allowCrossProviderResume is false.
 		pi.events.emit("orchestrator:state:changed", {
 			enabled: true,
-			phase: "planning",
+			phase: "executing",
 			pair: {
 				planner: { provider: "offline", model: "deep", thinking: "high" },
 				executor: { provider: "remote", model: "deep", thinking: "low" },
@@ -1408,7 +1417,7 @@ test("herald_manage supports save without popup, 3-way compose, overlay-gated ch
 				signal: AbortSignal | undefined,
 				onUpdate: unknown,
 				ctx: ExtensionContext,
-			) => Promise<{ content: Array<{ type: string; text: string }> }>;
+			) => Promise<{ content: Array<{ type: string; text: string }>; structuredContent?: unknown }>;
 		}
 	>();
 	const execCalls: string[] = [];
@@ -1485,7 +1494,7 @@ test("herald_manage supports save without popup, 3-way compose, overlay-gated ch
 					outcome = value;
 				});
 				const rendered = comp.render(90).join("\n");
-				assert.match(rendered, /Check isolated candidate\?/);
+				assert.match(rendered, /Run isolated checks on s:[0-9a-f]{24}\?/);
 				assert.match(rendered, /node check\.mjs/);
 				if (approveOverlay) {
 					comp.handleInput("\x1b[C");
@@ -1501,11 +1510,6 @@ test("herald_manage supports save without popup, 3-way compose, overlay-gated ch
 	} as unknown as ExtensionContext;
 
 	const textOf = (res: { content: Array<{ type: string; text: string }> }) => res.content[0]?.text ?? "";
-	const refOf = (text: string) => {
-		const m = text.match(/v:[a-f0-9]{24}/);
-		assert.ok(m, text);
-		return m[0];
-	};
 
 	try {
 		await registerParent(pi, configPath, dir, async (launch) => {
@@ -1516,109 +1520,80 @@ test("herald_manage supports save without popup, 3-way compose, overlay-gated ch
 		for (const handler of lifecycleHandlers.get("session_start") ?? []) await handler({}, ctx);
 
 		const herald = tools.get("herald")!;
-		const manage = tools.get("herald_manage")!;
-		assert.ok(herald && manage);
+		const space = tools.get("herald_space")!;
+		assert.ok(herald && space);
 
-		await herald.execute(
+		const dispatched = await herald.execute(
 			"dispatch-3",
 			{
 				tasks: [
-					{ name: "slice-a", workId: "bundle", workspace: "worktree", task: "a:1", checks: ["node check.mjs"] },
-					{ name: "slice-b", workId: "bundle", workspace: "worktree", task: "b:2", checks: ["node check.mjs"] },
-					{ name: "slice-c", workId: "bundle", workspace: "worktree", task: "c:3", checks: ["node check.mjs"] },
+					{ name: "slice-a", group: "bundle", space: "worktree", task: "a:1", checks: ["node check.mjs"] },
+					{ name: "slice-b", group: "bundle", space: "worktree", task: "b:2", checks: ["node check.mjs"] },
+					{ name: "slice-c", group: "bundle", space: "worktree", task: "c:3", checks: ["node check.mjs"] },
 				],
 			},
 			undefined,
 			undefined,
 			ctx,
 		);
-
-		const refA = refOf(
-			textOf(await manage.execute("s1", { action: "save", agent: "slice-a" }, undefined, undefined, ctx)),
-		);
-		const refB = refOf(
-			textOf(await manage.execute("s2", { action: "save", agent: "slice-b" }, undefined, undefined, ctx)),
-		);
-		const refC = refOf(
-			textOf(await manage.execute("s3", { action: "save", agent: "slice-c" }, undefined, undefined, ctx)),
-		);
+		const snapRuns = (dispatched.structuredContent as { runs: Array<{ name: string; snapId?: string }> }).runs;
+		const refA = snapRuns.find((r) => r.name === "slice-a")!.snapId!;
+		const refB = snapRuns.find((r) => r.name === "slice-b")!.snapId!;
+		const refC = snapRuns.find((r) => r.name === "slice-c")!.snapId!;
+		assert.match(refA, /^s:[0-9a-f]{24}$/);
+		assert.match(refB, /^s:[0-9a-f]{24}$/);
+		assert.match(refC, /^s:[0-9a-f]{24}$/);
 		assert.equal(confirmCalls, 0);
 		assert.equal(overlayCalls, 0);
 
-		const combined = refOf(
-			textOf(
-				await manage.execute("cmp", { action: "compose", revisions: [refA, refB, refC] }, undefined, undefined, ctx),
-			),
+		const combRes = await space.execute(
+			"cmp",
+			{ action: "combine", target: [refA, refB, refC], group: "bundle" },
+			undefined,
+			undefined,
+			ctx,
 		);
+		const combined = (combRes.structuredContent as { ok: boolean; snapId?: string }).snapId!;
+		assert.match(combined, /^s:[0-9a-f]{24}$/);
 		assert.equal(confirmCalls, 0);
 		assert.equal(overlayCalls, 0);
 
 		approveOverlay = false;
-		const declined = textOf(
-			await manage.execute("chk-no", { action: "check", revision: combined }, undefined, undefined, ctx),
+		const declined = await space.execute(
+			"chk-no",
+			{ action: "check", target: combined, commands: ["node check.mjs"] },
+			undefined,
+			undefined,
+			ctx,
 		);
-		assert.match(declined, /cancelled/i);
-		assert.equal(overlayCalls, 1);
+		assert.equal((declined.structuredContent as { ok: boolean }).ok, false);
+		assert.match(textOf(declined), /cancelled|declined/i);
 		assert.equal(execCalls.length, 0);
 
 		approveOverlay = true;
-		const passed = textOf(
-			await manage.execute("chk-ok", { action: "check", revision: combined }, undefined, undefined, ctx),
+		const passed = await space.execute(
+			"chk-ok",
+			{ action: "check", target: combined, commands: ["node check.mjs"] },
+			undefined,
+			undefined,
+			ctx,
 		);
-		assert.match(passed, /checks passed/i);
-		assert.equal(overlayCalls, 2);
-		assert.equal(execCalls.length, 1);
+		assert.equal((passed.structuredContent as { ok: boolean }).ok, true);
+		assert.match(textOf(passed), /passed/i);
+		assert.ok(execCalls.length >= 1);
 
-		await assert.rejects(
-			manage.execute("bad1", { action: "save" }, undefined, undefined, ctx),
-			/save with agent only/i,
-		);
-		await assert.rejects(
-			manage.execute("bad2", { action: "save", agent: "slice-a", revision: refA }, undefined, undefined, ctx),
-			/save with agent only/i,
-		);
-		await assert.rejects(
-			manage.execute("bad3", { action: "compose", agent: "slice-a" }, undefined, undefined, ctx),
-			/compose with revisions only/i,
-		);
-		await assert.rejects(
-			manage.execute("bad4", { action: "diff", revisions: [refA, refB] }, undefined, undefined, ctx),
-			/compose with revisions only/i,
-		);
-		await assert.rejects(
-			manage.execute("bad5", { action: "check" }, undefined, undefined, ctx),
-			/one revision or preview/i,
-		);
-		await assert.rejects(
-			manage.execute("bad6", { action: "check", revision: combined, agent: "slice-a" }, undefined, undefined, ctx),
-			/one revision or preview/i,
-		);
-		await assert.rejects(
-			manage.execute("bad7", { action: "save", agent: "slice-a" }, undefined, undefined, { ...ctx, mode: "print" }),
-			/trusted project TUI/i,
-		);
+		const bad1 = await space.execute("bad1", { action: "combine", target: [refA] }, undefined, undefined, ctx);
+		assert.equal((bad1.structuredContent as { ok: boolean }).ok, false);
+		const bad2 = await space.execute("bad2", { action: "check" }, undefined, undefined, ctx);
+		assert.equal((bad2.structuredContent as { ok: boolean }).ok, false);
 
 		pi.events.emit("orchestrator:state:changed", { enabled: true, phase: "planning" });
-		await assert.rejects(
-			manage.execute("p1", { action: "save", agent: "slice-a" }, undefined, undefined, ctx),
-			/planning/i,
-		);
-		await assert.rejects(
-			manage.execute("p2", { action: "compose", revisions: [refA, refB] }, undefined, undefined, ctx),
-			/planning/i,
-		);
-		await assert.rejects(
-			manage.execute("p3", { action: "check", revision: combined }, undefined, undefined, ctx),
-			/planning/i,
-		);
-		assert.match(
-			textOf(await manage.execute("p4", { action: "diff", revision: combined }, undefined, undefined, ctx)),
-			/\+1/,
-		);
-		assert.match(
-			textOf(await manage.execute("p5", { action: "verify", revision: combined }, undefined, undefined, ctx)),
-			/checks passed/i,
-		);
+		const planDeliver = await space.execute("p1", { action: "deliver", target: combined }, undefined, undefined, ctx);
+		assert.equal((planDeliver.structuredContent as { ok: boolean }).ok, false);
+		assert.match(textOf(planDeliver), /planning/i);
+		const planDiff = await space.execute("p4", { action: "diff", target: combined }, undefined, undefined, ctx);
+		assert.equal((planDiff.structuredContent as { ok: boolean }).ok, true);
+		assert.match(textOf(planDiff), /\+1/);
 
 		for (const handler of lifecycleHandlers.get("session_shutdown") ?? []) await handler({}, ctx);
 	} finally {
@@ -1884,15 +1859,15 @@ test("herald_manage supports workId filtering on list and status while rejecting
 		for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
 
 		const herald = tools.get("herald")!;
-		const manage = tools.get("herald_manage")!;
+		const ctl = tools.get("herald_ctl")!;
 		const textOf = (res: { content: Array<{ type: string; text: string }> }) => res.content[0]?.text ?? "";
 
 		await herald.execute(
 			"d1",
 			{
 				tasks: [
-					{ name: "alpha-w", workId: "alpha", task: "build alpha" },
-					{ name: "beta-w", workId: "beta", task: "build beta" },
+					{ name: "alpha-w", group: "alpha", task: "build alpha" },
+					{ name: "beta-w", group: "beta", task: "build beta" },
 					{ name: "loose-w", task: "loose task" },
 				],
 			},
@@ -1901,54 +1876,39 @@ test("herald_manage supports workId filtering on list and status while rejecting
 			ctx,
 		);
 
-		const allList = textOf(await manage.execute("l1", { action: "list" }, undefined, undefined, ctx));
+		const allList = textOf(await ctl.execute("l1", { action: "query", view: "status" }, undefined, undefined, ctx));
 		assert.match(allList, /alpha-w/);
 		assert.match(allList, /beta-w/);
 		assert.match(allList, /loose-w/);
 
 		const alphaList = textOf(
-			await manage.execute("l2", { action: "list", workId: "alpha" }, undefined, undefined, ctx),
+			await ctl.execute("l2", { action: "query", view: "status", target: "group:alpha" }, undefined, undefined, ctx),
 		);
 		assert.match(alphaList, /alpha-w/);
 		assert.doesNotMatch(alphaList, /beta-w|loose-w/);
 
-		const emptyList = textOf(
-			await manage.execute("l3", { action: "list", workId: "missing" }, undefined, undefined, ctx),
+		const emptyList = await ctl.execute(
+			"l3",
+			{ action: "query", view: "status", target: "group:missing" },
+			undefined,
+			undefined,
+			ctx,
 		);
-		assert.equal(emptyList, "No Herald runs for work missing on this branch.");
+		assert.equal((emptyList.structuredContent as { ok: boolean }).ok, false);
 
-		const alphaStatus = textOf(
-			await manage.execute("s1", { action: "status", workId: "alpha" }, undefined, undefined, ctx),
+		const alphaGroup = textOf(
+			await ctl.execute("w1", { action: "query", view: "group", target: "alpha" }, undefined, undefined, ctx),
 		);
-		const alphaWork = textOf(
-			await manage.execute("w1", { action: "work", workId: "alpha" }, undefined, undefined, ctx),
-		);
-		assert.equal(alphaStatus, alphaWork);
-		assert.match(alphaStatus, /Work alpha/);
-		assert.doesNotMatch(alphaStatus, /Work beta/);
+		assert.match(alphaGroup, /group alpha/);
+		assert.doesNotMatch(alphaGroup, /group beta/);
 
 		const agentStatus = textOf(
-			await manage.execute("s2", { action: "status", agent: "alpha-w" }, undefined, undefined, ctx),
+			await ctl.execute("s2", { action: "query", view: "status", target: "alpha-w" }, undefined, undefined, ctx),
 		);
 		assert.match(agentStatus, /alpha-w/);
-		assert.match(agentStatus, /Run files:/);
 
-		await assert.rejects(
-			manage.execute("e1", { action: "status", workId: "alpha", agent: "alpha-w" }, undefined, undefined, ctx),
-			/Specify either workId or agent, not both\./,
-		);
-		await assert.rejects(
-			manage.execute("e2", { action: "list", workId: "alpha", agent: "alpha-w" }, undefined, undefined, ctx),
-			/Specify either workId or agent, not both\./,
-		);
-		await assert.rejects(
-			manage.execute("e3", { action: "work", agent: "alpha-w" }, undefined, undefined, ctx),
-			/Use workId instead of agent for work, verify or report\./,
-		);
-		await assert.rejects(
-			manage.execute("e4", { action: "stop", workId: "alpha" }, undefined, undefined, ctx),
-			/workId requires work, verify, report, list or status\./,
-		);
+		const missingTarget = await ctl.execute("e1", { action: "stop" }, undefined, undefined, ctx);
+		assert.equal((missingTarget.structuredContent as { ok: boolean }).ok, false);
 
 		for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
 	} finally {

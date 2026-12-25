@@ -216,7 +216,7 @@ export function validBatchEntry(entry: unknown): boolean {
 		(entry.base === undefined ||
 			(typeof entry.base === "string" &&
 				LEGACY_OR_SNAP_REF.test(entry.base) &&
-				entry.workspaceMode === "worktree" &&
+				(entry.workspaceMode === "worktree" || entry.workspaceMode === "inherit") &&
 				isNonBlankString(entry.originCwd))) &&
 		(entry.approvedRepair === undefined ||
 			(entry.approvedRepair === true &&
@@ -258,8 +258,7 @@ export function validBatchEntry(entry: unknown): boolean {
 		(entry.scope === undefined || isValidScope(entry.scope)) &&
 		isOptionalNonBlankString(entry.exclusiveGroup) &&
 		(entry.workspaceRoots === undefined ||
-			(entry.scope !== undefined &&
-				Array.isArray(entry.workspaceRoots) &&
+			(Array.isArray(entry.workspaceRoots) &&
 				entry.workspaceRoots.length > 0 &&
 				entry.workspaceRoots.every(
 					(root) => typeof root === "string" && isAbsolute(root) && normalize(root) === root,

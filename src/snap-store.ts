@@ -1741,6 +1741,14 @@ export async function captureSnapFromDirectory(options: CaptureFromDirectoryOpti
 
 	if (vcs === "git" || vcs === "colocated-jj") {
 		const { gitDir, gitCommonDir, hashAlgo, head, branch } = await resolveGitDirs(originRoot, signal);
+		let effectiveBaseRef = baseRef;
+		if (!effectiveBaseRef && !baseDir && parentSnapId) {
+			const parentManifest = await readSnap(sessionDir, parentSnapId).catch(() => undefined);
+			const parentMember = parentManifest?.members.find((m) => m.relRoot === ".") ?? parentManifest?.members[0];
+			if (parentMember?.baseCommitOid && OID.test(parentMember.baseCommitOid)) {
+				effectiveBaseRef = parentMember.baseCommitOid;
+			}
+		}
 
 		// Fast O(changed) 2-spawn path when baseDir is not overridden and workingDir is a Git checkout
 		const workGitDirs =
@@ -1750,8 +1758,14 @@ export async function captureSnapFromDirectory(options: CaptureFromDirectoryOpti
 					? await resolveGitDirs(workingDir, signal).catch(() => undefined)
 					: undefined;
 
-		if (workGitDirs && (!baseRef || OID.test(baseRef) || baseRef === "HEAD")) {
-			const baseCommitOid = baseRef && OID.test(baseRef) ? baseRef : (workGitDirs.head ?? head);
+		if (
+			workGitDirs &&
+			(!effectiveBaseRef ||
+				effectiveBaseRef === "HEAD" ||
+				(OID.test(effectiveBaseRef) && effectiveBaseRef === workGitDirs.head))
+		) {
+			const baseCommitOid =
+				effectiveBaseRef && OID.test(effectiveBaseRef) ? effectiveBaseRef : (workGitDirs.head ?? head);
 			if (baseCommitOid) {
 				return await captureGitWorktreeFast({
 					sessionDir,
@@ -1786,7 +1800,7 @@ export async function captureSnapFromDirectory(options: CaptureFromDirectoryOpti
 			});
 			baseCommitOid = await createLightweightCommit(gitCommonDir, baseTreeOid, head, "herald-base", signal);
 		} else {
-			const targetRef = baseRef ?? "HEAD";
+			const targetRef = effectiveBaseRef ?? "HEAD";
 			const revOut = (
 				await execGit(["--git-dir", gitCommonDir, "rev-parse", `${targetRef}^{commit}`, `${targetRef}^{tree}`], {
 					signal,

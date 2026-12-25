@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { inspectRevision } from "./checks.ts";
 import { isPlainRecord } from "./io.ts";
 import { type BatchEntry, entryOutcome, isTerminal, sanitizeInline, textPrefix } from "./types.ts";
@@ -354,3 +355,80 @@ export function candidateEvidence(plan: CandidatePlan, newestFirst: readonly unk
 }
 
 export type CandidateEvidence = ReturnType<typeof candidateEvidence>;
+
+export function selectionArgs(args: string[]): { paths?: string[]; hunks?: number[] } {
+	const paths: string[] = [];
+	let hunks: number[] | undefined;
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === "--path" && args[i + 1] && !args[i + 1].startsWith("--")) paths.push(args[++i]);
+		else if (args[i] === "--hunks" && !hunks && /^[1-9]\d*(,[1-9]\d*)*$/.test(args[i + 1] ?? ""))
+			hunks = args[++i].split(",").map(Number);
+		else throw new Error("Usage: <target> [--path FILE]... [--hunks 1,3]");
+	}
+	if (hunks && paths.length !== 1) throw new Error("Select a single --path for hunks.");
+	return { paths: paths.length ? paths : undefined, hunks };
+}
+
+export function parseCompetition(input: string): {
+	remaining: string;
+	options: { fork?: boolean; verify?: boolean; checks?: string[] };
+} {
+	const checks: string[] = [];
+	let fork = false;
+	let verify = false;
+	let remaining = input.trim();
+	while (remaining.startsWith("--")) {
+		if (/^--fork(?:\s|$)/.test(remaining)) {
+			fork = true;
+			remaining = remaining.slice(6).trim();
+			continue;
+		}
+		if (/^--verify(?:\s|$)/.test(remaining)) {
+			verify = true;
+			remaining = remaining.slice(8).trim();
+			continue;
+		}
+		const match = /^--check\s+("(?:[^"\\]|\\.)*"|'[^']*')\s+/.exec(remaining);
+		if (!match) throw new Error('Use --check "COMMAND", --verify or --fork before the candidates.');
+		const cmd = match[1].startsWith('"') ? (JSON.parse(match[1]) as string) : match[1].slice(1, -1);
+		if (!cmd.trim() || cmd.length > 512 || checks.length >= 12 || checks.includes(cmd)) {
+			throw new Error("Use up to 12 different non-empty commands of at most 512 characters.");
+		}
+		checks.push(cmd);
+		remaining = remaining.slice(match[0].length).trimStart();
+	}
+	return {
+		remaining,
+		options: {
+			...(fork && { fork }),
+			...(verify && { verify }),
+			...(checks.length && { checks }),
+		},
+	};
+}
+
+export function checkExecutor(pi: ExtensionAPI): CheckExecutor {
+	return (cmd, cwd, signal) =>
+		pi.exec("bash", ["-c", cmd], { cwd, signal, timeout: 600000, maxBuffer: 8 * 1024 * 1024 });
+}
+
+export interface MainChecksHost {
+	verificationPlan(workId?: string, paths?: string[]): VerificationPlan;
+	verify(plan: VerificationPlan, execute?: CheckExecutor): Promise<string>;
+}
+
+export async function runMainChecks(
+	manager: MainChecksHost,
+	ctx: ExtensionContext,
+	execute: CheckExecutor,
+	workId: string | undefined,
+	paths?: string[],
+	ask = (title: string, body: string) => ctx.ui.confirm(title, body),
+): Promise<string> {
+	if (ctx.mode !== "tui" || !ctx.isProjectTrusted()) throw new Error("Run checks only from the trusted project TUI.");
+	const plan = manager.verificationPlan(workId, paths);
+	if (!(await ask("Run these Bash commands in your checkout?", describePlan(plan)))) {
+		return "Cancelled. No commands ran.";
+	}
+	return manager.verify(plan, execute);
+}

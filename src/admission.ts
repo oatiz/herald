@@ -12,13 +12,13 @@ import {
 	writeRunReportMarkdown,
 } from "./artifacts.ts";
 import { CHILD_EXCLUDED_TOOLS, type HeraldConfig, type PolicyTool, THINKING_LEVELS } from "./config.ts";
-import { assignment, type ContextPack } from "./context.ts";
 import type { CoreLaunch, Executor } from "./core.ts";
 import {
 	errorMessage,
 	isNonBlankString,
 	isPlainRecord,
 	isWithinDirectory,
+	readJson,
 	writeJsonAtomic,
 	writeJsonNew,
 } from "./io.ts";
@@ -37,6 +37,8 @@ import { isValidScope, overlaps, resolveScope } from "./scope.ts";
 import type { HotWorktreeEntry } from "./snap-store.ts";
 import {
 	type Agent,
+	acquireLease,
+	claimHead,
 	createForkSessionPlan,
 	extractForkEntries,
 	findSession,
@@ -46,9 +48,11 @@ import {
 import {
 	type ArtifactRecord,
 	admitted,
+	assignment,
 	type BatchEntry,
 	CAPABILITY_TIER_SET,
 	type CapabilityTier,
+	type ContextPack,
 	DIVERSITY_POLICIES,
 	type ExecutionEnv,
 	entryOutcome,
@@ -145,6 +149,7 @@ export interface TaskRequestV2 extends ModelRequest {
 	scopePaths?: readonly string[];
 	scope?: TaskScope;
 	preamble?: string | false;
+	branchModelOverride?: { thinking: boolean };
 }
 
 export interface ExpandedTaskRequestV2 extends Omit<TaskRequestV2, "topology"> {
@@ -164,14 +169,18 @@ export interface PriorAgentIdentity {
 	group?: string;
 	workId?: string;
 	contractHash?: string;
+	forkedFrom?: string;
+	candidateGroupId?: string;
 	provider?: string;
 	model?: string;
 	thinking?: ModelThinkingLevel;
+	baseline?: ModelChoice;
 	cwd?: string;
 	originCwd?: string;
 	workspaceMode?: "inherit" | "worktree";
 	snapId?: SnapId;
 	outputs?: readonly string[];
+	scope?: TaskScope;
 }
 
 export interface ParseTaskSpecOptions {
@@ -316,6 +325,15 @@ export interface AdmissionSpacePort {
 		signal?: AbortSignal;
 	}): Promise<PreparedWorktreeResult>;
 
+	resumeWritableWorktree?(options: {
+		sessionDir: string;
+		agentId: string;
+		agentDir: string;
+		runDir: string;
+		originCwd: string;
+		signal?: AbortSignal;
+	}): Promise<PreparedWorktreeResult | undefined>;
+
 	reconstructFromSnap(options: {
 		sessionDir: string;
 		snapId: SnapId;
@@ -385,6 +403,8 @@ export interface AdmissionPlanV2 {
 	exclusiveGroup?: string;
 	sessionFile?: string;
 	forked?: boolean;
+	forkEntries?: SessionEntry[];
+	forkParentSession?: string;
 	contractFile?: string;
 	contractHash?: string;
 	stagedOutputsDir: string;
@@ -393,6 +413,8 @@ export interface AdmissionPlanV2 {
 	excludedTools: string[];
 	systemPrompt?: string;
 	preflightChecks?: string[];
+	effectiveChecks?: string[];
+	predecessors?: ReadonlySet<string>;
 	saveAgent?: () => Promise<void>;
 	priorSnapId?: SnapId;
 }
@@ -408,6 +430,12 @@ export interface AdmissionCoordinatorOptions {
 	parentModel: ModelChoice;
 	catalogModels?: readonly CatalogModel[];
 	availableHostTools?: readonly PolicyTool[];
+	validateModel?: (
+		choice: ModelChoice,
+		options: { inherited: boolean; isResumeOrFork: boolean; priorProvider?: string },
+	) => void;
+	requireSessionFileOnResume?: boolean;
+	outliveParent?: boolean;
 	breaker?: QuotaCircuitBreaker;
 	spacePort?: AdmissionSpacePort;
 	queue?: Pick<RunQueue, "run">;
@@ -516,8 +544,8 @@ function normalizeChecksInput(checks: readonly string[] | undefined): string[] |
 
 function normalizeAfterInput(after: readonly string[] | undefined): string[] {
 	if (after === undefined) return [];
-	if (!Array.isArray(after)) {
-		throw new Error("after must be an array of task or run references.");
+	if (!Array.isArray(after) || after.length === 0) {
+		throw new Error("after must be a non-empty array of task or run references.");
 	}
 	const seen = new Set<string>();
 	const out: string[] = [];
@@ -526,10 +554,11 @@ function normalizeAfterInput(after: readonly string[] | undefined): string[] {
 			throw new Error("Each entry in after must be a non-empty string.");
 		}
 		const trimmed = ref.trim();
-		if (!seen.has(trimmed)) {
-			seen.add(trimmed);
-			out.push(trimmed);
+		if (seen.has(trimmed)) {
+			throw new Error(`Duplicate dependency in after: "${trimmed}".`);
 		}
+		seen.add(trimmed);
+		out.push(trimmed);
 	}
 	return out;
 }
@@ -1057,7 +1086,16 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 	let normalizedPeers: string[] | undefined;
 	if (request.peers !== undefined && request.peers.length > 0) {
 		if (!effectiveGroup) {
-			throw new Error("peers requires a shared group.");
+			throw new Error("peers requires a shared group (workId).");
+		}
+		if (isReview) {
+			throw new Error("Review tasks cannot use 'peers'.");
+		}
+		if (request.handoff) {
+			throw new Error("Handoff tasks cannot use 'peers'.");
+		}
+		if (!effectiveName) {
+			throw new Error("peers requires an explicit agent name.");
 		}
 		normalizedPeers = normalizePeerTargets(request.peers);
 		if (effectiveName !== undefined) {
@@ -1093,6 +1131,11 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 			throw new Error("Invalid scopePaths. Provide non-empty cwd-relative paths without '..'.");
 		}
 		scope = candidate;
+	} else if (history.kind === "resume" && options.prior?.scope !== undefined) {
+		scope = {
+			access: options.prior.scope.access,
+			...(options.prior.scope.paths ? { paths: [...options.prior.scope.paths] } : {}),
+		};
 	}
 
 	// Validate preamble
@@ -1916,18 +1959,41 @@ function buildPriorIdentityFromJob(job: AdmissionJob): PriorAgentIdentity {
 		...(entry.authority ? { authority: entry.authority } : {}),
 		...(entry.workId ? { group: entry.workId, workId: entry.workId } : {}),
 		...(entry.contractHash ? { contractHash: entry.contractHash } : {}),
+		...(entry.forkedFrom ? { forkedFrom: entry.forkedFrom } : {}),
+		...(entry.candidateGroupId ? { candidateGroupId: entry.candidateGroupId } : {}),
 		...(entry.plan ? { provider: entry.plan.provider, model: entry.plan.model, thinking: entry.plan.thinking } : {}),
+		...(entry.baseline ? { baseline: entry.baseline } : {}),
 		...(entry.details?.cwd ? { cwd: entry.details.cwd } : {}),
 		...(entry.originCwd ? { originCwd: entry.originCwd } : {}),
 		...(entry.workspaceMode ? { workspaceMode: entry.workspaceMode } : {}),
 		...((entry.snapId ?? entry.details?.snapId) ? { snapId: entry.snapId ?? entry.details?.snapId } : {}),
 		...(entry.outputs?.length ? { outputs: [...entry.outputs] } : {}),
+		...(entry.scope ? { scope: entry.scope } : {}),
 	};
 }
 
-function dependencyFailureReason(entry: BatchEntry): string | undefined {
-	if (entry.status === "failed") return `failed (${entry.error ?? entry.failureKind ?? "error"})`;
+function dependencyFailureReason(entry: BatchEntry, downstreamUsesFrom = false): string | undefined {
 	if (entry.status === "stopped") return "was stopped";
+	if (entry.status !== "completed") return `failed (${entry.error ?? entry.failureKind ?? "error"})`;
+	const outcome = entryOutcome(entry);
+	if (outcome !== "done") return `finished with outcome ${outcome ?? "unknown"}`;
+	if (entry.details?.handback?.attention) return "requested attention";
+	const review = entryReview(entry);
+	if (review && (review.verdict === "changes-requested" || review.verdict === "inconclusive")) {
+		return `review verdict was ${review.verdict}`;
+	}
+	if (entry.details?.worktree?.state === "ready" && !downstreamUsesFrom) {
+		return "has unapplied isolated changes";
+	}
+	if (entry.checks?.length) {
+		const postEdit = entry.details?.postEditCheck;
+		if (
+			!postEdit?.verified ||
+			!entry.checks.every((cmd) => (postEdit.results ?? []).some((r) => r.command === cmd && r.exitCode === 0))
+		) {
+			return "did not pass declared checks";
+		}
+	}
 	return undefined;
 }
 
@@ -1938,10 +2004,12 @@ function summarizeQuarantined(quarantined: readonly QuarantinedArtifact[]): stri
 function classifyFailure(
 	status: "failed" | "stopped",
 	unconfirmed: boolean,
+	launched: boolean,
 	childFailure?: "runtime" | "quota",
 ): FailureKind | undefined {
 	if (status === "stopped") return undefined;
 	if (unconfirmed) return "exit-unconfirmed";
+	if (!launched) return "launch";
 	return childFailure ?? "runtime";
 }
 
@@ -1965,6 +2033,7 @@ export class AdmissionCoordinatorV2 {
 	private readonly jobs: AdmissionJob[] = [];
 	private readonly batches = new Map<string, AdmissionBatch>();
 	private readonly runningPromises = new Map<string, Promise<void>>();
+	private readonly pendingDependencies = new Map<string, readonly AdmissionJob[]>();
 	private readonly waiters = new Set<() => void>();
 	private readonly options: AdmissionCoordinatorOptions;
 
@@ -1989,6 +2058,28 @@ export class AdmissionCoordinatorV2 {
 
 	registerExistingJob(job: AdmissionJob): void {
 		this.jobs.push(job);
+	}
+
+	setVisibleJobs(jobs: readonly AdmissionJob[]): void {
+		this.jobs.splice(0, this.jobs.length, ...jobs);
+	}
+
+	dependencyWaitReason(runId: string): string | undefined {
+		const deps = this.pendingDependencies.get(runId);
+		if (!deps || deps.length === 0) return undefined;
+		const waiting = deps.find((dep) => !dep.ready);
+		if (!waiting) return undefined;
+		return `Waiting for dependency '${waiting.entry.name ?? waiting.id}'`;
+	}
+
+	updateOptions(patch: Partial<AdmissionCoordinatorOptions>): void {
+		Object.assign(this.options, patch);
+		if (patch.sessionDir) {
+			(this as { sessionDir: string }).sessionDir = patch.sessionDir;
+		}
+		if (patch.originCwd) {
+			(this as { originCwd: string }).originCwd = patch.originCwd;
+		}
 	}
 
 	private isPlanningMode(override?: boolean): boolean {
@@ -2065,24 +2156,40 @@ export class AdmissionCoordinatorV2 {
 		await mkdir(path.join(this.sessionDir, "runs"), { recursive: true, mode: 0o700 });
 		await mkdir(path.join(this.sessionDir, "agents"), { recursive: true, mode: 0o700 });
 
-		// Expand topologies (race & panel)
-		const expandedRequests = expandTaskTopologiesV2(requests, {
-			batchId,
-			catalog: this.options.catalog,
-			config: this.options.config,
-			parentModel: this.options.parentModel,
-			catalogModels: this.options.catalogModels,
-			breaker: this.breaker,
-			isProjectTrusted,
-			isPlanning,
-			nowMs,
-		});
-
 		const batch: AdmissionBatch = { id: batchId, background, jobs: [] };
 		const plans = new Map<AdmissionJob, AdmissionPlanV2>();
 		const batchJobsByName = new Map<string, AdmissionJob>();
+		const batchRejectedNames = new Set<string>();
+		const batchDeclaredNameCounts = new Map<string, number>();
+		for (const rawReq of requests) {
+			if (rawReq.name?.trim()) {
+				const key = rawReq.name.trim();
+				batchDeclaredNameCounts.set(key, (batchDeclaredNameCounts.get(key) ?? 0) + 1);
+			}
+		}
 
-		for (const req of expandedRequests) {
+		const expandedEntries: Array<{ req: ExpandedTaskRequestV2; expandError?: unknown }> = [];
+		for (const rawReq of requests) {
+			try {
+				const items = expandTaskTopologiesV2([rawReq], {
+					batchId,
+					catalog: this.options.catalog,
+					config: this.options.config,
+					parentModel: this.options.parentModel,
+					catalogModels: this.options.catalogModels,
+					breaker: this.breaker,
+					isProjectTrusted,
+					isPlanning,
+					nowMs,
+				});
+				for (const item of items) expandedEntries.push({ req: item });
+			} catch (expandError) {
+				const { topology: _ignored, ...rest } = rawReq;
+				expandedEntries.push({ req: rest, expandError });
+			}
+		}
+
+		for (const { req, expandError } of expandedEntries) {
 			const runId = randomUUID();
 			const runDir = path.join(this.sessionDir, "runs", runId);
 			const job: AdmissionJob = {
@@ -2101,19 +2208,21 @@ export class AdmissionCoordinatorV2 {
 					...((req.agent ?? req.profile) ? { profile: req.agent ?? req.profile } : {}),
 					...((req.group ?? req.workId) ? { workId: req.group ?? req.workId } : {}),
 					...(req.groupTopology ? { groupTopology: req.groupTopology } : {}),
-					...(req.candidateGroupId ? { candidateGroupId: req.candidateGroupId } : {}),
+					...(req.candidateGroupId && req.groupTopology === "race" ? { candidateGroupId: req.candidateGroupId } : {}),
 				},
 			};
 
 			try {
+				if (expandError !== undefined) throw expandError;
 				const plan = await this.admitSingleTask(job, req, {
 					isProjectTrusted,
 					isPlanning,
 					nowMs,
 					batchJobs: batch.jobs,
 					batchJobsByName,
+					batchRejectedNames,
+					batchDeclaredNameCounts,
 				});
-				if (plan.saveAgent) await plan.saveAgent();
 				await mkdir(runDir, { recursive: true, mode: 0o700 });
 				await writeJsonAtomic(path.join(runDir, "state.json"), job.entry);
 
@@ -2131,6 +2240,9 @@ export class AdmissionCoordinatorV2 {
 					...(error instanceof RequestRejected ? { rejection: error.rejection } : {}),
 				};
 				job.ready = true;
+				if (req.name?.trim()) batchRejectedNames.add(req.name.trim());
+				await mkdir(runDir, { recursive: true, mode: 0o700 }).catch(() => {});
+				await writeJsonAtomic(path.join(runDir, "state.json"), job.entry).catch(() => {});
 				batch.jobs.push(job);
 				this.jobs.push(job);
 			}
@@ -2164,17 +2276,43 @@ export class AdmissionCoordinatorV2 {
 			nowMs: number;
 			batchJobs: readonly AdmissionJob[];
 			batchJobsByName: ReadonlyMap<string, AdmissionJob>;
+			batchRejectedNames: ReadonlySet<string>;
+			batchDeclaredNameCounts: ReadonlyMap<string, number>;
 		},
 	): Promise<AdmissionPlanV2> {
 		// Look up prior job for resume
 		let priorJob: AdmissionJob | undefined;
 		let priorIdentity: PriorAgentIdentity | undefined;
+		let predecessors: Set<string> | undefined;
 		if (req.resume !== undefined) {
 			priorJob = resolveTargetJobFromList(req.resume.trim(), this.jobs);
 			if (!priorJob) {
 				throw new Error(`Cannot resume "${req.resume}": agent or run not found.`);
 			}
+			if (priorJob.entry.profile && !job.entry.profile) {
+				job.entry.profile = priorJob.entry.profile;
+			}
 			priorIdentity = buildPriorIdentityFromJob(priorJob);
+			if (!priorJob.ready) {
+				throw new Error(`Cannot resume "${req.resume}": agent is still running.`);
+			}
+			if (priorJob.entry.failureKind === "exit-unconfirmed") {
+				throw new Error(`Cannot resume "${req.resume}": Worker exit unconfirmed. Confirm exit before resuming.`);
+			}
+			if (priorJob.entry.handoff) {
+				throw new Error(`Cannot resume "${req.resume}": handoff sessions cannot be resumed through dispatch.`);
+			}
+			const priorWsState = priorJob.entry.details?.worktree?.state;
+			if (priorWsState === "applied" || priorWsState === "discarded") {
+				throw new Error(`Cannot resume "${req.resume}": workspace is ${priorWsState}. Start a fresh agent.`);
+			}
+			const priorAgentId = priorIdentity.agentId;
+			predecessors = new Set(this.jobs.filter((j) => j.entry.agentId === priorAgentId).map((j) => j.id));
+			const priorSessionDir = path.join(this.sessionDir, "agents", priorIdentity.agentId, "session");
+			const head = await readJson<{ runId?: string }>(path.join(priorSessionDir, "head.json"));
+			if (!head?.runId) {
+				throw new Error("Missing session head. The worker may have never started. Start a fresh agent.");
+			}
 		}
 
 		const parsed = parseTaskSpecV2(req, {
@@ -2185,6 +2323,40 @@ export class AdmissionCoordinatorV2 {
 			activeContractHash: this.contracts.contractHash(),
 			groupTopology: req.groupTopology,
 		});
+
+		if (parsed.history.kind !== "resume" && parsed.name) {
+			const activeCollision = this.jobs.some((j) => !j.ready && j.entry.name === parsed.name);
+			if (activeCollision) {
+				throw new Error(`Agent name "${parsed.name}" is already in use by an active run.`);
+			}
+		}
+		if (parsed.group) {
+			if (parsed.peers?.length) {
+				for (const target of parsed.peers) {
+					const reviewTarget = this.jobs.some(
+						(j) =>
+							admitted(j.entry) &&
+							j.entry.workId === parsed.group &&
+							j.entry.name === target &&
+							j.entry.purpose === "review",
+					);
+					if (reviewTarget) {
+						throw new Error(`Cannot message "${target}" as a peer: it is an independent review agent.`);
+					}
+				}
+			}
+			if (parsed.purpose === "review" && parsed.name) {
+				const reviewName = parsed.name;
+				const targetedByPeer = this.jobs.some(
+					(j) => admitted(j.entry) && j.entry.workId === parsed.group && Boolean(j.entry.peers?.includes(reviewName)),
+				);
+				if (targetedByPeer) {
+					throw new Error(
+						`Cannot name review agent "${parsed.name}": it is already a peer target in group "${parsed.group}".`,
+					);
+				}
+			}
+		}
 
 		// Update branch-restorable GroupGoalStore (idempotent & updatable!)
 		let effectiveGoal: string | undefined;
@@ -2207,13 +2379,43 @@ export class AdmissionCoordinatorV2 {
 		const explicitDependencies: AdmissionJob[] = [];
 		const explicitDepIds = new Set<string>();
 		const allCandidateJobs = [...this.jobs];
+		if (parsed.handoff && parsed.after.length > 0) {
+			throw new Error("Handoff tasks cannot declare 'after' dependencies.");
+		}
 		for (const ref of parsed.after) {
+			if (parsed.name && ref === parsed.name) {
+				throw new Error("A task cannot depend on itself.");
+			}
+			if ((ctx.batchDeclaredNameCounts.get(ref) ?? 0) > 1) {
+				throw new Error(`Ambiguous dependency in after: "${ref}" is declared multiple times in this batch.`);
+			}
+			if (ctx.batchRejectedNames.has(ref)) {
+				throw new Error(`Dependency "${ref}" in this batch was rejected.`);
+			}
+			if ((ctx.batchDeclaredNameCounts.get(ref) ?? 0) === 1 && !ctx.batchJobsByName.has(ref)) {
+				throw new Error(`Dependency "${ref}" must be declared before tasks that depend on it.`);
+			}
 			const dep = ctx.batchJobsByName.get(ref) ?? resolveTargetJobFromList(ref, allCandidateJobs);
 			if (!dep) {
 				throw new Error(`Unknown dependency in after: "${ref}".`);
 			}
+			if (!ctx.batchJobsByName.has(ref)) {
+				const depIdx = allCandidateJobs.indexOf(dep);
+				const laterRejectedSameName = allCandidateJobs
+					.slice(depIdx + 1)
+					.some((j) => j.entry.failureKind === "rejected" && j.entry.requestedName === ref);
+				if (laterRejectedSameName) {
+					throw new Error(`Ambiguous dependency in after: "${ref}" had a later rejected request.`);
+				}
+			}
 			if (dep.id === job.id) {
 				throw new Error("A task cannot depend on itself.");
+			}
+			if (dep.entry.handoff) {
+				throw new Error(`Cannot depend on handoff task "${ref}".`);
+			}
+			if (dep.entry.failureKind === "rejected") {
+				throw new Error(`Dependency "${ref}" was rejected.`);
 			}
 			if (!explicitDepIds.has(dep.id)) {
 				explicitDepIds.add(dep.id);
@@ -2254,12 +2456,53 @@ export class AdmissionCoordinatorV2 {
 				forkHistoryProvider = inferForkHistoryProvider(forkEntries, this.options.parentModel.provider);
 			} else {
 				const srcJob = resolveTargetJobFromList(parsed.history.from, allCandidateJobs);
-				if (!srcJob?.entry.details?.sessionFile) {
+				if (!srcJob) {
 					throw new Error(`Cannot fork from "${parsed.history.from}": source session not found.`);
 				}
-				const srcCwd = srcJob.entry.details.cwd ?? originCwd;
-				forkEntries = await readAgentForkEntries(srcJob.entry.details.sessionFile, srcCwd);
-				forkParentSession = srcJob.entry.details.sessionFile;
+				if (!srcJob.ready) {
+					throw new Error(
+						`Cannot fork from "${parsed.history.from}": Wait for agent '${srcJob.entry.name ?? parsed.history.from}' to settle.`,
+					);
+				}
+				if (
+					parsed.purpose === "review" &&
+					parsed.group &&
+					srcJob.entry.workId === parsed.group &&
+					srcJob.entry.purpose !== "review" &&
+					srcJob.entry.authority !== "read"
+				) {
+					throw new Error(
+						`An agent forked from writer "${srcJob.entry.name ?? parsed.history.from}" cannot review its own work.`,
+					);
+				}
+				if (srcJob.entry.agentId) {
+					const srcVisibleRuns = new Set(
+						allCandidateJobs.filter((j) => j.entry.agentId === srcJob.entry.agentId).map((j) => j.id),
+					);
+					const srcHead = await readJson<{ runId?: string }>(
+						path.join(this.sessionDir, "agents", srcJob.entry.agentId, "session", "head.json"),
+					);
+					if (srcHead?.runId && !srcVisibleRuns.has(srcHead.runId)) {
+						throw new Error(
+							`Cannot fork from "${parsed.history.from}": child session advanced on another branch (not latest on this branch).`,
+						);
+					}
+				}
+				let srcSessionFile = srcJob.entry.details?.sessionFile;
+				const srcCwd = srcJob.entry.details?.cwd ?? srcJob.entry.originCwd ?? originCwd;
+				if (!srcSessionFile && srcJob.entry.agentId) {
+					const srcAgentDir = path.join(this.sessionDir, "agents", srcJob.entry.agentId);
+					const srcSessionDir = path.join(srcAgentDir, "session");
+					const srcAgent = await readJson<Agent>(path.join(srcAgentDir, "agent.json"));
+					if (srcAgent) {
+						srcSessionFile = await findSession(srcSessionDir, srcAgent).catch(() => undefined);
+					}
+				}
+				if (!srcSessionFile) {
+					throw new Error(`Cannot fork from "${parsed.history.from}": source session not found.`);
+				}
+				forkEntries = await readAgentForkEntries(srcSessionFile, srcCwd);
+				forkParentSession = srcSessionFile;
 				forkHistoryProvider = inferForkHistoryProvider(forkEntries, srcJob.entry.plan?.provider);
 			}
 		}
@@ -2280,6 +2523,22 @@ export class AdmissionCoordinatorV2 {
 				priorProvider,
 				nowMs: ctx.nowMs,
 			});
+		if (req.branchModelOverride && !req.preRoutedModel) {
+			routedModel.sources = {
+				provider: "branch",
+				model: "branch",
+				thinking: req.branchModelOverride.thinking ? "branch" : routedModel.sources.thinking,
+			};
+		}
+		const inheritedModel =
+			!isResumeOrFork &&
+			routedModel.sources.provider === "parent" &&
+			routedModel.sources.model === "parent" &&
+			routedModel.sources.thinking === "parent";
+		this.options.validateModel?.(
+			{ provider: routedModel.provider, model: routedModel.model, thinking: routedModel.thinking },
+			{ inherited: inheritedModel, isResumeOrFork, priorProvider },
+		);
 
 		// Enforce authority tool ceiling
 		const ceiling = enforceAuthorityToolCeiling(
@@ -2308,7 +2567,7 @@ export class AdmissionCoordinatorV2 {
 			parentId: this.parentSessionId,
 			name: agentName,
 			cwd: originCwd,
-			originCwd,
+			...(workspaceMode === "worktree" ? { originCwd } : {}),
 			workspaceMode,
 			...(parsed.history.kind === "fork" ? { forkedFrom: parsed.history.from } : {}),
 			trusted: ctx.isProjectTrusted,
@@ -2321,19 +2580,37 @@ export class AdmissionCoordinatorV2 {
 		let sessionFile: string | undefined;
 		let saveAgent: (() => Promise<void>) | undefined;
 		if (parsed.history.kind === "resume") {
-			sessionFile =
-				priorJob?.entry.details?.sessionFile ?? (await findSession(agentSessionDir, agent).catch(() => undefined));
+			const recordedFile = priorJob?.entry.details?.sessionFile;
+			if (recordedFile && existsSync(recordedFile)) {
+				sessionFile = recordedFile;
+			} else {
+				const savedAgent = await readJson<Agent>(path.join(agentDir, "agent.json"));
+				const found = await findSession(agentSessionDir, savedAgent ?? agent).catch(() => undefined);
+				if (!found && (this.options.requireSessionFileOnResume || recordedFile)) {
+					throw new Error("Missing or ambiguous Herald session. Start a fresh agent.");
+				}
+				sessionFile = found;
+			}
 		} else {
-			const forkPlan =
-				forkEntries !== undefined
-					? createForkSessionPlan(agentSessionDir, agent, forkEntries, forkParentSession)
-					: undefined;
-			sessionFile = forkPlan?.sessionFile;
-			saveAgent = async () => {
-				await mkdir(agentSessionDir, { recursive: true, mode: 0o700 });
-				await writeJsonNew(path.join(agentDir, "agent.json"), agent);
-				if (forkPlan) await forkPlan.write();
-			};
+			if (workspaceMode !== "worktree") {
+				const forkPlan =
+					forkEntries !== undefined
+						? createForkSessionPlan(agentSessionDir, agent, forkEntries, forkParentSession)
+						: undefined;
+				sessionFile = forkPlan?.sessionFile;
+				saveAgent = async () => {
+					await mkdir(agentSessionDir, { recursive: true, mode: 0o700 });
+					await writeJsonNew(path.join(agentDir, "agent.json"), agent);
+					if (forkPlan) await forkPlan.write();
+				};
+			} else {
+				saveAgent = async () => {
+					await mkdir(agentSessionDir, { recursive: true, mode: 0o700 });
+					if (!existsSync(path.join(agentDir, "agent.json"))) {
+						await writeJsonNew(path.join(agentDir, "agent.json"), agent);
+					}
+				};
+			}
 		}
 
 		// Freeze branch contract / preamble on fresh admission
@@ -2362,6 +2639,15 @@ export class AdmissionCoordinatorV2 {
 			thinking: routedModel.thinking,
 			sources: routedModel.sources,
 		};
+		const baselineModel: ModelChoice =
+			parsed.history.kind === "resume" && priorIdentity?.baseline
+				? priorIdentity.baseline
+				: { provider: routedModel.provider, model: routedModel.model, thinking: routedModel.thinking };
+		const mergedChecks =
+			parsed.env.authority === "write"
+				? [...new Set([...(parsed.agentDef?.preflightChecks ?? []), ...(parsed.checks ?? [])])]
+				: [];
+		const effectiveChecks = mergedChecks.length > 0 ? mergedChecks : undefined;
 
 		// Populate job metadata
 		job.logicalRoots = logicalRoots;
@@ -2381,8 +2667,11 @@ export class AdmissionCoordinatorV2 {
 			...(parsed.group ? { workId: parsed.group } : {}),
 			...(effectiveGoal ? { workGoal: effectiveGoal } : {}),
 			...(parsed.groupTopology ? { groupTopology: parsed.groupTopology } : {}),
+			...(parsed.history.kind === "resume" && priorIdentity?.candidateGroupId
+				? { candidateGroupId: priorIdentity.candidateGroupId }
+				: {}),
 			...(parsed.outputs ? { outputs: [...parsed.outputs] } : {}),
-			...(parsed.checks ? { checks: [...parsed.checks] } : {}),
+			...(effectiveChecks ? { checks: [...effectiveChecks] } : {}),
 			...(parsed.peers ? { peers: [...parsed.peers] } : {}),
 			...(parsed.env.authority === "verify" ? { ephemeral: true } : {}),
 			...(typeof parsed.env.space === "object" && "gitRef" in parsed.env.space
@@ -2391,10 +2680,15 @@ export class AdmissionCoordinatorV2 {
 			...(typeof parsed.env.space === "object" && "snaps" in parsed.env.space
 				? { mountedSnaps: [...parsed.env.space.snaps] }
 				: {}),
-			...(parsed.history.kind === "fork" ? { forkedFrom: parsed.history.from } : {}),
+			...(parsed.history.kind === "fork"
+				? { forkedFrom: parsed.history.from }
+				: parsed.history.kind === "resume" && priorIdentity?.forkedFrom
+					? { forkedFrom: priorIdentity.forkedFrom }
+					: {}),
 			...(parsed.handoff ? { handoff: true } : {}),
 			...(contractHash ? { contractHash } : {}),
 			...(parsed.agentDef?.exclusiveGroup ? { exclusiveGroup: parsed.agentDef.exclusiveGroup } : {}),
+			baseline: baselineModel,
 			plan: planModel,
 		};
 
@@ -2415,6 +2709,8 @@ export class AdmissionCoordinatorV2 {
 			exclusiveGroup: parsed.agentDef?.exclusiveGroup,
 			sessionFile,
 			forked: parsed.history.kind === "fork",
+			...(forkEntries !== undefined ? { forkEntries } : {}),
+			...(forkParentSession !== undefined ? { forkParentSession } : {}),
 			contractFile,
 			contractHash,
 			stagedOutputsDir,
@@ -2423,6 +2719,8 @@ export class AdmissionCoordinatorV2 {
 			excludedTools,
 			systemPrompt,
 			preflightChecks: parsed.agentDef?.preflightChecks,
+			effectiveChecks,
+			predecessors,
 			saveAgent,
 			priorSnapId: priorIdentity?.snapId,
 		};
@@ -2483,7 +2781,11 @@ export class AdmissionCoordinatorV2 {
 		});
 	}
 
-	private waitForDependencies(dependencies: readonly AdmissionJob[], signal: AbortSignal): Promise<void> {
+	private waitForDependencies(
+		dependencies: readonly AdmissionJob[],
+		signal: AbortSignal,
+		downstreamUsesFrom = false,
+	): Promise<void> {
 		if (dependencies.length === 0) return Promise.resolve();
 		return new Promise<void>((resolve, reject) => {
 			const check = () => {
@@ -2494,7 +2796,7 @@ export class AdmissionCoordinatorV2 {
 						pending = true;
 						continue;
 					}
-					const reason = dependencyFailureReason(dep.entry);
+					const reason = dependencyFailureReason(dep.entry, downstreamUsesFrom);
 					if (reason) {
 						failure = `Not started: dependency '${dep.entry.name ?? dep.id}' ${reason}.`;
 						break;
@@ -2552,8 +2854,9 @@ export class AdmissionCoordinatorV2 {
 			...(plan.forked ? { forked: true } : {}),
 			...(parsed.handoff ? { handoff: true } : {}),
 			...(parsed.split !== undefined ? { split: parsed.split } : {}),
+			...(this.options.outliveParent ? { outliveParent: true } : {}),
 			task: overrides.taskText,
-			...(parsed.checks ? { checks: [...parsed.checks] } : {}),
+			...(plan.effectiveChecks ? { checks: [...plan.effectiveChecks] } : {}),
 			purpose: parsed.purpose,
 			...(parsed.scope ? { scope: parsed.scope } : {}),
 			authority: parsed.env.authority,
@@ -2621,11 +2924,19 @@ export class AdmissionCoordinatorV2 {
 		let diversityDegraded = plan.routedModel.diversityDegraded;
 		let activeStagedOutputsDir = plan.stagedOutputsDir;
 		let settledDetails: RunDetails | undefined;
+		let launched = false;
+		let lastPublishedDetails: RunDetails | undefined;
 
 		try {
 			// 1. Wait for explicit + auto-queued dependencies OUTSIDE the execution queue slot
 			if (plan.dependencies.length > 0) {
-				await this.waitForDependencies(plan.dependencies, signal);
+				const usesFrom = typeof parsed.env.space === "object" && "from" in parsed.env.space;
+				this.pendingDependencies.set(job.id, plan.dependencies);
+				try {
+					await this.waitForDependencies(plan.dependencies, signal, usesFrom);
+				} finally {
+					this.pendingDependencies.delete(job.id);
+				}
 			}
 			signal.throwIfAborted();
 
@@ -2633,222 +2944,277 @@ export class AdmissionCoordinatorV2 {
 			const claim: ResourceClaim = {
 				runDir: job.dir,
 				...(plan.exclusiveGroup ? { exclusiveGroup: plan.exclusiveGroup } : {}),
-				...(authority === "write" && parsed.env.space === "shared"
-					? { workspace: { access: "write", roots: plan.logicalRoots } }
-					: authority === "read" && parsed.env.space === "shared"
-						? { workspace: { access: "read", roots: plan.logicalRoots } }
-						: {}),
+				...(plan.workspace && parsed.env.space === "shared" ? { workspace: plan.workspace } : {}),
 			};
 
-			await this.runInQueue(claim, signal, async () => {
+			await this.runInQueue(claim, signal, async (wasQueued) => {
 				signal.throwIfAborted();
-
-				let workerCwd = plan.originCwd;
-				let taskText = plan.baseTaskText;
-				let isolated = false;
-
-				// 3. Prepare space & mount snapshots
-				if (authority === "verify") {
-					if (!spacePort) {
-						throw new Error('Authority "verify" requires an AdmissionSpacePort to prepare an ephemeral checkout.');
+				if (parsed.scope && plan.workspace && (wasQueued || plan.dependencies.length > 0)) {
+					let rechecked: Workspace;
+					try {
+						rechecked = await resolveScope(plan.originCwd, parsed.scope);
+					} catch (scopeErr) {
+						throw new Error(`Workspace scope changed while waiting to start: ${errorMessage(scopeErr)}`);
 					}
-					const space = parsed.env.space;
-					const snapId = typeof space === "object" && "from" in space ? this.resolveFromSnapId(space.from) : undefined;
-					const baseGitRef = typeof space === "object" && "gitRef" in space ? space.gitRef : undefined;
-					const prepared = await spacePort.prepareEphemeral({
-						sessionDir: this.sessionDir,
-						runId: job.id,
-						runDir: job.dir,
-						originCwd: plan.originCwd,
-						...(snapId ? { snapId } : {}),
-						...(baseGitRef ? { baseGitRef } : {}),
-						signal,
-					});
-					ephemeralCreated = true;
-					workerCwd = prepared.workerCwd;
-					isolated = true;
-				} else if (authority === "write" && parsed.env.space !== "shared") {
-					if (!spacePort) {
-						throw new Error("Isolated writable workspace requires an AdmissionSpacePort.");
-					}
-					const space = parsed.env.space;
-					let prepared: PreparedWorktreeResult;
 					if (
-						parsed.history.kind === "resume" &&
-						plan.priorSnapId &&
-						!existsSync(path.join(plan.agentDir, "workspace"))
+						rechecked.roots.length !== plan.workspace.roots.length ||
+						rechecked.roots.some((root, idx) => root !== plan.workspace?.roots[idx])
 					) {
-						prepared = await spacePort.reconstructFromSnap({
-							sessionDir: this.sessionDir,
-							snapId: plan.priorSnapId,
-							agentId: agent.id,
-							agentDir: plan.agentDir,
-							runDir: job.dir,
-							originCwd: plan.originCwd,
-							signal,
-						});
-						reconstructedCheckout = prepared.reconstructedCheckout ?? true;
-					} else if (typeof space === "object" && "from" in space) {
-						const snapId = this.resolveFromSnapId(space.from);
-						prepared = await spacePort.reconstructFromSnap({
-							sessionDir: this.sessionDir,
-							snapId,
-							agentId: agent.id,
-							agentDir: plan.agentDir,
-							runDir: job.dir,
-							originCwd: plan.originCwd,
-							signal,
-						});
-						worktreeParentSnapId = snapId;
-						reconstructedCheckout = prepared.reconstructedCheckout ?? false;
-					} else if (typeof space === "object" && "gitRef" in space) {
-						prepared = await spacePort.prepareFromGitRef({
-							sessionDir: this.sessionDir,
-							gitRef: space.gitRef,
-							agentId: agent.id,
-							agentDir: plan.agentDir,
-							runDir: job.dir,
-							originCwd: plan.originCwd,
-							signal,
-						});
-						worktreeBaseGitRef = space.gitRef;
-					} else {
-						prepared = await spacePort.prepareWritableWorktree({
-							sessionDir: this.sessionDir,
-							agentId: agent.id,
-							agentDir: plan.agentDir,
-							runDir: job.dir,
-							originCwd: plan.originCwd,
-							scopePaths: parsed.scope?.paths,
-							signal,
-						});
-					}
-					worktreePrepared = true;
-					worktreeWsRoot = prepared.wsRoot;
-					worktreeOriginRoot = prepared.originRoot;
-					if (prepared.parentSnapId) worktreeParentSnapId = prepared.parentSnapId;
-					if (prepared.baseGitRef) worktreeBaseGitRef = prepared.baseGitRef;
-					workerCwd = prepared.workerCwd;
-					isolated = true;
-					// Pin in HotWorktreeCache BEFORE execution starts
-					spacePort.hotCache?.pin(agent.id);
-					worktreePinned = true;
-				} else if ((authority === "read" || authority === "artifact") && typeof parsed.env.space === "object") {
-					if (!spacePort) {
-						throw new Error("Mounting snapshots requires an AdmissionSpacePort.");
-					}
-					const destRoot = path.join(job.dir, "mounted-snaps");
-					let snapsToMount: readonly SnapId[];
-					if ("snaps" in parsed.env.space) {
-						snapsToMount = parsed.env.space.snaps;
-					} else {
-						const resolvedSnap = this.resolveFromSnapId(parsed.env.space.from);
-						snapsToMount = [resolvedSnap];
-						job.entry = { ...job.entry, base: resolvedSnap };
-					}
-					const mounts = await spacePort.exportMountedSnaps(snapsToMount, destRoot, {
-						sessionDir: this.sessionDir,
-						signal,
-					});
-					job.entry = { ...job.entry, mountedSnaps: [...snapsToMount] };
-					const header = formatMountedSnapsHeader(mounts);
-					if (header) {
-						taskText = `${header}\n${taskText}`;
-					}
-					if (mounts.length === 1 && mounts[0] && !("snaps" in parsed.env.space)) {
-						workerCwd = mounts[0].mountDir;
+						throw new Error("Workspace scope changed while waiting to start.");
 					}
 				}
 
-				// Persist frozen task.md in runDir
-				await writeTextAtomic(path.join(job.dir, "task.md"), `${taskText}\n`, 0o600);
+				if (plan.saveAgent) await plan.saveAgent();
+				await mkdir(plan.sessionDir, { recursive: true, mode: 0o700 });
+				const releaseLease = await acquireLease(plan.sessionDir, job.dir);
+				let leaseUnconfirmed = false;
+				try {
+					await claimHead(plan.sessionDir, job.id, plan.predecessors);
 
-				// 4. Execute with 1-shot transparent quota failover
-				let retryCount = 0;
-				let attemptRunDir = job.dir;
-				let attemptContractFile = plan.contractFile;
+					let workerCwd = plan.originCwd;
+					let taskText = plan.baseTaskText;
+					let isolated = false;
 
-				while (true) {
-					const launch = this.buildLaunch(plan, {
-						runDir: attemptRunDir,
-						workerCwd,
-						taskText,
-						stagedOutputsDir: activeStagedOutputsDir,
-						contractFile: attemptContractFile,
-						selectionModel: currentModel,
-						isolated,
-					});
-
-					job.entry = {
-						...job.entry,
-						status: "running",
-						plan: {
-							provider: currentModel.provider,
-							model: currentModel.model,
-							thinking: currentModel.thinking,
-							sources: currentModel.sources,
-						},
-					};
-					this.options.onProgress?.(job);
-
-					const details = await this.options.execute(launch, signal, (nextDetails) => {
-						job.entry = { ...job.entry, status: nextDetails.status, details: nextDetails };
-						if (nextDetails.status === "blocked") this.notifyWaiters();
-						this.options.onProgress?.(job);
-					});
-
-					settledDetails = details;
-
-					// Handle quota failure & optional 1-shot failover
-					const isQuotaFailure = details.status === "failed" && details.failureKind === "quota";
-					if (!isQuotaFailure) break;
-
-					const failureReason = details.output ?? details.handback?.summary ?? "quota exceeded";
-					this.breaker.recordQuotaFailure(currentModel.provider, currentModel.model, failureReason, this.nowMs());
-
-					const startedToolCalls = details.startedToolCalls ?? details.metrics?.toolCalls ?? 0;
-					const eligible = canAutoRetryOnQuota({
-						isFresh: parsed.history.kind === "fresh",
-						exitConfirmed: true,
-						startedToolCalls,
-						retryCount,
-					});
-					if (!eligible) break;
-
-					let fallbackPlan: RoutedModelPlan | undefined;
-					try {
-						fallbackPlan = routeTaskModel({
-							request: parsed.modelRequest,
-							agentDef: parsed.agentDef,
-							config: this.options.config,
-							parentModel: this.options.parentModel,
-							catalogModels: this.options.catalogModels,
-							breaker: this.breaker,
-							isResumeOrFork: false,
-							nowMs: this.nowMs(),
+					// 3. Prepare space & mount snapshots
+					if (authority === "verify") {
+						if (!spacePort) {
+							throw new Error('Authority "verify" requires an AdmissionSpacePort to prepare an ephemeral checkout.');
+						}
+						const space = parsed.env.space;
+						const snapId =
+							typeof space === "object" && "from" in space ? this.resolveFromSnapId(space.from) : undefined;
+						const baseGitRef = typeof space === "object" && "gitRef" in space ? space.gitRef : undefined;
+						const prepared = await spacePort.prepareEphemeral({
+							sessionDir: this.sessionDir,
+							runId: job.id,
+							runDir: job.dir,
+							originCwd: plan.originCwd,
+							...(snapId ? { snapId } : {}),
+							...(baseGitRef ? { baseGitRef } : {}),
+							signal,
 						});
-					} catch {
-						// No healthy fallback available: settle with original quota error
-						break;
+						ephemeralCreated = true;
+						workerCwd = prepared.workerCwd;
+						isolated = true;
+					} else if (authority === "write" && parsed.env.space !== "shared") {
+						if (!spacePort) {
+							throw new Error("Isolated writable workspace requires an AdmissionSpacePort.");
+						}
+						const space = parsed.env.space;
+						let prepared: PreparedWorktreeResult;
+						const resumedHot =
+							parsed.history.kind === "resume"
+								? await spacePort.resumeWritableWorktree?.({
+										sessionDir: this.sessionDir,
+										agentId: agent.id,
+										agentDir: plan.agentDir,
+										runDir: job.dir,
+										originCwd: plan.originCwd,
+										signal,
+									})
+								: undefined;
+						if (resumedHot) {
+							prepared = resumedHot;
+						} else if (
+							parsed.history.kind === "resume" &&
+							plan.priorSnapId &&
+							(spacePort.resumeWritableWorktree !== undefined || !existsSync(path.join(plan.agentDir, "workspace")))
+						) {
+							prepared = await spacePort.reconstructFromSnap({
+								sessionDir: this.sessionDir,
+								snapId: plan.priorSnapId,
+								agentId: agent.id,
+								agentDir: plan.agentDir,
+								runDir: job.dir,
+								originCwd: plan.originCwd,
+								signal,
+							});
+							reconstructedCheckout = prepared.reconstructedCheckout ?? true;
+						} else if (typeof space === "object" && "from" in space) {
+							const snapId = this.resolveFromSnapId(space.from);
+							prepared = await spacePort.reconstructFromSnap({
+								sessionDir: this.sessionDir,
+								snapId,
+								agentId: agent.id,
+								agentDir: plan.agentDir,
+								runDir: job.dir,
+								originCwd: plan.originCwd,
+								signal,
+							});
+							worktreeParentSnapId = snapId;
+							job.entry = { ...job.entry, base: snapId };
+							reconstructedCheckout = prepared.reconstructedCheckout ?? false;
+						} else if (typeof space === "object" && "gitRef" in space) {
+							prepared = await spacePort.prepareFromGitRef({
+								sessionDir: this.sessionDir,
+								gitRef: space.gitRef,
+								agentId: agent.id,
+								agentDir: plan.agentDir,
+								runDir: job.dir,
+								originCwd: plan.originCwd,
+								signal,
+							});
+							worktreeBaseGitRef = space.gitRef;
+						} else {
+							prepared = await spacePort.prepareWritableWorktree({
+								sessionDir: this.sessionDir,
+								agentId: agent.id,
+								agentDir: plan.agentDir,
+								runDir: job.dir,
+								originCwd: plan.originCwd,
+								scopePaths: parsed.scope?.paths,
+								signal,
+							});
+						}
+						worktreePrepared = true;
+						worktreeWsRoot = prepared.wsRoot;
+						worktreeOriginRoot = prepared.originRoot;
+						if (prepared.parentSnapId) worktreeParentSnapId = prepared.parentSnapId;
+						if (prepared.baseGitRef) worktreeBaseGitRef = prepared.baseGitRef;
+						workerCwd = prepared.workerCwd;
+						isolated = true;
+						if (parsed.history.kind !== "resume") {
+							const updatedAgent: Agent = { ...agent, cwd: workerCwd };
+							await writeJsonAtomic(path.join(plan.agentDir, "agent.json"), updatedAgent);
+							if (plan.forkEntries !== undefined) {
+								const forkPlan = createForkSessionPlan(
+									plan.sessionDir,
+									updatedAgent,
+									plan.forkEntries,
+									plan.forkParentSession,
+								);
+								plan.sessionFile = forkPlan.sessionFile;
+								await forkPlan.write();
+							}
+						}
+						// Pin in HotWorktreeCache BEFORE execution starts
+						spacePort.hotCache?.pin(agent.id);
+						worktreePinned = true;
+					} else if ((authority === "read" || authority === "artifact") && typeof parsed.env.space === "object") {
+						if (!spacePort) {
+							throw new Error("Mounting snapshots requires an AdmissionSpacePort.");
+						}
+						const destRoot = path.join(job.dir, "mounted-snaps");
+						let snapsToMount: readonly SnapId[];
+						if ("snaps" in parsed.env.space) {
+							snapsToMount = parsed.env.space.snaps;
+						} else {
+							const resolvedSnap = this.resolveFromSnapId(parsed.env.space.from);
+							snapsToMount = [resolvedSnap];
+							job.entry = { ...job.entry, base: resolvedSnap };
+						}
+						const mounts = await spacePort.exportMountedSnaps(snapsToMount, destRoot, {
+							sessionDir: this.sessionDir,
+							signal,
+						});
+						job.entry = { ...job.entry, mountedSnaps: [...snapsToMount] };
+						const header = formatMountedSnapsHeader(mounts);
+						if (header) {
+							taskText = `${header}\n${taskText}`;
+						}
+						if (mounts.length === 1 && mounts[0] && !("snaps" in parsed.env.space)) {
+							workerCwd = mounts[0].mountDir;
+						}
 					}
 
-					if (fallbackPlan.provider === currentModel.provider && fallbackPlan.model === currentModel.model) {
-						break;
-					}
+					// Persist frozen task.md in runDir
+					await writeTextAtomic(path.join(job.dir, "task.md"), `${taskText}\n`, 0o600);
 
-					// Allocate clean retry runDir and execute once on the healthy fallback model
-					retryCount++;
-					currentModel = fallbackPlan;
-					fallbackUsed = true;
-					diversityDegraded = Boolean(fallbackPlan.diversityDegraded || diversityDegraded);
-					attemptRunDir = path.join(this.sessionDir, "runs", `${job.id}-retry-${retryCount}`);
-					await mkdir(attemptRunDir, { recursive: true, mode: 0o700 });
-					await writeTextAtomic(path.join(attemptRunDir, "task.md"), `${taskText}\n`, 0o600);
-					if (plan.contractFile) {
-						const frozenRetry = await this.contracts.freezeForRun(attemptRunDir, parsed.preamble);
-						attemptContractFile = frozenRetry.contractFile;
+					// 4. Execute with 1-shot transparent quota failover
+					let retryCount = 0;
+					let attemptRunDir = job.dir;
+					let attemptContractFile = plan.contractFile;
+
+					while (true) {
+						const launch = this.buildLaunch(plan, {
+							runDir: attemptRunDir,
+							workerCwd,
+							taskText,
+							stagedOutputsDir: activeStagedOutputsDir,
+							contractFile: attemptContractFile,
+							selectionModel: currentModel,
+							isolated,
+						});
+
+						job.entry = {
+							...job.entry,
+							status: "running",
+							plan: {
+								provider: currentModel.provider,
+								model: currentModel.model,
+								thinking: currentModel.thinking,
+								sources: currentModel.sources,
+							},
+						};
+						this.options.onProgress?.(job);
+
+						const details = await this.options.execute(launch, signal, (nextDetails) => {
+							launched = true;
+							lastPublishedDetails = nextDetails;
+							job.entry = { ...job.entry, status: nextDetails.status, details: nextDetails };
+							if (nextDetails.status === "blocked") this.notifyWaiters();
+							this.options.onProgress?.(job);
+						});
+
+						launched = true;
+						settledDetails = details;
+
+						// Handle quota failure & optional 1-shot failover
+						const isQuotaFailure = details.status === "failed" && details.failureKind === "quota";
+						if (!isQuotaFailure) break;
+
+						const failureReason = details.output ?? details.handback?.summary ?? "quota exceeded";
+						this.breaker.recordQuotaFailure(currentModel.provider, currentModel.model, failureReason, this.nowMs());
+
+						const startedToolCalls = details.startedToolCalls ?? details.metrics?.toolCalls ?? 0;
+						const eligible = canAutoRetryOnQuota({
+							isFresh: parsed.history.kind === "fresh",
+							exitConfirmed: true,
+							startedToolCalls,
+							retryCount,
+						});
+						if (!eligible) break;
+
+						let fallbackPlan: RoutedModelPlan | undefined;
+						try {
+							fallbackPlan = routeTaskModel({
+								request: parsed.modelRequest,
+								agentDef: parsed.agentDef,
+								config: this.options.config,
+								parentModel: this.options.parentModel,
+								catalogModels: this.options.catalogModels,
+								breaker: this.breaker,
+								isResumeOrFork: false,
+								nowMs: this.nowMs(),
+							});
+						} catch {
+							// No healthy fallback available: settle with original quota error
+							break;
+						}
+
+						if (fallbackPlan.provider === currentModel.provider && fallbackPlan.model === currentModel.model) {
+							break;
+						}
+
+						// Allocate clean retry runDir and execute once on the healthy fallback model
+						retryCount++;
+						currentModel = fallbackPlan;
+						fallbackUsed = true;
+						diversityDegraded = Boolean(fallbackPlan.diversityDegraded || diversityDegraded);
+						attemptRunDir = path.join(this.sessionDir, "runs", `${job.id}-retry-${retryCount}`);
+						await mkdir(attemptRunDir, { recursive: true, mode: 0o700 });
+						await writeTextAtomic(path.join(attemptRunDir, "task.md"), `${taskText}\n`, 0o600);
+						if (plan.contractFile) {
+							const frozenRetry = await this.contracts.freezeForRun(attemptRunDir, parsed.preamble);
+							attemptContractFile = frozenRetry.contractFile;
+						}
+						activeStagedOutputsDir = path.join(attemptRunDir, "staged-outputs");
 					}
-					activeStagedOutputsDir = path.join(attemptRunDir, "staged-outputs");
+				} catch (innerErr) {
+					if (innerErr instanceof UnconfirmedExit) leaseUnconfirmed = true;
+					throw innerErr;
+				} finally {
+					await releaseLease(leaseUnconfirmed).catch((err) => this.options.onWarn?.(err));
 				}
 			});
 
@@ -2949,6 +3315,16 @@ export class AdmissionCoordinatorV2 {
 					}
 					throw captureErr;
 				}
+			} else if (worktreePrepared && parsed.handoff && !wtReport) {
+				wtReport = {
+					kind: "single-repo",
+					backend: "git",
+					state: "active",
+					path: worktreeWsRoot ?? plan.agentDir,
+					changedFiles: [],
+					additions: 0,
+					deletions: 0,
+				};
 			}
 
 			// Generate idempotent report.md
@@ -2991,6 +3367,7 @@ export class AdmissionCoordinatorV2 {
 					sources: currentModel.sources,
 				},
 				...(capturedSnap ? { snapId: capturedSnap.snapId } : {}),
+				...(capturedSnap && job.entry.base ? { revision: capturedSnap.snapId } : {}),
 				...(details.status === "failed"
 					? {
 							failureKind: details.failureKind ?? ("runtime" as const),
@@ -3043,32 +3420,25 @@ export class AdmissionCoordinatorV2 {
 				status,
 				settledAt,
 				error: errMsg,
-				failureKind: classifyFailure(status, unconfirmed, settledDetails?.failureKind),
+				failureKind: classifyFailure(
+					status,
+					unconfirmed,
+					launched,
+					settledDetails?.failureKind ?? lastPublishedDetails?.failureKind,
+				),
 				details: settledDetails
 					? {
 							...settledDetails,
 							status,
+							outcome: undefined,
+							handback: undefined,
 							finishedAt: settledAt,
 							...(reportPath ? { reportPath } : {}),
 							...(fallbackUsed ? { fallbackUsed: true } : {}),
 							...(diversityDegraded ? { diversityDegraded: true } : {}),
 							...(reconstructedCheckout ? { reconstructedCheckout: true } : {}),
 						}
-					: reportPath
-						? {
-								status,
-								task: parsed.task,
-								cwd: plan.originCwd,
-								runId: job.id,
-								socket: "",
-								attachCommand: "",
-								provider: currentModel.provider,
-								model: currentModel.model,
-								thinking: currentModel.thinking,
-								finishedAt: settledAt,
-								reportPath,
-							}
-						: undefined,
+					: undefined,
 			};
 
 			await writeJsonAtomic(path.join(job.dir, "state.json"), job.entry).catch((err) => this.options.onWarn?.(err));

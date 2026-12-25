@@ -41,6 +41,7 @@ import {
 } from "./config-ui.ts";
 import { errorMessage } from "./io.ts";
 import type { HeraldManager, Job } from "./manager.ts";
+import { type ProjectedWorkGroup, projectWorkGroups } from "./projection.ts";
 import { attentionText, readSteerAck, reviewNeedsAttention, reviewText, validBatchDetails } from "./protocol.ts";
 import { readSessionMetrics, readTranscript } from "./storage.ts";
 import {
@@ -81,12 +82,10 @@ import {
 	type TranscriptLine,
 	textPrefix,
 } from "./types.ts";
-import { projectWork, type WorkGroup } from "./work.ts";
-import { WorkDesk } from "./work-desk.ts";
+import { checkExecutor } from "./verification.ts";
+import { WorkScreen, type WorkScreenPage } from "./work-screen.ts";
 
 export interface PolicyControl {
-	strategy?(): string | null | undefined;
-	setStrategy?(value: string | null | undefined): void;
 	mode(): HeraldMode;
 	setMode(mode: HeraldMode): void;
 	hasOverride?(): boolean;
@@ -104,6 +103,14 @@ export function classifyInboxBucket(job: Job, isLatestForAgent: boolean): InboxB
 	}
 	const wtState = job.entry.details?.worktree?.state;
 	if (wtState === "ready") {
+		return "ready";
+	}
+	if (
+		(job.entry.snapId ?? job.entry.details?.snapId) &&
+		wtState !== "applied" &&
+		wtState !== "discarded" &&
+		wtState !== "empty"
+	) {
 		return "ready";
 	}
 	return "settled";
@@ -784,9 +791,216 @@ function formatChatTranscriptLines(job: Job, conv: LiveConversation, theme: Them
 	return lines;
 }
 
+export class GroupDesk {
+	readonly screen: WorkScreen;
+	private readonly lifetime = new AbortController();
+	private back: () => void;
+	private busy = false;
+
+	constructor(
+		tui: TUI,
+		theme: Theme,
+		private readonly groupId: string,
+		private readonly manager: HeraldManager,
+		private readonly ctx: ExtensionContext,
+		private readonly pi: ExtensionAPI,
+		private readonly leave: () => void,
+		private readonly openAgent: (runId?: string) => void,
+		private readonly close: () => void,
+	) {
+		this.back = leave;
+		this.screen = new WorkScreen(tui, theme, this.loading("Inspecting group"), () => this.back());
+		this.refresh();
+	}
+
+	dispose(): void {
+		this.lifetime.abort();
+	}
+
+	private loading(summary: string): WorkScreenPage {
+		return {
+			title: `Group · ${this.groupId}`,
+			summary: `${summary}…`,
+			tone: "text",
+			body: "",
+			actions: [],
+			busy: true,
+		};
+	}
+
+	private show(page: WorkScreenPage, back = this.leave): void {
+		if (this.lifetime.signal.aborted) return;
+		this.back = back;
+		this.screen.setPage(page);
+	}
+
+	refresh(): void {
+		void this.perform("Inspecting group", async () => {
+			const view = await this.manager.projectGroup(this.groupId);
+			const lines = [
+				view.summary,
+				`Topology: ${view.topology} · Status: ${view.status}`,
+				`Review: ${view.reviewVerdict} · Checks: ${view.checksState}`,
+				`Recommended: ${view.recommendedAction}`,
+				...(view.readySnaps.length ? [`Ready snaps: ${view.readySnaps.join(", ")}`] : []),
+				...(view.combinedSnap ? [`Combined snap: ${view.combinedSnap.snapId}`] : []),
+				...(view.stagedSnapId ? [`Staged snap: ${view.stagedSnapId}`] : []),
+				...(view.uncertainOps.length
+					? ["Uncertain deliveries:", ...view.uncertainOps.map((op) => `  - ${op.opId} (${op.phase}) · ${op.snapId}`)]
+					: []),
+			];
+
+			const actions: Array<{ label: string; run: () => void; recommended?: boolean }> = [];
+			const targetSnap = view.stagedSnapId ?? view.combinedSnap?.snapId ?? view.readySnaps[0];
+
+			if (view.uncertainOps.length > 0) {
+				const op = view.uncertainOps[0];
+				if (op) {
+					actions.push({
+						label: `Reconcile ${op.opId} (accept current)`,
+						run: () =>
+							this.runResult("Reconcile", async () => {
+								const res = await this.manager.spaceReconcile(op.opId, true);
+								return `Reconciled ${res.op.opId}: ${res.op.phase} (reconciled=${res.reconciled})`;
+							}),
+					});
+					actions.push({
+						label: `Reconcile ${op.opId} (reject / retry)`,
+						run: () =>
+							this.runResult("Reconcile", async () => {
+								const res = await this.manager.spaceReconcile(op.opId, false);
+								return `Reconciled ${res.op.opId}: ${res.op.phase} (reconciled=${res.reconciled})`;
+							}),
+					});
+				}
+			}
+
+			if (view.topology === "partition" && view.readySnaps.length >= 2) {
+				actions.push({
+					label: "Combine & check",
+					run: () =>
+						this.runResult("Combine & check", async () => {
+							const res = await this.manager.spaceCombine({
+								targets: view.readySnaps,
+								groupId: this.groupId,
+								runChecks: true,
+								executeCheck: checkExecutor(this.pi),
+								ctx: this.ctx,
+								signal: this.lifetime.signal,
+							});
+							if (!res.ok) return `Combine conflicts:\n${res.conflicts.join("\n")}`;
+							return [
+								`Combined snap: ${res.snapId}`,
+								...(res.checkReceipt ? [`Checks: ${res.checkReceipt.passed ? "passed" : "failed"}`] : []),
+							].join("\n");
+						}),
+				});
+			}
+
+			if (targetSnap && view.uncertainOps.length === 0) {
+				actions.push({
+					label:
+						view.topology === "race" && view.readySnaps.length > 1 ? "Deliver & discard siblings" : "Review & deliver",
+					run: () =>
+						this.runResult("Deliver", async () => {
+							const res = await this.manager.spaceDeliver({
+								target: targetSnap,
+								mode: "merge",
+								discardSiblings: view.topology === "race" && view.readySnaps.length > 1,
+								ctx: this.ctx,
+								signal: this.lifetime.signal,
+							});
+							return res.ok
+								? `Delivered ${res.snapId} (${res.appliedFiles} file(s), op ${res.opId}).`
+								: res.declined
+									? `Delivery declined (${res.opId}).`
+									: (res.error ?? `Delivery phase: ${res.phase}`);
+						}),
+				});
+				actions.push({
+					label: `Inspect diff (${targetSnap.slice(0, 10)})`,
+					run: () =>
+						this.runResult("Diff", async () => {
+							const res = await this.manager.spaceDiff({
+								target: targetSnap,
+								signal: this.lifetime.signal,
+							});
+							return res.diff || "No diff.";
+						}),
+				});
+			}
+
+			actions.push({
+				label: "Check Main",
+				run: () =>
+					this.runResult("Check Main", async () => {
+						const { result } = await this.manager.spaceCheckMain({
+							groupId: this.groupId,
+							executeCheck: checkExecutor(this.pi),
+							ctx: this.ctx,
+							signal: this.lifetime.signal,
+						});
+						return result.text;
+					}),
+			});
+			actions.push({ label: "Refresh", run: () => this.refresh() });
+			actions.push({ label: "Inspect agents", run: () => this.openAgent() });
+			actions.push({ label: "Close", run: () => this.close() });
+
+			const tone =
+				view.status === "uncertain-delivery" || view.status === "checks-failed" || view.status === "changes-requested"
+					? "error"
+					: "text";
+			this.show({
+				title: `Group · ${this.groupId}`,
+				summary: `${view.status} (${view.topology})`,
+				tone,
+				body: lines.join("\n"),
+				actions,
+			});
+		});
+	}
+
+	private runResult(label: string, run: () => Promise<string>): void {
+		void this.perform(label, async () => {
+			const text = await run();
+			const body = textPrefix(text, 64 * 1024, 1500);
+			this.show(
+				{
+					title: `Group · ${this.groupId}`,
+					summary: label,
+					tone: "text",
+					body,
+					actions: [{ label: "Back to group", run: () => this.refresh() }],
+				},
+				() => this.refresh(),
+			);
+		});
+	}
+
+	private async perform(label: string, run: () => Promise<void>): Promise<void> {
+		if (this.busy || this.lifetime.signal.aborted) return;
+		this.busy = true;
+		this.show(this.loading(label));
+		try {
+			await run();
+		} catch (error) {
+			this.show({
+				title: `Group · ${this.groupId}`,
+				summary: `${label} failed`,
+				tone: "error",
+				body: textPrefix(errorMessage(error), 16 * 1024, 200),
+				actions: [{ label: "Back to group", run: () => this.refresh() }],
+			});
+		} finally {
+			this.busy = false;
+		}
+	}
+}
+
 interface AgentsOverlayHost {
-	workGroups(): WorkGroup[];
-	openWork(id: string, back: () => void, agent: (id?: string) => void): WorkDesk;
+	workGroups(): ProjectedWorkGroup[];
+	openWork(id: string, back: () => void, agent: (id?: string) => void): GroupDesk;
 	orderedJobs(): Job[];
 	liveJobs(): Job[];
 	isLatestForAgent(job: Job): boolean;
@@ -834,7 +1048,7 @@ class AgentsOverlay implements Component, Focusable {
 	private configView?: HeraldConfigView;
 	private configReturnToPanel = false;
 	private selectedId?: string;
-	private work?: { key?: string; desk?: WorkDesk };
+	private work?: { key?: string; desk?: GroupDesk };
 	private chatJobId?: string;
 	private switcherSelectedKey = "main";
 	private readonly switcherPinMap = new Map<string, number>();
@@ -1927,7 +2141,7 @@ class AgentsOverlay implements Component, Focusable {
 	private renderWorkPanel(maxRows: number, contentWidth: number) {
 		const { groups, index, group } = this.workSelection();
 		const count = group && contentWidth >= 32 ? this.theme.fg("dim", ` · ${index + 1}/${groups.length}`) : "";
-		const title = this.theme.bold("Herald Work history") + count;
+		const title = this.theme.bold("Herald Groups") + count;
 		const availableRows = maxRows - 8;
 		const cap = Math.min(availableRows - 3, Math.floor(maxRows * 0.34));
 		const start = Math.max(0, Math.min(index - Math.floor(cap / 2), groups.length - cap));
@@ -1937,9 +2151,12 @@ class AgentsOverlay implements Component, Focusable {
 			const selected = item === group;
 			const pointer = selected ? this.theme.fg("accent", "› ") : "  ";
 			const hotkey = start + offset < 9 ? `${start + offset + 1} ` : "  ";
-			const label = sanitizeInline(item.goal ?? item.label);
+			const label = sanitizeInline(item.goal ?? item.groupId);
 			const left = `${pointer}${this.theme.fg("dim", hotkey)}${selected ? this.theme.bold(label) : label}`;
-			const state = truncateToWidth(sanitizeInline(item.state), Math.floor(contentWidth / 2));
+			const state = truncateToWidth(
+				sanitizeInline(`${item.view.status} · ${item.view.topology}`),
+				Math.floor(contentWidth / 2),
+			);
 			return alignRight(left, this.theme.fg(selected ? "accent" : "muted", state), contentWidth);
 		});
 		const headerRows: string[] = [];
@@ -1947,13 +2164,11 @@ class AgentsOverlay implements Component, Focusable {
 		let tabBarLine = "";
 		if (group) {
 			const hint = group.goal
-				? `Work ${group.label} · ${group.runs.length} ${group.runs.length === 1 ? "run" : "runs"} · Enter to inspect`
-				: group.key.startsWith("work:")
-					? "Enter to inspect current evidence and choose an action."
-					: sanitizeInline(group.next);
+				? `Group ${group.groupId} · ${group.entries.length} ${group.entries.length === 1 ? "agent" : "agents"} · ${group.view.recommendedAction} · Enter to open desk`
+				: `Group ${group.groupId} · ${group.view.summary} · Enter to open desk`;
 			headerRows.push(...wrapTextWithAnsi(hint, contentWidth).slice(0, 2));
-			const recent = group.runs.slice(-(availableRows - listRows.length - headerRows.length));
-			const history = contentWidth < 36 ? "Recent runs" : `Recent runs · ${recent.length}/${group.runs.length}`;
+			const recent = group.entries.slice(-(availableRows - listRows.length - headerRows.length));
+			const history = contentWidth < 36 ? "Group runs" : `Group runs · ${recent.length}/${group.entries.length}`;
 			const focus = group.focus.runId ? `Tab: ${displayAgentName(group.focus)}` : "";
 			tabBarLine = this.theme.fg("dim", alignRight(history, focus, contentWidth));
 			for (const run of recent) {
@@ -2772,9 +2987,9 @@ export class HeraldUI {
 					this.closeOverlay = done;
 					const overlay = new AgentsOverlay(
 						{
-							workGroups: () => projectWork(this.manager.jobs().map((job) => job.entry)),
+							workGroups: () => projectWorkGroups(this.manager.jobs().map((job) => job.entry)),
 							openWork: (id, back, agent) =>
-								new WorkDesk(tui, theme, id, this.manager, this.ctx, this.pi, back, agent, done),
+								new GroupDesk(tui, theme, id, this.manager, this.ctx, this.pi, back, agent, done),
 							orderedJobs: () => this.orderedJobs(),
 							liveJobs: () => this.liveJobs(),
 							isLatestForAgent: (job) => this.manager.isLatestRunForAgent(job),
@@ -2814,8 +3029,7 @@ export class HeraldUI {
 								setMode: (mode) => this.policy.setMode(mode),
 								hasModeOverride: () => this.policy.hasOverride?.() ?? false,
 								resetMode: () => this.policy.resetMode?.(),
-								strategy: this.policy.strategy,
-								setStrategy: this.policy.setStrategy,
+								effectiveAgents: () => this.manager.effectiveAgents(),
 								getBranchOverride: (profile) => this.manager.getBranchModelOverride(profile),
 								setBranchOverride: (profile, choice) => this.manager.setBranchModelOverride(profile, choice),
 								parentChoice: () => selectedChoice(this.pi, this.ctx),

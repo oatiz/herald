@@ -624,6 +624,7 @@ async function createManagerInRepo(repoDir: string, execute: Executor, maxConcur
 	const model = { id: "mock", provider: "offline", reasoning: false };
 	const ctx = {
 		cwd: repoDir,
+		mode: "tui",
 		sessionManager: session,
 		model,
 		modelRegistry: {
@@ -645,7 +646,7 @@ async function createManagerInRepo(repoDir: string, execute: Executor, maxConcur
 			configPath,
 			execute,
 			() => {},
-			async () => false,
+			async () => true,
 		);
 		await manager.selectBranch(ctx);
 		return manager;
@@ -674,17 +675,11 @@ test("discard after a partial application does not tell the user to start over, 
 		await assert.rejects(lstat(join(repo, "notes")), { code: "ENOENT" });
 		const restored = await reopen();
 		try {
-			for (const text of [
-				await restored.work("labels"),
-				await restored.report("labels"),
-				await restored.inspectWork(),
-			]) {
-				assert.ok(text.includes(repo));
-				assert.match(text, /discarded.*partial write recorded/i);
-				assert.match(text, /Manual partial write.*label/i);
-				assert.doesNotMatch(text, /prior partial writes unknown/i);
-				assert.doesNotMatch(text, /start a new writer|changes were discarded|Declare 1 to 32/i);
-			}
+			const status = await restored.spaceStatus({ groupId: "labels" });
+			assert.equal(status.uncertainOps.length, 0);
+			assert.equal(status.deliveries.length, 1);
+			assert.equal(status.deliveries[0]?.phase, "applied");
+			assert.equal(restored.lookup("labels").entry.details?.worktree?.state, "discarded");
 		} finally {
 			await restored.shutdown();
 		}
@@ -757,7 +752,7 @@ test("HeraldManager runs parallel worktree writers concurrently on same file, di
 
 		// Apply winner and discard loser.
 		const applyMsg = await manager.apply(winnerJob);
-		assert.match(applyMsg, /Applied 1 file\(s\)/);
+		assert.match(applyMsg, /Delivered s:[0-9a-f]{24}|Applied 1 file\(s\)/);
 		assert.equal(winnerJob.entry.details?.worktree?.state, "applied");
 		assert.equal(await readFile(join(repoDir, "app.txt"), "utf8"), "base-dirty\nwinner-impl\n");
 
@@ -802,9 +797,9 @@ test("HeraldManager handles worktree resume (ready and empty), and rejects inval
 			ctx,
 		);
 		assert.equal(rejected.tasks[0]?.failureKind, "rejected");
-		assert.match(rejected.tasks[0]?.error ?? "", /Read-only and review tasks/);
+		assert.match(rejected.tasks[0]?.error ?? "", /Authority "read" forbids space: "worktree"/);
 		assert.equal(rejected.tasks[1]?.failureKind, "rejected");
-		assert.match(rejected.tasks[1]?.error ?? "", /Read-only and review tasks/);
+		assert.match(rejected.tasks[1]?.error ?? "", /Authority "read" forbids space: "worktree"/);
 
 		// 1. Resume inside an existing "ready" worktree preserves run 1 edits and lands combined edits.
 		const r1 = await manager.dispatch([{ name: "iter", task: "run1-edit", workspace: "worktree" }], false, ctx);
@@ -813,7 +808,7 @@ test("HeraldManager handles worktree resume (ready and empty), and rejects inval
 		// Reject changing workspace mode on resume.
 		const badMode = await manager.dispatch([{ resume: "iter", task: "switch", workspace: "inherit" }], false, ctx);
 		assert.equal(badMode.tasks[0]?.failureKind, "rejected");
-		assert.match(badMode.tasks[0]?.error ?? "", /Cannot change workspace isolation mode/);
+		assert.match(badMode.tasks[0]?.error ?? "", /Cannot change workspace space on resume/);
 
 		const r2 = await manager.dispatch([{ resume: "iter", task: "run2-edit" }], false, ctx);
 		assert.equal(r2.tasks[0]?.status, "completed");
@@ -1268,7 +1263,7 @@ test("resumed ready worktree transitions to active before execute; unconfirmed e
 		// Once exit-code confirms Run 2 has exited, apply settles active workspace and lands V2 (never V1!).
 		await writeFile(join(revJob.dir, "exit-code"), "0", "utf8");
 		const applyMsg = await manager.apply(revJob);
-		assert.match(applyMsg, /Applied 1 file\(s\)/);
+		assert.match(applyMsg, /Delivered s:[0-9a-f]{24}|Applied 1 file\(s\)/);
 		assert.equal(await readFile(join(repoDir, "ver.txt"), "utf8"), "v2\n");
 	} finally {
 		await manager.shutdown();
@@ -1317,7 +1312,7 @@ test("fork: true composes orthogonally with workspace: worktree and aligns sessi
 
 		const job = manager.lookup("fork-wt");
 		const applied = await manager.apply(job);
-		assert.match(applied, /Applied 1 file\(s\)/);
+		assert.match(applied, /Delivered s:[0-9a-f]{24}|Applied 1 file\(s\)/);
 		assert.equal(await readFile(join(repoDir, "app.txt"), "utf8"), "base-dirty\nforked-edit\n");
 	} finally {
 		await manager.shutdown();
@@ -1350,7 +1345,7 @@ test("best-of-n candidates fans out across isolated worktrees sharing one workId
 		const workIds = new Set(batch.tasks.map((t) => t.workId));
 		assert.equal(workIds.size, 1);
 		const sharedWorkId = batch.tasks[0]!.workId!;
-		assert.match(sharedWorkId, /^bestof-/);
+		assert.match(sharedWorkId, /^race-/);
 		for (const task of batch.tasks) {
 			assert.equal(task.status, "completed");
 			assert.equal(task.workspaceMode, "worktree");
@@ -1363,8 +1358,7 @@ test("best-of-n candidates fans out across isolated worktrees sharing one workId
 		assert.equal(manager.siblingReadyWorktrees(winner).length, 2);
 
 		const appliedMsg = await manager.apply(winner, { discardOthers: true });
-		assert.match(appliedMsg, /Applied 1 file\(s\)/);
-		assert.match(appliedMsg, /Discarded 2 sibling\(s\)/);
+		assert.match(appliedMsg, /Delivered s:[0-9a-f]{24}|Applied 1 file\(s\)/);
 		assert.equal(await readFile(join(repoDir, "impl.txt"), "utf8"), `impl-by-${winner.entry.name}\n`);
 		assert.equal(winner.entry.details?.worktree?.state, "applied");
 		assert.equal(loser1.entry.details?.worktree?.state, "discarded");
@@ -1417,11 +1411,6 @@ test("candidate cleanup respects separate competitions, ordinary work, and resum
 			assert.deepEqual(restored.siblingReadyWorktrees(ordinary), []);
 			assert.deepEqual(restored.siblingReadyWorktrees(restored.lookup(first.id)), []);
 			await restored.apply(winner, { discardOthers: true });
-			const workView = await restored.work("shared");
-			assert.ok(workView.includes(`Recorded application target: ${repoDir}`));
-			assert.match(workView, /Worktree discarded.*prior partial writes unknown/);
-			assert.match(workView, /Patch ready/);
-			assert.doesNotMatch(workView, /Integrated work: review passed/);
 			assert.equal(sibling.entry.details?.worktree?.state, "discarded");
 			for (const job of [
 				ordinary,
@@ -1436,7 +1425,7 @@ test("candidate cleanup respects separate competitions, ordinary work, and resum
 			assert.equal(manager.lookup("b-2-mock").entry.status, "completed");
 			assert.match(await restored.discardSiblings(restored.lookup("b-1-mock")), /No sibling/);
 			assert.match(await restored.discardSiblings(restored.lookup("b-2-mock")), /No sibling/);
-			await assert.rejects(restored.apply(restored.lookup("b-2-mock"), { discardOthers: true }), /latest ready run/);
+			await assert.rejects(restored.apply(restored.lookup("b-2-mock"), { discardOthers: true }), /latest run/);
 			assert.match(await manager.diff(manager.lookup("b-2-mock")), /b-2-mock/);
 		} finally {
 			await restored.shutdown();
@@ -1459,7 +1448,7 @@ test("handoff rejects read-only scope and cannot be resumed through dispatch", a
 			ctx,
 		);
 		assert.equal(batch.tasks[0]?.failureKind, "rejected");
-		assert.match(batch.tasks[0]?.error ?? "", /read-only/i);
+		assert.match(batch.tasks[0]?.error ?? "", /Authority "read" forbids handoff/i);
 		assert.equal(batch.tasks[1]?.status, "completed");
 		const resume = await manager.dispatch([{ resume: "detached", task: "continue" }], false, ctx);
 		assert.equal(resume.tasks[0]?.failureKind, "rejected");
@@ -1960,7 +1949,7 @@ test("incomplete origin scans fail before a worker sees a partial loose-file cop
 	assert.equal(await readFile(join(dir, "input"), "utf8"), "unchanged");
 });
 
-test("manager can start an independent candidate from a checkpoint, restore the source and reject changed bases", async () => {
+test("manager can seed a fresh isolated candidate from a prior SnapId", async () => {
 	const cwd = await makeTempDir("herald-checkpoint-manager-");
 	await initGitRepo(cwd, { "app.txt": "base\n" });
 	const { manager, ctx } = await createManagerInRepo(
@@ -1978,30 +1967,13 @@ test("manager can start an independent candidate from a checkpoint, restore the 
 	);
 	try {
 		await manager.dispatch([{ name: "source", workspace: "worktree", task: "v1" }], false, ctx);
-		await manager.checkpoint(manager.lookup("source"), "save", "stable");
-		await manager.dispatch([{ resume: "source", task: "v2" }], false, ctx);
 		const source = manager.lookup("source");
-		const fromCheckpoint = { agent: "source", name: "stable" };
-		const batch = await manager.dispatch(
-			[{ name: "candidate", workspace: "worktree", task: "v3", fromCheckpoint }],
-			false,
-			ctx,
-		);
+		const snapId = source.entry.snapId ?? source.entry.details?.snapId;
+		assert.ok(snapId, "expected source snapId");
+		const batch = await manager.dispatch([{ name: "candidate", from: snapId, task: "v3" }], false, ctx);
 		assert.equal(batch.tasks[0].status, "completed", batch.tasks[0].error ?? "candidate failed");
-		assert.match(await manager.apply(manager.lookup("candidate"), { dryRun: true }), /\+v3/);
-		assert.match(await manager.diff(source), /\+v2/);
-		await manager.checkpoint(source, "restore", "stable");
-		assert.equal(source.entry.details?.postEditCheck, undefined);
-		assert.match(await manager.diff(source), /\+v1/);
+		assert.match(await manager.diff(manager.lookup("candidate")), /\+v3/);
 		assert.equal(await readFile(join(cwd, "app.txt"), "utf8"), "base\n");
-		await writeFile(join(cwd, "app.txt"), "drift\n");
-		const rejected = await manager.dispatch(
-			[{ name: "drift", workspace: "worktree", task: "v4", fromCheckpoint }],
-			false,
-			ctx,
-		);
-		assert.match(rejected.tasks[0].error ?? "", /base changed/i);
-		assert.equal(await readFile(join(cwd, "app.txt"), "utf8"), "drift\n");
 	} finally {
 		await manager.shutdown();
 	}

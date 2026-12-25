@@ -31,6 +31,9 @@ function reason(entry: BatchEntry) {
 	if (!isTerminal(entry.status)) return `last recorded ${entry.status}`;
 	if (entry.details?.handback?.attention) return "needs a decision";
 	if (entry.details?.worktree?.state === "ready") return "unapplied patch";
+	const snapId = entry.snapId ?? entry.details?.snapId;
+	if (snapId && !["applied", "discarded", "empty"].includes(entry.details?.worktree?.state ?? ""))
+		return `unapplied snap ${snapId}`;
 	if (entry.status !== "completed") return entry.status;
 	if (entryOutcome(entry) !== "done") return "incomplete";
 }
@@ -48,8 +51,8 @@ export async function recoveryReport(root: string, ctx: ExtensionContext, manage
 			? "Inspect the live worker."
 			: !exited
 				? "Confirm terminal exit first."
-				: issue === "unapplied patch"
-					? "Preview the patch."
+				: issue === "unapplied patch" || issue.startsWith("unapplied snap ")
+					? "Inspect diff or deliver the snapshot."
 					: manager.canResumeJob(job)
 						? "Inspect before resume."
 						: "Inspect the run.";

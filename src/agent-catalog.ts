@@ -593,14 +593,6 @@ export function parseAgentMarkdown(
 // Authority tool ceiling enforcement
 // ---------------------------------------------------------------------------
 
-function compileWildcard(pattern: string): (candidate: string) => boolean {
-	if (pattern === "*") return () => true;
-	if (!pattern.includes("*")) return (candidate) => candidate === pattern;
-	const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-	const regex = new RegExp(`^${escaped}$`);
-	return (candidate) => regex.test(candidate);
-}
-
 function isSelectorForbiddenForAuthority(authority: TaskAuthority, entry: string): boolean {
 	if (NESTED_DELEGATION_TOOLS.has(entry)) return true;
 
@@ -637,11 +629,7 @@ function isSelectorForbiddenForAuthority(authority: TaskAuthority, entry: string
 	if (authority === "read" && entry === "herald_artifact") return true;
 
 	if (entry.includes("*")) {
-		const matcher = compileWildcard(entry);
-		for (const forbidden of READ_AND_ARTIFACT_FORBIDDEN_TOOLS) {
-			if (matcher(forbidden)) return true;
-		}
-		if (authority === "read" && matcher("herald_artifact")) return true;
+		return true;
 	}
 
 	return false;

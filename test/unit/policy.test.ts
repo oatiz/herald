@@ -56,100 +56,7 @@ function createHarness(
 	return { policy, ctx, appended, notifications, emit, setBranch };
 }
 
-const strategies = {
-	feature: {
-		description: "Implement in parallel",
-		prompt: "Private feature marker",
-		prefer: { readyPair: "joint" as const },
-	},
-	debug: { description: "Reproduce first", prompt: "Private bug marker", prefer: { failedCheck: "draft" as const } },
-};
-
-test("strategy changes replace only Lead guidance, persist by name on the current branch and pause outside lead", async () => {
-	const { policy, ctx, emit, setBranch, appended, notifications } = createHarness("lead", "", {
-		strategy: "feature",
-		strategies,
-		sharedPrompt: "shared",
-		leadPrompt: "lead",
-	});
-	const sections: Record<string, string> = { project: "keep" };
-	const start = () => emit("before_agent_start", { systemPromptOptions: { sections, selectedTools: ["herald"] } });
-	await emit("session_start");
-	await start();
-	assert.match(sections.herald_strategy, /Private feature marker/);
-	assert.equal(policy.workStrategy()?.name, "feature");
-	policy.handleStrategy("", ctx);
-	assert.match(notifications.at(-1)!.message, /Reproduce first/);
-	assert.doesNotMatch(notifications.at(-1)!.message, /Private/);
-	policy.handleStrategy("show debug", ctx);
-	assert.match(notifications.at(-1)!.message, /Private bug marker/);
-	assert.equal(appended.length, 0);
-	policy.handleStrategy("debug", ctx);
-	await start();
-	assert.match(sections.herald_strategy, /Private bug marker/);
-	assert.doesNotMatch(sections.herald_strategy, /feature marker/);
-	assert.deepEqual(policy.workStrategy(), { name: "debug", prefer: { failedCheck: "draft" } });
-	assert.equal(sections.herald_policy, buildHeraldPolicyPrompt("lead"));
-	assert.equal(sections.herald_lead, "lead");
-	assert.equal(sections.herald_shared, "shared");
-	assert.equal(sections.project, "keep");
-	assert.doesNotMatch(JSON.stringify(appended), /Private|Reproduce|failedCheck/);
-	const saved = { type: "custom", ...appended.at(-1)! };
-	policy.handleStrategy("typo", ctx);
-	assert.equal(appended.length, 1);
-	assert.equal(notifications.at(-1)?.level, "warning");
-	for (const mode of ["solo", "auto"] as const) {
-		policy.setMode(mode);
-		await start();
-		assert.ok(!("herald_strategy" in sections));
-		assert.equal(policy.workStrategy(), undefined);
-	}
-	policy.setMode("lead");
-	await start();
-	assert.match(sections.herald_strategy, /Private bug marker/);
-	policy.handleStrategy("off", ctx);
-	await start();
-	assert.ok(!("herald_strategy" in sections));
-	const off = { type: "custom", ...appended.at(-1)! };
-	policy.handleStrategy("reset", ctx);
-	await start();
-	assert.match(sections.herald_strategy, /feature marker/);
-	setBranch([saved, off]);
-	await emit("session_tree");
-	await start();
-	assert.equal(policy.strategy(), null);
-	assert.ok(!("herald_strategy" in sections));
-	setBranch([saved]);
-	await emit("session_tree");
-	await start();
-	assert.equal(policy.strategy(), "debug");
-	setBranch([{ ...saved, data: { ...(saved.data as object), parentId: "foreign" } }]);
-	await emit("session_tree");
-	await start();
-	assert.equal(policy.strategy(), undefined);
-	assert.match(sections.herald_strategy, /feature marker/);
-});
-
-test("a removed branch strategy stays unavailable on reload instead of silently selecting the new default", async () => {
-	const { policy, ctx, emit, notifications } = createHarness("lead", "", { strategies });
-	await emit("session_start");
-	policy.setStrategy("debug");
-	const sections: Record<string, string> = {};
-	const start = () => emit("before_agent_start", { systemPromptOptions: { sections } });
-	await start();
-	assert.match(sections.herald_strategy, /bug marker/);
-	policy.updateConfig({ mode: "lead", strategies: { feature: strategies.feature }, strategy: "feature" }, "");
-	await start();
-	assert.equal(policy.workStrategy(), undefined);
-	assert.ok(!("herald_strategy" in sections));
-	policy.handleStrategy("", ctx);
-	assert.match(notifications.at(-1)!.message, /debug.*unavailable/i);
-	policy.updateConfig({ mode: "lead", strategies: { debug: { ...strategies.debug, prompt: "updated" } } }, "");
-	await start();
-	assert.match(sections.herald_strategy, /updated/);
-});
-
-test("mode selection replaces only the policy section and scopes the hidden tool hint to solo with Codemode", async () => {
+test("mode selection replaces only the policy section and keeps herald directly visible without solo codemode hint", async () => {
 	const { policy, ctx, emit } = createHarness("auto");
 	assert.equal(policy.mode(), "auto");
 
@@ -162,7 +69,7 @@ test("mode selection replaces only the policy section and scopes the hidden tool
 			const prompt = sections.herald_policy!;
 			assert.equal(prompt, buildHeraldPolicyPrompt(mode, selectedTools.includes("codemode")));
 			assert.deepEqual(prompt.match(/Mode: \w+\./g), [`Mode: ${mode}.`]);
-			assert.equal(prompt.includes('api("herald"'), mode === "solo" && selectedTools.includes("codemode"));
+			assert.equal(prompt.includes('api("herald"'), false);
 		}
 	}
 });
@@ -207,9 +114,12 @@ test("modes define delegation defaults and share scope, lifecycle and acceptance
 	for (const mode of ["auto", "solo", "lead"] as const) {
 		const prompt = buildHeraldPolicyPrompt(mode);
 		assert.match(prompt, /user limits.*no nested delegation/i);
-		assert.match(prompt, /lack parent history.*task\.scope.*read or write cwd-relative/i);
-		assert.match(prompt, /steer running workers.*resume settled workers when their profile permits/i);
-		assert.match(prompt, /purpose: "review".*read-only check/i);
+		assert.match(prompt, /lack parent history.*authority: read, artifact.*verify.*write/i);
+		assert.match(prompt, /Steer running workers, reply\/deny blocked prompts, or resume eligible workers/i);
+		assert.match(
+			prompt,
+			/independent read\/verify reviews.*Read and artifact authorities disable shell and write tools/i,
+		);
 		assert.match(prompt, /fails twice on the same approach.*adjust the plan or finish the change directly/i);
 	}
 });
@@ -295,12 +205,8 @@ test("idle solo hides direct declarations without editing Codemode's own prompt"
 			registerCommand() {},
 		} as unknown as ExtensionAPI;
 		await registerParent(pi, config, dir, async () => assert.fail("unexpected dispatch"));
-		assert.deepEqual(prepare({ declared: [] })?.hiddenDeclarations, ["herald_manage", "herald_wait"]);
-		assert.deepEqual(prepare({ declared: [{ name: "codemode" }] })?.hiddenDeclarations, [
-			"herald_manage",
-			"herald_wait",
-			"herald",
-		]);
+		assert.deepEqual(prepare({ declared: [] })?.hiddenDeclarations, ["herald_ctl", "herald_space"]);
+		assert.deepEqual(prepare({ declared: [{ name: "codemode" }] })?.hiddenDeclarations, ["herald_ctl", "herald_space"]);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

@@ -20,6 +20,7 @@ run("bun", ["run", "format:check"]);
 run("bun", ["run", "check:package"]);
 
 const srcFiles = readdirSync("src", { recursive: true }).filter((entry) => String(entry).endsWith(".ts"));
+assert.ok(srcFiles.length + 1 <= 46, `TS module budget exceeded: ${srcFiles.length + 1} > 46`);
 const bundledDir = "src/bundled-agents";
 const bundledCount = existsSync(bundledDir)
 	? readdirSync(bundledDir).filter((entry) => entry.endsWith(".md")).length

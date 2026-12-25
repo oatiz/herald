@@ -127,8 +127,7 @@ export default function offline(pi: ExtensionAPI) {
 					sections?.herald_policy?.includes("Mode: lead.") &&
 					sections.herald_shared?.includes("fixture-shared") &&
 					sections.herald_lead?.includes("fixture-lead") &&
-					sections.herald_strategy?.includes("fixture-strategy") &&
-					!sections.herald_strategy.includes("fixture-unused") &&
+					!sections.herald_strategy &&
 					!sections.herald_role;
 				const batches: ToolCall["arguments"][][] = [
 					[
@@ -278,7 +277,7 @@ export default function offline(pi: ExtensionAPI) {
 						}),
 					];
 				} else if (turn === 3) {
-					content = [call("herald_manage", { action: "work", workId })];
+					content = [call("herald_ctl", { action: "query", view: "group", target: workId })];
 				} else content = [{ type: "text", text: "complete" }];
 			} else if (child && history.includes("contract:implement")) {
 				const received = ["preserve cursor", "local only", "pagination tests", "orders.ts"].every((value) =>
@@ -365,9 +364,14 @@ export default function offline(pi: ExtensionAPI) {
 						}),
 					];
 				else if (turn <= 4)
-					content = [call("herald_manage", { action: ["verify", "report", "work"][turn - 2], workId })];
-				else if (turn === 5) content = [call("herald_manage", { action: "watch" })];
-				else if (turn === 6) content = [call("herald_manage", { action: "work", agent: "build" })];
+					content = [
+						turn === 2
+							? call("herald_ctl", { action: "query", view: "group", target: workId })
+							: turn === 3
+								? call("herald_ctl", { action: "query", view: "status", target: `group:${workId}` })
+								: call("herald_space", { action: "status", group: workId }),
+					];
+				else if (turn === 5) content = [call("herald_ctl", { action: "stop" })];
 				else content = [{ type: "text", text: "complete" }];
 			} else if (child && turn === 1 && history.includes("keep-previous-api")) {
 				content = [call("herald_report", { outcome: "done", summary: "received decision" })];
@@ -386,7 +390,7 @@ export default function offline(pi: ExtensionAPI) {
 				content = [call("herald_report", { outcome: "done", summary, verification: tools })];
 			} else if (!child && history.includes("exercise-solo")) {
 				const declared = tools.filter((name) => name.startsWith("herald"));
-				if (turn === 1 && declared.length === 0) {
+				if (turn === 1 && declared.length === 1 && declared[0] === "herald") {
 					const tasks = ["large-handback", "large-handback-2", "last"].map((task) => ({
 						task,
 						name: task,
@@ -395,10 +399,10 @@ export default function offline(pi: ExtensionAPI) {
 					content = [
 						call("codemode", { code: `return await tools.herald(${JSON.stringify({ background: true, tasks })})` }),
 					];
-				} else if (turn === 2 && declared.includes("herald_wait")) {
-					content = [call("herald_wait", { agents: ["large-handback", "large-handback-2", "last"] })];
-				} else if (turn === 3 && declared.includes("herald_manage")) {
-					content = [call("herald_manage", { action: "result", agent: "large-handback" })];
+				} else if (turn === 2 && declared.includes("herald_ctl")) {
+					content = [call("herald_ctl", { action: "wait", target: ["large-handback", "large-handback-2", "last"] })];
+				} else if (turn === 3 && declared.includes("herald_ctl")) {
+					content = [call("herald_ctl", { action: "query", view: "result", target: "large-handback" })];
 				} else {
 					content = [{ type: "text", text: `fixture turn ${turn}, declared: ${declared}` }];
 				}
@@ -408,7 +412,7 @@ export default function offline(pi: ExtensionAPI) {
 				const task = history.includes("exercise-default") ? request : { ...request, profile };
 				content = [call("herald", { background: true, tasks: [task] })];
 			} else if (!child && turn === 2) {
-				content = [call("herald_wait", { agents: ["api"], until: "any" })];
+				content = [call("herald_ctl", { action: "wait", target: "api", until: "any" })];
 			} else if (!child && turn === 3 && history.includes("fresh-session")) {
 				const followup = { resume: "api", task: "second-brief" };
 				const request = history.includes("exercise-model")

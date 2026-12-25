@@ -1015,6 +1015,7 @@ export interface ProjectGroupViewInput {
 
 export interface GroupView {
 	groupId: string;
+	goal?: string;
 	summary: string;
 	status: GroupViewStatus;
 	topology: GroupTopologyKind;
@@ -1147,6 +1148,17 @@ export function projectGroupView(input: ProjectGroupViewInput): GroupView {
 		} else if (readySnaps.every((id) => relevantReceipts.some((r) => r.snapId === id && r.passed))) {
 			checksState = "passed";
 		}
+	} else {
+		const postEdits = latestGroupEntries
+			.map((e) => e.details?.postEditCheck)
+			.filter((p): p is NonNullable<typeof p> => Boolean(p?.results?.length));
+		if (
+			postEdits.some((p) => (p.results ?? []).some((r) => r.exitCode !== undefined && r.exitCode !== 0) || !p.verified)
+		) {
+			checksState = "failed";
+		} else if (postEdits.length > 0 && postEdits.every((p) => p.verified)) {
+			checksState = "passed";
+		}
 	}
 
 	// Deterministic status evaluation
@@ -1251,8 +1263,10 @@ export function projectGroupView(input: ProjectGroupViewInput): GroupView {
 		...(uncertainOps.length > 0 ? [`uncertain ops: ${uncertainOps.length}`] : []),
 	];
 
+	const goal = groupEntries.find((e) => e.workGoal)?.workGoal;
 	return {
 		groupId,
+		...(goal ? { goal } : {}),
 		summary: summaryParts.join(" · "),
 		status,
 		topology,
@@ -1266,4 +1280,124 @@ export function projectGroupView(input: ProjectGroupViewInput): GroupView {
 		recommendedAction,
 		availableActions,
 	};
+}
+
+export interface ProjectedWorkGroup {
+	key: string;
+	groupId: string;
+	goal?: string;
+	view: GroupView;
+	entries: BatchEntry[];
+	focus: BatchEntry;
+	runningCount: number;
+	readyCount: number;
+}
+
+export function projectWorkGroups(
+	entries: readonly BatchEntry[],
+	snaps: readonly SnapManifestV1[] = [],
+	deliveries: readonly DeliveryOperationRecord[] = [],
+	checkReceipts: readonly SnapCheckReceipt[] = [],
+	stagedByGroup?: ReadonlyMap<string, SnapId> | Readonly<Record<string, SnapId | { snapId: SnapId }>>,
+): ProjectedWorkGroup[] {
+	const byGroup = new Map<string, BatchEntry[]>();
+	const standalone: BatchEntry[] = [];
+	for (const entry of entries) {
+		if (!isVisibleEntry(entry)) continue;
+		if (!entry.workId) {
+			standalone.push(entry);
+			continue;
+		}
+		const bucket = byGroup.get(entry.workId) ?? [];
+		bucket.push(entry);
+		byGroup.set(entry.workId, bucket);
+	}
+
+	const groups: ProjectedWorkGroup[] = [];
+	for (const [groupId, groupEntries] of byGroup) {
+		let stagedEntry: SnapId | { snapId: SnapId } | undefined;
+		if (stagedByGroup instanceof Map) {
+			stagedEntry = stagedByGroup.get(groupId);
+		} else if (stagedByGroup && Object.hasOwn(stagedByGroup, groupId)) {
+			stagedEntry = (stagedByGroup as Readonly<Record<string, SnapId | { snapId: SnapId }>>)[groupId];
+		}
+		const stagedSnapId =
+			typeof stagedEntry === "string"
+				? stagedEntry
+				: stagedEntry && typeof stagedEntry === "object"
+					? stagedEntry.snapId
+					: undefined;
+		const view = projectGroupView({
+			groupId,
+			entries,
+			snaps,
+			deliveries,
+			checkReceipts,
+			stagedSnapId,
+		});
+		const latest = latestEntriesByAgent(groupEntries);
+		const focus =
+			latest.find((e) => e.status === "blocked" || hasSettledAttention(e)) ??
+			latest.find((e) => !isTerminal(e.status)) ??
+			latest.find((e) => e.status === "failed" || e.details?.postEditCheck?.verified === false) ??
+			latest.at(-1) ??
+			groupEntries[groupEntries.length - 1];
+		if (!focus) continue;
+		const goal = groupEntries.find((e) => e.workGoal)?.workGoal;
+		groups.push({
+			key: `work:${groupId}`,
+			groupId,
+			...(goal ? { goal } : {}),
+			view,
+			entries: latest,
+			focus,
+			runningCount: latest.filter((e) => !isTerminal(e.status)).length,
+			readyCount: view.readySnaps.length,
+		});
+	}
+
+	for (const entry of latestEntriesByAgent(standalone)) {
+		const id = entry.name ?? entry.runId ?? "solo";
+		const key = `solo:${entry.agentId ?? entry.runId ?? id}`;
+		const view = projectGroupView({
+			groupId: id,
+			entries: [{ ...entry, workId: id }],
+			snaps,
+			deliveries,
+			checkReceipts,
+		});
+		groups.push({
+			key,
+			groupId: id,
+			view,
+			entries: [entry],
+			focus: entry,
+			runningCount: isTerminal(entry.status) ? 0 : 1,
+			readyCount: view.readySnaps.length,
+		});
+	}
+
+	const statusRank = (s: GroupViewStatus): number => {
+		switch (s) {
+			case "uncertain-delivery":
+				return 0;
+			case "needs-input":
+				return 1;
+			case "changes-requested":
+			case "checks-failed":
+				return 2;
+			case "running":
+				return 3;
+			case "ready-to-combine":
+			case "ready-to-choose":
+			case "ready-to-deliver":
+				return 4;
+			default:
+				return 5;
+		}
+	};
+
+	return groups.sort(
+		(a, b) => statusRank(a.view.status) - statusRank(b.view.status) || a.groupId.localeCompare(b.groupId),
+	);
 }

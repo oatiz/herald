@@ -26,7 +26,6 @@ import {
 	parsePeerChildConfig,
 } from "../../src/peer.ts";
 import { HANDBACK_TOOL_NAME } from "../../src/protocol.ts";
-import { REVISION_REF } from "../../src/types.ts";
 import { details, gate } from "../fixtures/manager.ts";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
@@ -157,7 +156,7 @@ if (api !== "nextCursor" || web !== "nextCursor") {
 		repo,
 		ctx,
 		herald: tools.get("herald")!,
-		manage: tools.get("herald_manage")!,
+		ctl: tools.get("herald_ctl")!,
 		prompts,
 		notifications,
 		runCommand,
@@ -300,7 +299,7 @@ test("admission rejects invalid peers configurations across workId, review, cand
 		}
 		assert.match(res1.details.tasks[0].error ?? "", /workId/i);
 		assert.match(res1.details.tasks[1].error ?? "", /review/i);
-		assert.match(res1.details.tasks[2].error ?? "", /candidate/i);
+		assert.match(res1.details.tasks[2].error ?? "", /candidate|race/i);
 		assert.match(res1.details.tasks[3].error ?? "", /handoff/i);
 		assert.match(res1.details.tasks[4].error ?? "", /own name/i);
 		assert.match(res1.details.tasks[5].error ?? "", /explicit/i);
@@ -476,7 +475,7 @@ test("version-carrying peer loop 3-way merges api and web changes into base v:me
 			}
 			assert.equal((await readFile(path.join(launch.agent.cwd, "api.txt"), "utf8")).trim(), "nextCursor");
 			assert.equal((await readFile(path.join(launch.agent.cwd, "web.txt"), "utf8")).trim(), "oldCursor");
-			assert.match(launch.task, /v:[0-9a-f]{24}/);
+			assert.match(launch.task, /s:[0-9a-f]{24}/);
 
 			await writeFile(path.join(launch.agent.cwd, "web.txt"), "nextCursor\n");
 			const check = spawnSync("node", ["check.mjs"], { cwd: launch.agent.cwd, encoding: "utf8" });
@@ -521,8 +520,8 @@ test("version-carrying peer loop 3-way merges api and web changes into base v:me
 
 		const continuationEntry = res.details.tasks.find((t: any) => t.name === "web" && t.base);
 		assert.ok(continuationEntry, "expected a base continuation entry for web");
-		assert.match(continuationEntry.base, REVISION_REF);
-		assert.match(continuationEntry.revision, REVISION_REF);
+		assert.match(continuationEntry.base, /^s:[0-9a-f]{24}$/);
+		assert.match(continuationEntry.revision, /^s:[0-9a-f]{24}$/);
 		assert.notEqual(continuationEntry.revision, continuationEntry.base);
 	} finally {
 		await h.cleanup();
@@ -672,20 +671,26 @@ test("worker <-> read-only verifier sub-channel bounces bug and fix in one foreg
 		assert.deepEqual(verifierObservations, ["initial", "buggy", "fixed"]);
 		assert.equal(h.prompts.length, 0);
 		assert.equal(res.details.tasks.length, 5);
-		assert.match(textOf(res), /Isolated read-only target: v:[0-9a-f]{24}/);
+		assert.match(textOf(res), /Mounted Snapshots \(Read-Only\)[\s\S]*s:[0-9a-f]{24}/);
 
-		const peersCmd = await h.runCommand("peers auth");
+		const peersCmd = await h.runCommand("admin peers auth");
 		assert.match(peersCmd?.text ?? "", /Peers \(auth\): 3 message\(s\)/);
 		assert.match(peersCmd?.text ?? "", /2 with revision/);
 		assert.match(peersCmd?.text ?? "", /impl -> verifier/);
 		assert.match(peersCmd?.text ?? "", /verifier -> impl/);
 
-		const workOut = textOf(
-			await h.manage.execute("work-auth", { action: "work", workId: "auth" }, undefined, undefined, h.ctx),
+		const peersOut = textOf(
+			await h.ctl.execute(
+				"peers-auth",
+				{ action: "query", view: "peers", target: "auth" },
+				undefined,
+				undefined,
+				h.ctx,
+			),
 		);
-		assert.match(workOut, /Peers \(auth\): 3 message\(s\)/);
+		assert.match(peersOut, /Peers \(auth\): 3 message\(s\)/);
 
-		assert.match(formatHeraldCommandHelp(), /\/herald peers \[workId\]/);
+		assert.match(formatHeraldCommandHelp(), /\/herald admin <.*peers.*>/);
 		const compCtx = {
 			mode: "lead" as const,
 			config: { profiles: {} },
@@ -699,10 +704,10 @@ test("worker <-> read-only verifier sub-channel bounces bug and fix in one foreg
 			],
 			models: [],
 		};
-		assert.equal(buildHeraldCompletions("pee", compCtx)?.[0]?.value, "peers ");
+		assert.equal(buildHeraldCompletions("admin pee", compCtx)?.[0]?.value, "admin peers ");
 		assert.deepEqual(
-			buildHeraldCompletions("peers ", compCtx)?.map((i) => i.value),
-			["peers auth"],
+			buildHeraldCompletions("admin peers ", compCtx)?.map((i) => i.value),
+			["admin peers auth"],
 		);
 	} finally {
 		await h.cleanup();

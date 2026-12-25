@@ -97,13 +97,20 @@ test("scope validation covers future paths and restoration; resume inherits or r
 		for (const scope of [null, {}, write("../escape"), { access: "read", paths: [] }, { access: "bad" }])
 			assert.ok(!validBatchDetails({ tasks: [{ ...base, scope }] }));
 		await m.dispatch([{ task: "start", name: "a", scope: read("config.json") }], false, ctx);
+		await m.dispatch([{ task: "start-write", name: "w", scope: write("config.json") }], false, ctx);
 		const next = f.open();
 		try {
 			await next.selectBranch(ctx);
+			const inheritedRead = await next.dispatch([{ task: "again", resume: "a" }], false, ctx);
+			assert.equal(inheritedRead.tasks[0]?.status, "completed");
+			assert.deepEqual(inheritedRead.tasks[0]?.scope, read("config.json"));
+			const escalated = await next.dispatch([{ task: "escalate", resume: "a", scope: write("future") }], false, ctx);
+			assert.equal(escalated.tasks[0]?.failureKind, "rejected");
+			assert.match(escalated.tasks[0]?.error ?? "", /Authority "read" cannot use scope\.access: "write"/);
 			for (const scope of [undefined, write("future")]) {
-				const result = await next.dispatch([{ task: "again", resume: "a", scope }], false, ctx);
+				const result = await next.dispatch([{ task: "again-write", resume: "w", scope }], false, ctx);
 				assert.equal(result.tasks[0]?.status, "completed");
-				assert.deepEqual(result.tasks[0]?.scope, scope ?? read("config.json"));
+				assert.deepEqual(result.tasks[0]?.scope, scope ?? write("config.json"));
 			}
 		} finally {
 			await next.shutdown();

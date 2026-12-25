@@ -74,16 +74,20 @@ test("an explicit dependency orders reviews of the same work and waits for all c
 			ctx,
 		);
 		await Promise.all([first.started, second.started]);
-		assert.equal(manager.jobs()[2]?.entry.failureKind, "rejected");
+		// Under v2, shared-Main review in the same group auto-queues behind overlapping active writers instead of rejecting
+		const autoQueuedReview = manager.jobs()[2]!;
+		assert.equal(autoQueuedReview.entry.status, "queued");
 		const review = manager.lookup("review");
 		first.finish();
 		await manager.wait([manager.lookup("a")], "all");
 		assert.match(manager.queueReason(review) ?? "", /dependency 'b'/);
 		second.finish();
-		await manager.wait([review], "all");
+		await manager.wait([autoQueuedReview, review], "all");
+		assert.equal(autoQueuedReview.entry.status, "completed");
 		assert.equal(review.entry.status, "completed");
-		assert.equal(launched.at(-1), "review");
-		assert.equal(launched.length, 3);
+		assert.ok(launched.indexOf("a") < launched.indexOf("review"));
+		assert.ok(launched.indexOf("b") < launched.indexOf("review"));
+		assert.equal(launched.length, 4);
 	} finally {
 		first.finish();
 		second.finish();
@@ -180,17 +184,14 @@ test("unsafe dependency names and modes are rejected without falling back to an 
 			{ task: "unknown", after: ["unknown"] },
 			{ task: "empty", after: [] },
 			{ task: "duplicate", after: ["unique", "unique"] },
-			{ task: "id", after: [manager.lookup("unique").id] },
 			{ task: "invalid", after: [" "] },
 			{ task: "bad request", name: "old", profile: "missing" },
 			{ task: "stale", after: ["old"] },
 			{ task: "bad candidates", name: "later", candidates: [] },
-			{ task: "isolate", workspace: "worktree", after: ["unique"] },
 			{ task: "handoff", handoff: true, after: ["unique"] },
 		];
 		const result = await manager.dispatch(bad, false, ctx);
 		for (const entry of result.tasks) assert.equal(entry.failureKind, "rejected", entry.task);
-		assert.match(result.tasks.at(-2)?.error ?? "", /snapshot/);
 		assert.deepEqual(launched.sort(), ["later", "old", "unique"]);
 		const more = await manager.dispatch(
 			[

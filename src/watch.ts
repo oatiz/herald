@@ -1,3 +1,4 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { admitted, type BatchEntry, type RunDetails, sanitizeInline, type TaskActivityStep } from "./types.ts";
 
 export interface WatchLimits {
@@ -125,5 +126,91 @@ export class WorkWatch {
 			}
 		}
 		return { alerts, samples };
+	}
+}
+
+const WATCH_KEYS = {
+	idle: "idleMinutes",
+	repeat: "repeat",
+	agent: "agentUsd",
+	work: "workUsd",
+	session: "sessionUsd",
+} as const;
+const WATCH_LIMITS_ENTRY = "herald:watch-v1";
+const WATCH_USAGE = "Usage: /herald admin watch [off | idle=10 repeat=4 agent=1 work=3 session=5]";
+
+function parseWatchLimits(input: string): WatchLimits {
+	if (input === "off") return {};
+	const limits: WatchLimits = {};
+	for (const pair of input.split(/\s+/)) {
+		const match = /^(idle|repeat|agent|work|session)=(\d+(?:\.\d+)?)$/.exec(pair);
+		if (!match) throw new Error(WATCH_USAGE);
+		const key = WATCH_KEYS[match[1] as keyof typeof WATCH_KEYS];
+		const n = Number(match[2]);
+		if (!Number.isFinite(n) || n <= 0 || (key === "repeat" && (!Number.isInteger(n) || n < 2 || n > 4))) {
+			throw new Error("Use a positive limit and a repeat count of 2 to 4.");
+		}
+		limits[key] = n;
+	}
+	return limits;
+}
+
+export interface WatchJobsSource {
+	jobs(): ReadonlyArray<{ entry: BatchEntry }>;
+}
+
+export class BranchWatch {
+	private limits: WatchLimits = {};
+	private watch = new WorkWatch();
+	private timer?: ReturnType<typeof setInterval>;
+
+	stop(): void {
+		clearInterval(this.timer);
+		this.timer = undefined;
+	}
+
+	attach(ctx: ExtensionContext, manager: WatchJobsSource): void {
+		this.stop();
+		this.watch = new WorkWatch();
+		const entry = ctx.sessionManager
+			.getBranch()
+			.findLast((e) => e.type === "custom" && e.customType === WATCH_LIMITS_ENTRY);
+		const config = entry?.type === "custom" && typeof entry.data === "string" ? entry.data : "off";
+		try {
+			this.limits = parseWatchLimits(config);
+		} catch {
+			this.limits = {};
+		}
+		if (!Object.keys(this.limits).length) return;
+		this.timer = setInterval(() => {
+			const alerts = this.watch.update(
+				manager.jobs().map((j) => j.entry),
+				Date.now(),
+				this.limits,
+			);
+			if (alerts.length) ctx.ui.notify(alerts.join("\n"), "warning");
+		}, 15000);
+		this.timer.unref();
+	}
+
+	status(manager: WatchJobsSource): string {
+		const alerts = this.watch.inspect(
+			manager.jobs().map((j) => j.entry),
+			Date.now(),
+			this.limits,
+		);
+		const settings = Object.entries(WATCH_KEYS)
+			.filter(([, key]) => this.limits[key] !== undefined)
+			.map(([name, key]) => `${name}=${this.limits[key]}`);
+		return [`Watch: ${settings.join(" ") || "off"}`, ...alerts].join("\n");
+	}
+
+	configure(input: string, pi: ExtensionAPI, ctx: ExtensionContext, manager: WatchJobsSource): string {
+		if (input) {
+			parseWatchLimits(input);
+			pi.appendEntry(WATCH_LIMITS_ENTRY, input);
+			this.attach(ctx, manager);
+		}
+		return this.status(manager);
 	}
 }

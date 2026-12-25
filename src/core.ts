@@ -28,7 +28,6 @@ import {
 	readChildPreview,
 	readChildResult,
 } from "./protocol.ts";
-import { validateRepairPath } from "./repair.ts";
 import { resolveScope, scopeBrief } from "./scope.ts";
 import {
 	type HeraldLaunchConfig,
@@ -110,7 +109,6 @@ export interface CoreLaunch {
 	previousReviewHead?: string;
 	contextFiles?: string[];
 	exclusiveGroup?: string;
-	repairPath?: string;
 	peerConfig?: PeerChildConfig;
 	selection: ModelChoice & {
 		allowedTools?: string[];
@@ -412,10 +410,7 @@ function buildChildEnvironment(
 	}
 
 	const { runDir, sessionFile, selection } = launch;
-	const childChecks =
-		launch.repairPath !== undefined
-			? []
-			: [...new Set([...(selection.preflightChecks ?? []), ...(launch.checks ?? [])])];
+	const childChecks = [...new Set([...(selection.preflightChecks ?? []), ...(launch.checks ?? [])])];
 	const env: Record<string, string> = {
 		PI_HERALD_CHILD: "1",
 		PI_HERALD_PURPOSE: launch.purpose ?? "execute",
@@ -426,10 +421,7 @@ function buildChildEnvironment(
 		PI_HERALD_SYSTEM_PROMPT_FILE: systemPromptFile ?? "",
 		PI_HERALD_ALLOWED_TOOLS: selection.allowedTools ? JSON.stringify(selection.allowedTools) : "",
 	};
-	if (launch.repairPath !== undefined) {
-		env.PI_HERALD_REPAIR_PATH = launch.repairPath;
-	}
-	if (launch.peerConfig && launch.repairPath === undefined) {
+	if (launch.peerConfig) {
 		env.PI_HERALD_PEERS = JSON.stringify(launch.peerConfig);
 	}
 	if (reviewSnapshot !== undefined) {
@@ -440,9 +432,7 @@ function buildChildEnvironment(
 	}
 
 	const requiresStrictModelCheck =
-		launch.repairPath !== undefined ||
-		Boolean(sessionFile) ||
-		Object.values(selection.sources).some((source) => source !== "parent");
+		Boolean(sessionFile) || Object.values(selection.sources).some((source) => source !== "parent");
 	if (requiresStrictModelCheck) {
 		env.PI_HERALD_LAUNCH_MODEL = JSON.stringify({
 			target: modelChoice(selection),
@@ -514,14 +504,13 @@ function buildTerminalRunParams(
 			["--extension", extensionPath],
 		);
 		if (
-			launch.repairPath !== undefined ||
 			selection.disableSkills === true ||
 			(selection.disableSkills === undefined && !allowsSkillTool(selection.allowedTools))
 		) {
 			cliFlags.push(["--no-skills"]);
 		}
 	}
-	if (launch.repairPath !== undefined || !allowsMcpTools(selection.allowedTools)) {
+	if (!allowsMcpTools(selection.allowedTools)) {
 		cliFlags.push(["--no-mcp"]);
 	}
 
@@ -1024,16 +1013,10 @@ export function coreExecutor(
 		const { agent, task, runDir, selection } = launch;
 		const { provider, model, thinking, allowedTools, sources, systemPrompt } = selection;
 		signal.throwIfAborted();
-		if (launch.repairPath !== undefined && launch.handoff) {
-			throw new Error("Cannot combine repairPath with handoff.");
-		}
 
 		const systemPromptFile = systemPrompt !== undefined ? path.join(runDir, "system-prompt.md") : undefined;
 		const header = launch.handoff ? "# Handed-off task" : "# Delegated task";
-		const effectiveChecks =
-			launch.repairPath === undefined
-				? [...new Set([...(selection.preflightChecks ?? []), ...(launch.checks ?? [])])]
-				: [];
+		const effectiveChecks = [...new Set([...(selection.preflightChecks ?? []), ...(launch.checks ?? [])])];
 		const checks = effectiveChecks.length
 			? `\n## Declared checks\n\nAfter edits, run declared checks verbatim with foreground bash (individually or chained with &&). Report any missing evidence.\n${JSON.stringify(effectiveChecks)}\n`
 			: "";
@@ -1046,7 +1029,7 @@ export function coreExecutor(
 			? `\n## Pre-captured review diff (full snapshot also at ${reviewDiffPath})\n\n${reviewSnapshot.inlineDiff}\n`
 			: "";
 		const outlineTargets =
-			!launch.handoff && launch.purpose !== "review" && launch.repairPath === undefined
+			!launch.handoff && launch.purpose !== "review"
 				? [...(launch.contextFiles ?? []), ...(launch.scope?.paths ?? [])]
 				: undefined;
 		const outlineBlock = outlineTargets?.length
@@ -1062,9 +1045,6 @@ export function coreExecutor(
 		const [realCwd, coreId] = await Promise.all([realpath(agent.cwd), client.identity(), taskWrite, promptWrite]);
 
 		if (realCwd !== agent.cwd) throw new Error(`Working directory changed: ${agent.cwd}`);
-		if (launch.repairPath !== undefined) {
-			await validateRepairPath(realCwd, launch.repairPath);
-		}
 		signal.throwIfAborted();
 
 		const parentTerminalId = launch.outliveParent ? undefined : client.parent;

@@ -5,8 +5,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sourceRevision } from "../../src/checks.ts";
-import { BranchWatch, parseCompetition, workCommand } from "../../src/operations.ts";
-import { VERIFY_ENTRY } from "../../src/verification.ts";
+import { checkExecutor, parseCompetition, runMainChecks, VERIFY_ENTRY } from "../../src/verification.ts";
+import { BranchWatch } from "../../src/watch.ts";
 import { details, fixture } from "../fixtures/manager.ts";
 
 async function execute(cmd: string, cwd: string) {
@@ -268,12 +268,9 @@ test("partial checks cannot verify the entire checkout and export never overwrit
 		assert.match(await f.manager.verify(partial, execute), /partial checks passed/);
 		assert.match(await f.manager.verify(f.manager.verificationPlan("release")), /not run/);
 		await f.manager.verify(f.manager.verificationPlan("release"), execute);
-		const path = await f.manager.report("release", true);
-		assert.match(await readFile(path, "utf8"), /Integration: passed/);
+		assert.match(await f.manager.report("release"), /Integration: passed/);
 		await writeFile(join(f.cwd, "other"), "changed");
 		assert.match(await f.manager.report("release"), /stale/);
-		assert.notEqual(await f.manager.report("release", true), path);
-		assert.match(await readFile(path, "utf8"), /Integration: passed/);
 	} finally {
 		await f.cleanup();
 	}
@@ -336,20 +333,18 @@ test("slash commands require confirmation and bind review to the subsequent inte
 			},
 			appendEntry: (type: string, data: unknown) => f.session.appendCustomEntry(type, data),
 		} as unknown as ExtensionAPI;
-		const command = (name: string, args: string) => workCommand(name, args, ctx, pi, f.manager, f.cwd, watch);
-		assert.match(await command("watch", "idle=12 repeat=3 work=2"), /idle=12.*work=2/);
-		assert.match(await command("watch", "off"), /off/);
-		await assert.rejects(command("watch", "repeat=7"));
-		await assert.rejects(command("compare", "code --review"));
-		assert.match(await command("verify", "--run changes"), /Cancelled/);
+		assert.match(watch.configure("idle=12 repeat=3 work=2", pi, ctx, f.manager), /idle=12.*work=2/);
+		assert.match(watch.configure("off", pi, ctx, f.manager), /off/);
+		assert.throws(() => watch.configure("repeat=7", pi, ctx, f.manager));
+		assert.match(await runMainChecks(f.manager, ctx, checkExecutor(pi), "changes"), /Cancelled/);
 		assert.equal(calls, 0);
 		approved = true;
-		assert.match(await command("verify", "--run changes"), /needs review/);
+		assert.match(await runMainChecks(f.manager, ctx, checkExecutor(pi), "changes"), /Integration: passed/);
 		assert.equal(calls, 1);
 		await f.manager.dispatch([{ task: "inspect", purpose: "review", workId: "changes" }], false, f.ctx);
-		assert.match(await command("verify", "changes"), /Integrated work: review passed/);
+		assert.match(await f.manager.inspectWork("changes"), /Integration: passed/);
 		await writeFile(join(f.cwd, "another"), "drift");
-		assert.match(await command("verify", "changes"), /Integration: stale/);
+		assert.match(await f.manager.inspectWork("changes"), /Integration: stale/);
 		assert.equal(calls, 1);
 	} finally {
 		watch.stop();

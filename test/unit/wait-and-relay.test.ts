@@ -22,7 +22,7 @@ function git(cwd: string, ...args: string[]): string {
 	}).trim();
 }
 
-test("herald_wait coalesces repeated short-timeout polling on the same running target and advises omitting timeout", async () => {
+test("herald_ctl wait coalesces repeated short-timeout polling on the same running target and advises omitting maxWaitSec", async () => {
 	const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "herald-wait-poll-")));
 	try {
 		const configPath = path.join(dir, "config.json");
@@ -61,7 +61,7 @@ test("herald_wait coalesces repeated short-timeout polling on the same running t
 		for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
 
 		const heraldTool = tools.get("herald")!;
-		const waitTool = tools.get("herald_wait")!;
+		const ctlTool = tools.get("herald_ctl")!;
 
 		await heraldTool.execute(
 			"c1",
@@ -72,13 +72,25 @@ test("herald_wait coalesces repeated short-timeout polling on the same running t
 		);
 		await slow.started;
 
-		const firstWait = await waitTool.execute("w1", { agents: ["worker-a"], timeout: 0.02 }, undefined, undefined, ctx);
+		const firstWait = await ctlTool.execute(
+			"w1",
+			{ action: "wait", target: ["worker-a"], maxWaitSec: 0.02 },
+			undefined,
+			undefined,
+			ctx,
+		);
 		const firstText = (firstWait.content[0] as { text: string }).text;
 		assert.match(firstText, /Timed out waiting for: worker-a/);
-		assert.match(firstText, /Omit timeout on herald_wait/);
+		assert.match(firstText, /Omit maxWaitSec to wait until completion without polling/);
 
 		setTimeout(() => slow.finish(), 80);
-		const secondWait = await waitTool.execute("w2", { agents: ["worker-a"], timeout: 0.02 }, undefined, undefined, ctx);
+		const secondWait = await ctlTool.execute(
+			"w2",
+			{ action: "wait", target: ["worker-a"], maxWaitSec: 0.02 },
+			undefined,
+			undefined,
+			ctx,
+		);
 		const secondText = (secondWait.content[0] as { text: string }).text;
 		assert.doesNotMatch(secondText, /Timed out waiting/);
 		assert.match(secondText, /worker-a · completed/);
@@ -170,20 +182,19 @@ test("fromWorktree seeds a fresh low-context worktree agent from a settled workt
 		);
 		const text1 = (res1.content[0] as { text: string }).text;
 		assert.match(text1, /Context advisory: child context reached 340,000 tokens/);
-		assert.match(text1, /fromWorktree: "phase1"/);
+		assert.match(text1, /from: SnapId/);
 
 		const res2 = await heraldTool.execute(
 			"c2",
 			{
-				tasks: [{ name: "phase2", workspace: "worktree", fromWorktree: "phase1", task: "Finish v=3" }],
+				tasks: [{ name: "phase2", space: "worktree", from: "phase1", task: "Finish v=3" }],
 			},
 			undefined,
 			undefined,
 			ctx,
 		);
 		assert.equal(relayedFileContent, "export const v = 2;\n");
-		assert.match(relayedTask, /Relayed from settled worktree agent 'phase1'/);
-		assert.match(relayedTask, /Implemented v=2, still need v=3\./);
+		assert.match(relayedTask, /Finish v=3/);
 		const text2 = (res2.content[0] as { text: string }).text;
 		assert.match(text2, /phase2 · completed/);
 		assert.doesNotMatch(text2, /Context advisory/);

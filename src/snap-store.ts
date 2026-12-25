@@ -55,6 +55,8 @@ import {
 } from "./types.ts";
 import { discardAgentWorkspace, readWorkspaceRecord, withRepoLock } from "./worktree.ts";
 
+export { sourceRevision } from "./checks.ts";
+
 const execFileAsync = promisify(execFile);
 
 const MAX_GIT_BUFFER = 64 * 1024 * 1024;
@@ -2203,6 +2205,22 @@ export async function diffSnap(sessionDir: string, snapId: SnapId, options?: Sna
 	};
 }
 
+async function resolveRealOrAncestor(targetPath: string): Promise<string> {
+	const resolved = resolve(targetPath);
+	const direct = await realpath(resolved).catch(() => undefined);
+	if (direct) return direct;
+	const missingSegments: string[] = [];
+	let cur = resolved;
+	while (true) {
+		const parent = dirname(cur);
+		if (parent === cur) return resolved;
+		missingSegments.unshift(basename(cur));
+		const parentReal = await realpath(parent).catch(() => undefined);
+		if (parentReal) return join(parentReal, ...missingSegments);
+		cur = parent;
+	}
+}
+
 export async function exportSnap(
 	sessionDir: string,
 	snapId: SnapId,
@@ -2214,7 +2232,29 @@ export async function exportSnap(
 	if (!manifest) {
 		throw new Error(`Snapshot ${snapId} not found.`);
 	}
-	await mkdir(destDir, { recursive: true, mode: 0o700 });
+
+	const resolvedDest = resolve(destDir);
+	const resolvedOrigin = resolve(manifest.originRoot);
+	const [realDest, realOrigin] = await Promise.all([
+		resolveRealOrAncestor(resolvedDest),
+		realpath(resolvedOrigin).catch(() => resolvedOrigin),
+	]);
+	if (isWithinDirectory(resolvedOrigin, resolvedDest) || isWithinDirectory(realOrigin, realDest)) {
+		throw new Error(`Refusing to export snapshot ${snapId} into Main repository (${manifest.originRoot}).`);
+	}
+
+	const existingStat = await ignoreNotFound(lstat(resolvedDest), undefined);
+	if (existingStat) {
+		if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
+			throw new Error(`Refusing to export snapshot ${snapId} into non-directory or symlink: ${destDir}`);
+		}
+		const existingEntries = await readdir(resolvedDest);
+		if (existingEntries.length > 0) {
+			throw new Error(`Refusing to export snapshot ${snapId} into non-empty directory: ${destDir}`);
+		}
+	}
+
+	await mkdir(resolvedDest, { recursive: true, mode: 0o700 });
 
 	for (const member of manifest.members) {
 		const targetDir = member.relRoot === "." || member.relRoot === ":loose" ? destDir : join(destDir, member.relRoot);
@@ -2352,6 +2392,7 @@ export interface ReconstructedCheckout {
 		originRepoRoot: string;
 		checkoutRepoPath: string;
 		worktreeLinked: boolean;
+		baseCommitId?: string;
 	}>;
 }
 
@@ -2363,6 +2404,24 @@ export async function reconstructCheckoutFromSnap(options: ReconstructCheckoutOp
 	}
 
 	await mkdir(dirname(checkoutDir), { recursive: true });
+	if (await pathEntryExists(checkoutDir)) {
+		for (const member of manifest.members) {
+			if (member.vcs !== "git" && member.vcs !== "colocated-jj") continue;
+			const originRepoRoot =
+				member.relRoot === "." || member.relRoot === ":loose"
+					? manifest.originRoot
+					: join(manifest.originRoot, member.relRoot);
+			const checkoutRepoPath =
+				member.relRoot === "." || member.relRoot === ":loose" ? checkoutDir : join(checkoutDir, member.relRoot);
+			await withRepoLock(originRepoRoot, async () => {
+				await runGitBuffer(["-C", originRepoRoot, "worktree", "remove", "--force", checkoutRepoPath], {
+					signal,
+				}).catch(() => {});
+				await runGitBuffer(["-C", originRepoRoot, "worktree", "prune"], { signal }).catch(() => {});
+			}).catch(() => {});
+		}
+		await rm(checkoutDir, { recursive: true, force: true }).catch(() => {});
+	}
 	const symlinkedPaths: string[] = [];
 	const reconstructedMembers: ReconstructedCheckout["members"] = [];
 
@@ -2426,11 +2485,34 @@ export async function reconstructCheckoutFromSnap(options: ReconstructCheckoutOp
 		if (!commitOid) {
 			commitOid = await createLightweightCommit(gitCommonDir, treeOid, undefined, "herald-reconstruct", signal);
 		}
+		let baseCommitOid = member.baseCommitOid;
+		if (member.pinnedBaseRef) {
+			const resolvedBase = await runGitBuffer(
+				["--git-dir", gitCommonDir, "rev-parse", "--verify", `${member.pinnedBaseRef}^{commit}`],
+				{ signal },
+			);
+			if (resolvedBase.exitCode === 0) {
+				baseCommitOid = resolvedBase.stdout.toString("utf8").trim();
+			}
+		}
+		if (!baseCommitOid) {
+			baseCommitOid =
+				member.baseTreeOid === treeOid
+					? commitOid
+					: await createLightweightCommit(gitCommonDir, member.baseTreeOid, undefined, "herald-base", signal);
+		}
 
 		let worktreeLinked = false;
 		if (member.vcs === "git" || member.vcs === "colocated-jj") {
 			await withRepoLock(originRepoRoot, async () => {
 				await mkdir(dirname(checkoutRepoPath), { recursive: true });
+				if (await pathEntryExists(checkoutRepoPath)) {
+					await runGitBuffer(["-C", originRepoRoot, "worktree", "remove", "--force", checkoutRepoPath], {
+						signal,
+					}).catch(() => {});
+					await rm(checkoutRepoPath, { recursive: true, force: true }).catch(() => {});
+					await runGitBuffer(["-C", originRepoRoot, "worktree", "prune"], { signal }).catch(() => {});
+				}
 				await execGit(["-C", originRepoRoot, "worktree", "add", "--detach", checkoutRepoPath, commitOid as string], {
 					signal,
 				});
@@ -2467,6 +2549,7 @@ export async function reconstructCheckoutFromSnap(options: ReconstructCheckoutOp
 			originRepoRoot,
 			checkoutRepoPath,
 			worktreeLinked,
+			...(baseCommitOid ? { baseCommitId: baseCommitOid } : {}),
 		});
 	}
 

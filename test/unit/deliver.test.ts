@@ -575,3 +575,52 @@ test("delivery supports tracked symlinks, executable modes, deletions, and user 
 	assert.equal((await lstat(join(repo, "ptr.txt"))).isSymbolicLink(), true);
 	assert.equal(await readlink(join(repo, "ptr.txt")), "keep.txt");
 });
+
+test("medium diff (16..48 KiB, 200..1,900 lines) passes complete unclipped fullView without truncation gap", async () => {
+	const root = await makeTempRoot("herald-deliver-medium-");
+	const repo = join(root, "repo");
+	const sessionDir = join(root, "sessions", "s1");
+	const ledgerDir = join(root, "sessions", ".writebacks");
+	await initGitRepo(repo, { "medium.txt": "header\n" });
+
+	// ~24 KiB across 320 lines: > 16,000 bytes and > 200 lines, but <= 48,000 bytes and <= 1,900 lines
+	const mediumLines = Array.from(
+		{ length: 320 },
+		(_, i) => `medium-row-${String(i).padStart(4, "0")}-${"z".repeat(60)}`,
+	);
+	const mediumBody = `${mediumLines.join("\n")}\n`;
+	assert.ok(Buffer.byteLength(mediumBody, "utf8") > 16_000);
+	assert.ok(Buffer.byteLength(mediumBody, "utf8") < 48_000);
+
+	const snap = await captureWorkerEdit({
+		root,
+		repo,
+		sessionDir,
+		name: "medium-worker",
+		edit: async (wt) => {
+			await writeFile(join(wt, "medium.txt"), mediumBody, "utf8");
+		},
+	});
+
+	const plan = await planDelivery({ sessionDir, snapId: snap.snapId });
+	assert.equal(plan.viewClipped, false);
+	assert.equal(plan.fullDiffPath, undefined);
+	assert.ok(plan.fullView.includes("medium-row-0000-"));
+	assert.ok(plan.fullView.includes("medium-row-0319-"), "last line of medium diff must not be truncated");
+	assert.equal(plan.fullView.includes("... [clipped"), false);
+	assert.equal(plan.summaryView, plan.fullView);
+
+	let confirmedPlanFullView = "";
+	const delivered = await executeDelivery({
+		ledgerDir,
+		sessionDir,
+		snapId: snap.snapId,
+		confirm: async (p) => {
+			confirmedPlanFullView = p.fullView;
+			return true;
+		},
+	});
+	assert.equal(delivered.ok, true);
+	assert.ok(confirmedPlanFullView.includes("medium-row-0319-"));
+	assert.equal(await readFile(join(repo, "medium.txt"), "utf8"), mediumBody);
+});

@@ -375,6 +375,54 @@ export default function offline(pi: ExtensionAPI) {
 				else content = [{ type: "text", text: "complete" }];
 			} else if (child && turn === 1 && history.includes("keep-previous-api")) {
 				content = [call("herald_report", { outcome: "done", summary: "received decision" })];
+			} else if (child && history.includes("v2-verify-ephemeral")) {
+				const hasContract = Boolean(
+					getCurrentSystemMessage(context.messages)?.sections?.herald_contract?.includes("CONTRACT_SENTINEL_V2"),
+				);
+				if (turn === 1) {
+					content = [call("write", { path: "ephemeral-scratch.txt", content: "disposable\n" })];
+				} else {
+					content = [
+						call("herald_report", {
+							outcome: "done",
+							summary: hasContract ? "verify-ok-with-contract" : "missing-contract",
+							verification: tools,
+						}),
+					];
+				}
+			} else if (child && history.includes("v2-artifact-scalar")) {
+				const hasContract = Boolean(
+					getCurrentSystemMessage(context.messages)?.sections?.herald_contract?.includes("CONTRACT_SENTINEL_V2"),
+				);
+				if (turn === 1) {
+					content = [
+						call("herald_artifact", {
+							path: "summary.md",
+							mode: "overwrite",
+							content: "# V2 Artifact\nContract verified.\n",
+						}),
+					];
+				} else {
+					content = [
+						call("herald_report", {
+							outcome: "done",
+							summary: hasContract ? "artifact-ok-with-contract" : "missing-contract",
+							verification: tools,
+						}),
+					];
+				}
+			} else if (child && history.includes("v2-write-a")) {
+				if (turn === 1) {
+					content = [call("write", { path: "a.txt", content: "v2-from-writer-a\n" })];
+				} else {
+					content = [call("herald_report", { outcome: "done", summary: "wrote-a" })];
+				}
+			} else if (child && history.includes("v2-write-b")) {
+				if (turn === 1) {
+					content = [call("write", { path: "b.txt", content: "v2-from-writer-b\n" })];
+				} else {
+					content = [call("herald_report", { outcome: "done", summary: "wrote-b" })];
+				}
 			} else if (child && turn === 1 && history.includes("large-handback")) {
 				content = [
 					call("herald_report", {

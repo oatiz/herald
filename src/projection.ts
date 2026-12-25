@@ -568,18 +568,28 @@ export interface ReviewEvidenceSummary {
 }
 
 function reviewTargetsSnap(entry: BatchEntry, snapId: SnapId): boolean {
+	if (entry.reviewProof?.ref === snapId) return true;
 	if (entry.base === snapId) return true;
-	if (entry.details?.handback?.review?.reviewedRevision === snapId) return true;
-	if (entry.details?.reviewRevision === snapId) return true;
-	if (entry.mountedSnaps?.includes(snapId)) return true;
+	if (entry.mountedSnaps?.length === 1 && entry.mountedSnaps[0] === snapId) return true;
 	return false;
 }
 
+function isSingleSnapBoundPass(entry: BatchEntry, snapId: SnapId): boolean {
+	if (entry.mountedSnaps && (entry.mountedSnaps.length !== 1 || entry.mountedSnaps[0] !== snapId)) {
+		return false;
+	}
+	if (entry.base && entry.base !== snapId) {
+		return false;
+	}
+	if (entry.reviewProof) {
+		return entry.reviewProof.ref === snapId && (!entry.runId || entry.reviewProof.runId === entry.runId);
+	}
+	return entry.base === snapId || (entry.mountedSnaps?.length === 1 && entry.mountedSnaps[0] === snapId);
+}
+
 function reviewTargetKey(entry: BatchEntry): string {
+	if (entry.reviewProof?.ref && isSnapId(entry.reviewProof.ref)) return entry.reviewProof.ref;
 	if (entry.base && isSnapId(entry.base)) return entry.base;
-	const reviewed = entry.details?.handback?.review?.reviewedRevision;
-	if (reviewed && isSnapId(reviewed)) return reviewed;
-	if (entry.details?.reviewRevision && isSnapId(entry.details.reviewRevision)) return entry.details.reviewRevision;
 	if (entry.mountedSnaps?.length === 1 && entry.mountedSnaps[0]) return entry.mountedSnaps[0];
 	return "__unscoped__";
 }
@@ -597,11 +607,9 @@ function isIndependentReadOnlyReviewer(
 	if (entryOutcome(entry) !== "done") return false;
 	const review = entry.details?.handback?.review;
 	if (!review || review.missingEvidence) return false;
-	if (expectedSnapId && review.reviewedRevision && review.reviewedRevision !== expectedSnapId) return false;
-	if (entry.reviewProof && expectedSnapId) {
-		if (entry.reviewProof.ref !== expectedSnapId || (entry.runId && entry.reviewProof.runId !== entry.runId)) {
-			return false;
-		}
+	if (expectedSnapId) {
+		if (review.reviewedRevision && review.reviewedRevision !== expectedSnapId) return false;
+		if (!isSingleSnapBoundPass(entry, expectedSnapId)) return false;
 	}
 	return true;
 }
@@ -653,17 +661,6 @@ export function evaluateReviewEvidence(
 	if (options.snapId) {
 		const targetSnap = options.snapId;
 		relevantReviews = visible.filter((e) => isReviewEntry(e) && reviewTargetsSnap(e, targetSnap));
-		// Fallback to unscoped reviews inside the same group only when no review explicitly bound a SnapId.
-		if (relevantReviews.length === 0 && options.groupId) {
-			relevantReviews = visible.filter(
-				(e) =>
-					isReviewEntry(e) &&
-					e.workId === options.groupId &&
-					!e.base &&
-					!e.details?.handback?.review?.reviewedRevision &&
-					!e.mountedSnaps?.length,
-			);
-		}
 	} else if (options.groupId) {
 		relevantReviews = visible.filter((e) => isReviewEntry(e) && e.workId === options.groupId);
 	} else {

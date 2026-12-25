@@ -35,6 +35,7 @@ import {
 	type RunDetails,
 	type SnapId,
 	type SnapManifestV1,
+	UnconfirmedExit,
 } from "../../src/types.ts";
 
 const tempDirs: string[] = [];
@@ -1207,6 +1208,13 @@ test("artifact concurrent sibling writes succeed while collisions quarantine; ve
 					mode: "overwrite",
 					content: "# Hijack\n",
 				});
+			} else if (launch.agent.name === "doc-update") {
+				await stageChildArtifact({
+					stagedDir: launch.stagedOutputsDir!,
+					relPath: "a.md",
+					mode: "overwrite",
+					content: "# Updated A\n",
+				});
 			}
 			return makeRunDetails(launch);
 		},
@@ -1215,16 +1223,19 @@ test("artifact concurrent sibling writes succeed while collisions quarantine; ve
 	const concurrentArt = await artCoordinator.dispatch([
 		{ name: "doc-a", task: "Write A", outputs: ["docs/"] },
 		{ name: "doc-b", task: "Write B", outputs: ["docs/"] },
+		{ name: "doc-collide", task: "Collide A in same batch", outputs: ["docs/"] },
 	]);
-	assert.equal(concurrentArt.output.ok, true);
-	assert.equal(await readFile(path.join(originCwd, "docs/a.md"), "utf8"), "# A\n");
+	assert.equal(concurrentArt.output.ok, false);
+	const collidedRun = concurrentArt.output.runs.find((r) => r.error?.match(/collision/i));
+	assert.ok(collidedRun, "concurrent same-batch sibling writing same path must quarantine with collision error");
 	assert.equal(await readFile(path.join(originCwd, "docs/b.md"), "utf8"), "# B\n");
 
-	const collidedArt = await artCoordinator.dispatch([{ name: "doc-collide", task: "Collide A", outputs: ["docs/"] }]);
-	assert.equal(collidedArt.output.ok, false);
-	assert.match(collidedArt.output.runs[0]?.error ?? "", /collision/i);
-	// Original file untouched!
-	assert.equal(await readFile(path.join(originCwd, "docs/a.md"), "utf8"), "# A\n");
+	// Sequential later batch in the same session CAN legitimately update docs/a.md!
+	const sequentialUpdate = await artCoordinator.dispatch([
+		{ name: "doc-update", task: "Update A sequentially", outputs: ["docs/"] },
+	]);
+	assert.equal(sequentialUpdate.output.ok, true);
+	assert.equal(await readFile(path.join(originCwd, "docs/a.md"), "utf8"), "# Updated A\n");
 
 	// 2) Verify ALWAYS cleans up ephemeral checkout even when execute throws
 	let cleanedOnThrow = false;
@@ -1356,4 +1367,192 @@ test("artifact concurrent sibling writes succeed while collisions quarantine; ve
 	assert.equal(resumedWt.output.ok, true);
 	assert.equal(reconstructedCalls, 1);
 	assert.equal(resumedWt.output.runs[0]?.reconstructedCheckout, true);
+});
+
+test("audit regressions: detached group/shared-write block, object space & review.target & scopePaths, UnconfirmedExit preserves verify ephemeral, positive startedToolCalls===0, and cooldown merge", async () => {
+	const root = await makeTempDir("herald-adm-audit-");
+	const sessionDir = path.join(root, "session");
+	const originCwd = path.join(root, "repo");
+	await mkdir(originCwd, { recursive: true });
+
+	const snap1: SnapId = "s:111111111111111111111111";
+	const snap2: SnapId = "s:222222222222222222222222";
+
+	// 1) Detached mode forces group === detachedGroup and forbids authority: "write" with space: "shared"
+	assert.throws(
+		() =>
+			parseTaskSpecV2(
+				{ task: "edit main directly", authority: "write", space: "shared" },
+				{ isProjectTrusted: true, detachedGroup: "orders" },
+			),
+		/Detached mode forbids authority: "write" with space: "shared"/,
+	);
+	assert.throws(
+		() =>
+			parseTaskSpecV2(
+				{ task: "edit main by default", authority: "write" },
+				{ isProjectTrusted: true, detachedGroup: "orders" },
+			),
+		/Detached mode forbids authority: "write" with space: "shared"/,
+	);
+	assert.throws(
+		() =>
+			parseTaskSpecV2(
+				{ task: "wrong group", authority: "write", space: "worktree", group: "other" },
+				{ isProjectTrusted: true, detachedGroup: "orders" },
+			),
+		/Detached mode requires group "orders"/,
+	);
+	const detachedOk = parseTaskSpecV2(
+		{ task: "isolated writer", authority: "write", space: "worktree" },
+		{ isProjectTrusted: true, detachedGroup: "orders" },
+	);
+	assert.equal(detachedOk.group, "orders");
+	assert.equal(detachedOk.env.space, "worktree");
+
+	// 2) Object-valued space ({ from }, { gitRef }, { snaps }), review: { target }, scalar outputs, and scopePaths
+	const fromObjSpec = parseTaskSpecV2(
+		{ task: "read from object", authority: "read", space: { from: snap1 }, scopePaths: ["src/a.ts"] },
+		{ isProjectTrusted: true },
+	);
+	assert.deepEqual(fromObjSpec.env.space, { from: snap1 });
+	assert.deepEqual(fromObjSpec.scope, { access: "read", paths: ["src/a.ts"] });
+
+	const snapsObjSpec = parseTaskSpecV2(
+		{ task: "judge snaps", authority: "read", space: { snaps: [snap1, snap2] } },
+		{ isProjectTrusted: true },
+	);
+	assert.deepEqual(snapsObjSpec.env.space, { snaps: [snap1, snap2] });
+
+	const gitRefObjSpec = parseTaskSpecV2(
+		{ task: "verify ref", authority: "verify", space: { gitRef: "HEAD" } },
+		{ isProjectTrusted: true },
+	);
+	assert.deepEqual(gitRefObjSpec.env.space, { gitRef: "HEAD" });
+
+	const reviewTargetSpec = parseTaskSpecV2(
+		{ task: "review target snap", review: { target: snap1 } },
+		{ isProjectTrusted: true },
+	);
+	assert.equal(reviewTargetSpec.env.authority, "read");
+	assert.deepEqual(reviewTargetSpec.env.space, { from: snap1 });
+
+	const scalarOutSpec = parseTaskSpecV2(
+		{ task: "write report", outputs: "docs/report.md" },
+		{ isProjectTrusted: true },
+	);
+	assert.equal(scalarOutSpec.env.authority, "artifact");
+	assert.deepEqual(scalarOutSpec.outputs, ["docs/report.md"]);
+
+	// 3) UnconfirmedExit on verify MUST NOT call cleanupEphemeral (preserves <runDir>/ephemeral.json!)
+	let ephemeralCleanedOnUnconfirmed = false;
+	const unconfirmedCoord = new AdmissionCoordinatorV2({
+		sessionDir: path.join(sessionDir, "unconfirmed"),
+		parentSessionId: "p-unconf",
+		originCwd,
+		isProjectTrusted: true,
+		parentModel: PARENT_MODEL,
+		spacePort: {
+			async prepareWritableWorktree(opts) {
+				return {
+					agentDir: opts.agentDir,
+					wsRoot: opts.agentDir,
+					workerCwd: opts.originCwd,
+					originRoot: opts.originCwd,
+				};
+			},
+			async reconstructFromSnap(opts) {
+				return {
+					agentDir: opts.agentDir,
+					wsRoot: opts.agentDir,
+					workerCwd: opts.originCwd,
+					originRoot: opts.originCwd,
+				};
+			},
+			async prepareFromGitRef(opts) {
+				return {
+					agentDir: opts.agentDir,
+					wsRoot: opts.agentDir,
+					workerCwd: opts.originCwd,
+					originRoot: opts.originCwd,
+				};
+			},
+			async prepareEphemeral(opts) {
+				const checkoutDir = path.join(opts.runDir, "ephemeral");
+				await mkdir(checkoutDir, { recursive: true });
+				return { runDir: opts.runDir, checkoutDir, workerCwd: checkoutDir, originRoot: opts.originCwd };
+			},
+			async cleanupEphemeral() {
+				ephemeralCleanedOnUnconfirmed = true;
+				return true;
+			},
+			async exportMountedSnaps() {
+				return [];
+			},
+			async captureSettledSnap(opts) {
+				return {
+					version: 1,
+					snapId: snap1,
+					parentSessionId: opts.parentSessionId,
+					originRoot: opts.originRoot,
+					createdAt: Date.now(),
+					provenance: { kind: "run", runId: opts.runId, agentId: opts.agentId },
+					empty: true,
+					members: [],
+				};
+			},
+		},
+		execute: async () => {
+			throw new UnconfirmedExit("Cannot confirm verify worker exit.");
+		},
+	});
+	const unconfRes = await unconfirmedCoord.dispatch([{ name: "v-unconf", task: "Verify", authority: "verify" }]);
+	assert.equal(unconfRes.output.ok, false);
+	assert.equal(unconfRes.output.runs[0]?.failureKind, "exit-unconfirmed");
+	assert.equal(ephemeralCleanedOnUnconfirmed, false, "UnconfirmedExit must leave ephemeral checkout intact");
+
+	// 4) QuotaCircuitBreaker auto-retry requires positive startedToolCalls === 0 (NOT undefined!)
+	const qBreaker = new QuotaCircuitBreaker(path.join(root, "undef-quota.json"));
+	let undefAttempts = 0;
+	const undefCoord = new AdmissionCoordinatorV2({
+		sessionDir: path.join(sessionDir, "undefq"),
+		parentSessionId: "p-uq",
+		originCwd,
+		isProjectTrusted: true,
+		config: { modelPresets: MODEL_PRESETS },
+		parentModel: PARENT_MODEL,
+		catalogModels: MULTI_FAMILY_CATALOG,
+		breaker: qBreaker,
+		now: () => 1_700_000_000_000,
+		execute: async (launch) => {
+			undefAttempts++;
+			const base = makeRunDetails(launch, {
+				status: "failed",
+				failureKind: "quota",
+				output: "Quota reached before reporting tool calls.",
+			});
+			delete base.startedToolCalls;
+			return base;
+		},
+	});
+	const uqRes = await undefCoord.dispatch([{ name: "uq", task: "Run", authority: "read", preset: "opus" }]);
+	assert.equal(uqRes.output.ok, false);
+	assert.equal(undefAttempts, 1, "undefined startedToolCalls must NOT auto-retry on quota");
+
+	// 5) QuotaCircuitBreaker.recordQuotaFailure merges newer on-disk entries keeping max untilMs per key
+	const sharedCooldownPath = path.join(root, "shared-cooldowns.json");
+	const b1 = new QuotaCircuitBreaker(sharedCooldownPath);
+	const b2 = new QuotaCircuitBreaker(sharedCooldownPath);
+	const now = 1_700_000_000_000;
+	b1.recordQuotaFailure("antigravity", "claude-opus-5-5", "Resets in 60m", now);
+	b2.recordQuotaFailure("openai-codex", "gpt-6.3-astra", "Resets in 30m", now);
+	// Shorter update on claude-opus-5-5 must preserve the longer 60m untilMs
+	b2.recordQuotaFailure("antigravity", "claude-opus-5-5", "Resets in 10m", now);
+
+	const reader = new QuotaCircuitBreaker(sharedCooldownPath);
+	const opusCd = reader.getCooldown("antigravity", "claude-opus-5-5", now);
+	const codexCd = reader.getCooldown("openai-codex", "gpt-6.3-astra", now);
+	assert.ok(opusCd && codexCd, "both concurrent processes' cooldowns must be preserved");
+	assert.equal(opusCd.untilMs, now + 60 * 60_000, "max untilMs must be kept per key");
+	assert.equal(codexCd.untilMs, now + 30 * 60_000);
 });

@@ -1545,7 +1545,8 @@ test("handoff keeps workspace active and blocks snapshots and disposal until ter
 		assert.equal(emacsCalls[1]?.[1], "open");
 
 		const applyMsg = await manager.apply(job);
-		assert.match(applyMsg, /Applied 1 file\(s\)/);
+		assert.match(applyMsg, /Delivered s:[a-f0-9]{24} \(1 file\(s\), op op:[a-f0-9]{24}\)/);
+		assert.ok(job.entry.snapId?.startsWith("s:"), "exited handoff -w must lazily capture SnapId before deliver");
 		assert.equal(await readFile(join(repoDir, "notes.txt"), "utf8"), "initial\nhandoff-edit\n");
 	} finally {
 		await manager.shutdown();

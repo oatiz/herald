@@ -439,7 +439,7 @@ export function readWorkspaceRecord(agentDir: string): Promise<AgentWorkspaceRec
 	return readJson<AgentWorkspaceRecord>(workspaceRecordPath(agentDir));
 }
 
-async function saveWorkspaceRecord(agentDir: string, record: AgentWorkspaceRecord): Promise<void> {
+export async function saveWorkspaceRecord(agentDir: string, record: AgentWorkspaceRecord): Promise<void> {
 	await mkdir(agentDir, { recursive: true });
 	await writeJsonAtomic(workspaceRecordPath(agentDir), record);
 }

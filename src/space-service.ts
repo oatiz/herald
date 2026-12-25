@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	DeliveryEngine,
@@ -19,6 +20,7 @@ import {
 	entryOutcome,
 	isDeliverOpId,
 	isSnapId,
+	isTerminal,
 	reportTruncated,
 	type SnapId,
 	type SnapManifestV1,
@@ -50,6 +52,8 @@ export interface SpaceServiceOptions {
 	worktreeConfig?: WorktreeConfig;
 	hotCacheCapacity?: number;
 	discardWorktree?: (agentDir: string, options?: { signal?: AbortSignal }) => Promise<void>;
+	isHandoffActive?: (runId: string) => Promise<boolean>;
+	isExitConfirmed?: (runId: string) => Promise<boolean>;
 	parentSessionId?: string;
 }
 
@@ -135,6 +139,7 @@ export type SpaceCombineResult =
 			existing: boolean;
 			inputs: SnapId[];
 			groupId?: string;
+			checksPassed?: boolean;
 			checkReceipt?: SnapCheckReceipt;
 	  }
 	| {
@@ -191,7 +196,7 @@ export interface SpaceCheckMainOptions {
 export interface SpaceExportOptions {
 	target: TargetRef;
 	entries: readonly BatchEntry[];
-	destDir: string;
+	destDir?: string;
 	side?: "base" | "result";
 	signal?: AbortSignal;
 }
@@ -317,11 +322,25 @@ function isRaceGroup(entries: readonly BatchEntry[], groupId: string): boolean {
 }
 
 function reviewTargetsSnap(entry: BatchEntry, snapId: SnapId): boolean {
+	if (entry.reviewProof?.ref === snapId) return true;
 	if (entry.base === snapId) return true;
 	if (entry.details?.handback?.review?.reviewedRevision === snapId) return true;
 	if (entry.details?.reviewRevision === snapId) return true;
 	if (entry.mountedSnaps?.includes(snapId)) return true;
 	return false;
+}
+
+function isSingleSnapBoundPass(entry: BatchEntry, snapId: SnapId): boolean {
+	if (entry.mountedSnaps && (entry.mountedSnaps.length !== 1 || entry.mountedSnaps[0] !== snapId)) {
+		return false;
+	}
+	if (entry.base && entry.base !== snapId) {
+		return false;
+	}
+	if (entry.reviewProof) {
+		return entry.reviewProof.ref === snapId && (!entry.runId || entry.reviewProof.runId === entry.runId);
+	}
+	return entry.base === snapId || (entry.mountedSnaps?.length === 1 && entry.mountedSnaps[0] === snapId);
 }
 
 function assertIndependentPassingReview(entries: readonly BatchEntry[], snapId: SnapId): void {
@@ -357,8 +376,7 @@ function assertIndependentPassingReview(entries: readonly BatchEntry[], snapId: 
 				entryOutcome(entry) === "done" &&
 				!review.missingEvidence &&
 				(!review.reviewedRevision || review.reviewedRevision === snapId) &&
-				(!entry.reviewProof ||
-					(entry.reviewProof.ref === snapId && (!entry.runId || entry.reviewProof.runId === entry.runId)));
+				isSingleSnapBoundPass(entry, snapId);
 			if (isIndependent) hasIndependentPass = true;
 		}
 	}
@@ -396,12 +414,16 @@ export class SpaceService {
 	readonly deliveryEngine: DeliveryEngine;
 	readonly ephemeral: EphemeralWorkspace;
 	private readonly discardWorktreeFn: (agentDir: string, options?: { signal?: AbortSignal }) => Promise<void>;
+	private readonly isHandoffActiveFn?: (runId: string) => Promise<boolean>;
+	private readonly isExitConfirmedFn?: (runId: string) => Promise<boolean>;
 
 	constructor(options: SpaceServiceOptions) {
 		this.sessionDir = options.sessionDir;
 		this.worktreeConfig = options.worktreeConfig;
 		this.parentSessionId = options.parentSessionId;
 		this.discardWorktreeFn = options.discardWorktree ?? discardAgentWorkspace;
+		this.isHandoffActiveFn = options.isHandoffActive;
+		this.isExitConfirmedFn = options.isExitConfirmed;
 		this.snapStore = new SnapStore(options.sessionDir, {
 			capacity: options.hotCacheCapacity,
 			discard: this.discardWorktreeFn,
@@ -889,7 +911,7 @@ export class SpaceService {
 			existing: combineRes.existing,
 			inputs: snapIds,
 			...(effectiveGroupId ? { groupId: effectiveGroupId } : {}),
-			...(checkReceipt ? { checkReceipt } : {}),
+			...(checkReceipt ? { checksPassed: checkReceipt.passed, checkReceipt } : {}),
 		};
 	}
 
@@ -910,6 +932,11 @@ export class SpaceService {
 		}
 
 		const existingCheck = await this.readCheckReceipt(resolved.snapId);
+		if (existingCheck && existingCheck.passed === false) {
+			throw new Error(
+				`Cannot stage snapshot ${resolved.snapId}: isolated checks failed${existingCheck.diagnostic ? ` (${existingCheck.diagnostic})` : ""}.`,
+			);
+		}
 		const groups = await this.readStagedGroups();
 		const record: StagedGroupRecord = {
 			groupId: effectiveGroupId,
@@ -983,6 +1010,9 @@ export class SpaceService {
 						: Boolean(winnerGroupId && entry.workId === winnerGroupId && !entry.candidateGroupId);
 					if (!isSibling) continue;
 
+					const protectedReason = await this.discardProtectionReason(entry, entry.agentId);
+					if (protectedReason) continue;
+
 					seenAgents.add(entry.agentId);
 					const hot = this.snapStore.hotCache.get(entry.agentId);
 					let worktreeRemoved = false;
@@ -1044,13 +1074,47 @@ export class SpaceService {
 		if (!manifest) {
 			throw new Error(`Snapshot ${resolved.snapId} not found.`);
 		}
-		await this.snapStore.export(resolved.snapId, destDir, side, { signal });
+		const effectiveDestDir = destDir ?? (await mkdtemp(join(tmpdir(), "herald-export-")));
+		if (!destDir) {
+			await chmod(effectiveDestDir, 0o700).catch(() => {});
+		}
+		await this.snapStore.export(resolved.snapId, effectiveDestDir, side, { signal });
 		return {
 			snapId: resolved.snapId,
-			destDir,
+			destDir: effectiveDestDir,
 			side,
 			manifest,
 		};
+	}
+
+	private async discardProtectionReason(entry?: BatchEntry, agentId?: string): Promise<string | undefined> {
+		if (entry) {
+			if (!isTerminal(entry.status)) {
+				return `job ${entry.name ?? entry.runId ?? "worker"} is still running`;
+			}
+			if (entry.failureKind === "exit-unconfirmed") {
+				const confirmed = this.isExitConfirmedFn && entry.runId ? await this.isExitConfirmedFn(entry.runId) : false;
+				if (!confirmed) {
+					return `worker exit is unconfirmed for ${entry.name ?? entry.runId ?? "worker"}`;
+				}
+			}
+			if (entry.handoff) {
+				if (this.isHandoffActiveFn && entry.runId) {
+					if (await this.isHandoffActiveFn(entry.runId)) {
+						return `handoff terminal is still active for ${entry.name ?? entry.runId}`;
+					}
+				} else if (
+					!entrySnapId(entry) &&
+					(!entry.details?.worktree?.state || entry.details.worktree.state === "active")
+				) {
+					return `handoff terminal exit is not confirmed for ${entry.name ?? entry.runId ?? "worker"}`;
+				}
+			}
+		}
+		if (agentId && this.snapStore.hotCache.isPinned(agentId)) {
+			return `workspace for agent ${agentId} is pinned in hotCache`;
+		}
+		return undefined;
 	}
 
 	async discard(options: SpaceDiscardOptions): Promise<SpaceDiscardResult> {
@@ -1061,6 +1125,8 @@ export class SpaceService {
 		let snapId: SnapId | undefined;
 		let agentId: string | undefined;
 		let groupId: string | undefined;
+		let matchedEntry: BatchEntry | undefined;
+		const visible = entries.filter(isVisibleEntry);
 
 		const staged = await this.readStagedGroups();
 		if (raw.startsWith("group:")) {
@@ -1070,6 +1136,7 @@ export class SpaceService {
 			try {
 				const resolved = await this.resolveSnapTarget(raw, entries);
 				snapId = resolved.snapId;
+				matchedEntry = resolved.entry;
 				agentId = resolved.entry?.agentId;
 				groupId = resolved.groupId;
 				if (!agentId) {
@@ -1078,12 +1145,12 @@ export class SpaceService {
 				}
 			} catch {
 				// Allow discarding an agent checkout directly even when no SnapId exists yet
-				const visible = entries.filter(isVisibleEntry);
 				const token = raw.startsWith("agent:") ? raw.slice("agent:".length).trim() : raw;
 				const match = visible.findLast(
 					(e) => e.agentId === token || e.name === token || e.requestedName === token || e.runId === token,
 				);
 				if (match) {
+					matchedEntry = match;
 					agentId = match.agentId;
 					groupId = match.workId;
 					snapId = entrySnapId(match);
@@ -1094,6 +1161,16 @@ export class SpaceService {
 					throw new Error(`No visible snapshot, agent, or staged group matches "${raw}".`);
 				}
 			}
+		}
+
+		const latestAgentEntry = agentId ? visible.findLast((e) => e.agentId === agentId) : matchedEntry;
+		const protectedReason =
+			(await this.discardProtectionReason(matchedEntry, agentId)) ??
+			(latestAgentEntry && latestAgentEntry !== matchedEntry
+				? await this.discardProtectionReason(latestAgentEntry, agentId)
+				: undefined);
+		if (protectedReason) {
+			throw new Error(`Cannot discard "${raw}": ${protectedReason}.`);
 		}
 
 		let worktreeRemoved = false;

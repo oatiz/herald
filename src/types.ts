@@ -707,8 +707,8 @@ export function entryReview(entry: BatchEntry): Review | undefined {
 		const proof = entry.reviewProof;
 		if (
 			entry.purpose !== "review" ||
-			entry.scope?.access !== "read" ||
-			entry.scope.paths ||
+			(entry.authority !== "read" && entry.scope?.access !== "read") ||
+			entry.scope?.paths ||
 			entry.forkedFrom ||
 			entry.handoff ||
 			entry.checks ||

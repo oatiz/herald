@@ -622,6 +622,7 @@ export interface DeliveryPlan {
 	diff: string;
 	viewClipped: boolean;
 	fullDiffPath?: string;
+	fullView: string;
 	summaryView: string;
 	beforeDigests: Record<string, string | null>;
 	expectedDigests: Record<string, string | null>;
@@ -689,6 +690,7 @@ function buildSummaryView(params: {
 	deletions: number;
 	escapedFullDiff: string;
 	fullDiffPath?: string;
+	clip: boolean;
 }): string {
 	const headerLines = [
 		`Delivery ${params.opId} · ${params.snapId} · mode=${params.mode}${params.partialSelection ? " · partial selection (not covered by full-tree checks/review)" : ""}`,
@@ -703,6 +705,10 @@ function buildSummaryView(params: {
 	];
 	if (params.fullDiffPath) {
 		headerLines.push(`Full unclipped diff written (read-only): ${sanitizeInline(params.fullDiffPath)}`);
+	}
+
+	if (!params.clip) {
+		return [...headerLines, "", "Diff:", params.escapedFullDiff].join("\n");
 	}
 
 	// Build first-page preview bounded by SUMMARY_PREVIEW_MAX_BYTES and SUMMARY_PREVIEW_MAX_LINES
@@ -1146,7 +1152,7 @@ export async function planDelivery(options: PlanDeliveryOptions): Promise<Delive
 		}
 	}
 
-	const summaryView = buildSummaryView({
+	const fullView = buildSummaryView({
 		opId,
 		snapId,
 		originRoot: manifest.originRoot,
@@ -1157,7 +1163,23 @@ export async function planDelivery(options: PlanDeliveryOptions): Promise<Delive
 		deletions,
 		escapedFullDiff,
 		fullDiffPath,
+		clip: false,
 	});
+	const summaryView = viewClipped
+		? buildSummaryView({
+				opId,
+				snapId,
+				originRoot: manifest.originRoot,
+				mode,
+				partialSelection,
+				updates: allUpdates,
+				additions,
+				deletions,
+				escapedFullDiff,
+				fullDiffPath,
+				clip: true,
+			})
+		: fullView;
 
 	const planDigest = fingerprintJson({
 		snapId,
@@ -1186,6 +1208,7 @@ export async function planDelivery(options: PlanDeliveryOptions): Promise<Delive
 		diff: viewClipped ? summaryView : escapedFullDiff,
 		viewClipped,
 		...(fullDiffPath !== undefined && { fullDiffPath }),
+		fullView,
 		summaryView,
 		beforeDigests,
 		expectedDigests,

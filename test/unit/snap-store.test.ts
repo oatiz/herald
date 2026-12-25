@@ -77,7 +77,7 @@ async function initGitRepo(repoDir: string, files: Record<string, string | Buffe
 }
 
 test(
-	"captureSnapFromDirectory handles >2,500-file repo without 2,048-file cap, pins refs, diffs, and exports",
+	"captureSnapFromDirectory handles >3,000-file repo without 2,048-file cap, pins refs, diffs, and exports",
 	async () => {
 		const root = await makeTempRoot("herald-snap-large-");
 		const repo = join(root, "repo");
@@ -85,8 +85,8 @@ test(
 		await mkdir(repo, { recursive: true });
 		git(repo, ["init", "-q", "-b", "main"]);
 
-		// Create 2,600 files across subdirectories
-		const totalFiles = 2600;
+		// Create 3,100 files across subdirectories (> 3,000)
+		const totalFiles = 3100;
 		const subdirs = 26;
 		for (let d = 0; d < subdirs; d++) {
 			await mkdir(join(repo, `dir-${String(d).padStart(2, "0")}`), { recursive: true });
@@ -101,7 +101,7 @@ test(
 		}
 		await Promise.all(batch);
 		git(repo, ["add", "-A"]);
-		git(repo, ["commit", "-q", "-m", "initial 2600 files"]);
+		git(repo, ["commit", "-q", "-m", "initial 3100 files"]);
 
 		// Modify 2 files, delete 1, add 1 executable and 1 binary file
 		await writeFile(join(repo, "dir-00", "file-0.txt"), "content 0\nupdated line\n");
@@ -549,7 +549,7 @@ test("3-way combineSnaps passes on disjoint edits, is idempotent, and detects co
 	}
 });
 
-test("500-file repo snap capture median latency <= 150ms", async () => {
+test("500-file repo snap capture median latency <= 100ms", async () => {
 	const root = await makeTempRoot("herald-snap-bench-");
 	const repo = join(root, "repo");
 	const sessionDir = join(root, "session");
@@ -597,8 +597,8 @@ test("500-file repo snap capture median latency <= 150ms", async () => {
 	// Verify all directly written loose Git objects and pinned refs pass git fsck --full
 	git(repo, ["fsck", "--full"]);
 	assert.ok(
-		median <= 150,
-		`Expected 500-file snap capture median <= 150ms, got ${median.toFixed(1)}ms (${samples.map((s) => s.toFixed(1)).join(", ")})`,
+		median <= 100,
+		`Expected 500-file snap capture median <= 100ms, got ${median.toFixed(1)}ms (${samples.map((s) => s.toFixed(1)).join(", ")})`,
 	);
 });
 

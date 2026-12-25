@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ignoreNotFound, isWithinDirectory, tryUnlink } from "./io.ts";
@@ -55,20 +55,41 @@ async function writeBufferAtomic(targetPath: string, data: Buffer | string, mode
 }
 
 async function copyFileAtomicToDest(sourcePath: string, targetPath: string): Promise<void> {
+	const bytes = await readRegularFileNoFollow(sourcePath);
+	const parentDir = path.dirname(targetPath);
+	const parentStat = await lstat(parentDir);
+	if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+		throw new Error(`Refusing symbolic link or non-directory parent: ${parentDir}`);
+	}
+
 	const tempPath = `${targetPath}.${process.pid}.${++tempSequence}.tmp`;
+	let createdTemp = false;
 	try {
-		await copyFile(sourcePath, tempPath);
+		const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG;
+		const handle = await open(tempPath, flags, 0o600);
+		createdTemp = true;
 		try {
-			await rename(tempPath, targetPath);
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException)?.code;
-			if (code !== "EXDEV") throw error;
-			const bytes = await readFile(sourcePath);
-			await writeFile(tempPath, bytes, { mode: 0o600 });
-			await rename(tempPath, targetPath);
+			await handle.writeFile(bytes);
+		} finally {
+			await handle.close();
 		}
+
+		const targetStat = await ignoreNotFound(lstat(targetPath), undefined);
+		if (targetStat) {
+			if (targetStat.isSymbolicLink()) {
+				throw new Error(`Refusing to overwrite symbolic link: ${targetPath}`);
+			}
+			if (targetStat.isDirectory()) {
+				throw new Error(`Target output path is an existing directory: ${targetPath}`);
+			}
+		}
+		const recheckParent = await lstat(parentDir);
+		if (recheckParent.isSymbolicLink() || !recheckParent.isDirectory()) {
+			throw new Error(`Refusing symbolic link or non-directory parent: ${parentDir}`);
+		}
+		await rename(tempPath, targetPath);
 	} catch (error) {
-		await tryUnlink(tempPath).catch(() => {});
+		if (createdTemp) await tryUnlink(tempPath).catch(() => {});
 		throw error;
 	}
 }

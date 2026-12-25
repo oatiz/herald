@@ -1089,3 +1089,88 @@ test("/herald detach stop on a mismatched socket revokes grant, keeps status run
 		await rm(env.dir, { recursive: true, force: true });
 	}
 }, 30000);
+
+test("detached runner forces group === detachedMode.workId and forbids authority: write with space: shared", async () => {
+	const env = await createRepoEnv();
+	let capturedLaunch: DetachedCoordinatorLaunchInput | undefined;
+	const sessionA = await openSessionHarness({
+		...env,
+		detachedLauncher: async (input) => {
+			capturedLaunch = input;
+			return { coreId: "core-1", socket: "/tmp/hc.sock", terminalId: "t600", createdMs: 6000 };
+		},
+	});
+	try {
+		sessionA.setApproveOverlay(true);
+		await sessionA.runCommand('grant orders --check "node pair.mjs" checks=2 repairs=1 reviews=1 usd=10');
+		await sessionA.runCommand("detach orders Enforce detached write protection");
+		assert.ok(capturedLaunch);
+	} finally {
+		await sessionA.shutdown();
+	}
+
+	const sessionR = await openSessionHarness({
+		...env,
+		mode: "print",
+		sessionId: capturedLaunch!.runnerParentId,
+		env: {
+			PI_HERALD_DETACHED_ID: capturedLaunch!.detachedId,
+			PI_HERALD_DETACHED_TOKEN: capturedLaunch!.token,
+		},
+	});
+	try {
+		// 1) Shared-Main write (explicit or default) MUST be rejected
+		const sharedWrite = await sessionR.herald.execute(
+			"det-shared-1",
+			{ tasks: [{ name: "bad-main", authority: "write", space: "shared", task: "api:hijack" }] },
+			undefined,
+			undefined,
+			sessionR.ctx,
+		);
+		assert.equal(sharedWrite.isError, true);
+		assert.match(textOf(sharedWrite), /Detached mode forbids authority: "write" with space: "shared"/);
+
+		const defaultWrite = await sessionR.herald.execute(
+			"det-shared-2",
+			{ tasks: [{ name: "bad-default", task: "api:hijack" }] },
+			undefined,
+			undefined,
+			sessionR.ctx,
+		);
+		assert.equal(defaultWrite.isError, true);
+		assert.match(textOf(defaultWrite), /Detached mode forbids authority: "write" with space: "shared"/);
+
+		// 2) Mismatched group MUST be rejected
+		const wrongGroup = await sessionR.herald.execute(
+			"det-wrong-group",
+			{ tasks: [{ name: "wrong-g", group: "other", authority: "write", space: "worktree", task: "api:hijack" }] },
+			undefined,
+			undefined,
+			sessionR.ctx,
+		);
+		assert.equal(wrongGroup.isError, true);
+		assert.match(textOf(wrongGroup), /Detached mode requires group "orders"/);
+
+		// 3) Ungrouped isolated worktree writer is forced into group "orders" and never mutates Main
+		const isolatedOk = await sessionR.herald.execute(
+			"det-iso-ok",
+			{ tasks: [{ name: "forced-group", authority: "write", space: "worktree", task: "api:nextCursor" }] },
+			undefined,
+			undefined,
+			sessionR.ctx,
+		);
+		assert.equal(isolatedOk.isError, false, textOf(isolatedOk));
+		const sc = isolatedOk.structuredContent as {
+			ok: boolean;
+			group?: string;
+			runs: Array<{ snapId?: string }>;
+		};
+		assert.equal(sc.ok, true);
+		assert.equal(sc.group, "orders");
+		assert.match(sc.runs[0]?.snapId ?? "", /^s:[a-f0-9]{24}$/);
+		assert.equal(await readFile(path.join(env.repo, "api"), "utf8"), "old");
+	} finally {
+		await sessionR.shutdown();
+		await rm(env.dir, { recursive: true, force: true });
+	}
+}, 30000);

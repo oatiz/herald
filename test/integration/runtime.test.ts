@@ -6,9 +6,11 @@ import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, write
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { type ExtensionAPI, type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { CoreClient, type CoreLaunch, coreExecutor, readCoreTarget, recoverCoreExit } from "../../src/core.ts";
+import { registerParent } from "../../src/parent.ts";
 import { recover } from "../../src/storage.ts";
-import type { BatchEntry, RunDetails } from "../../src/types.ts";
+import { type BatchEntry, DELIVER_OP_REF, type RunDetails, SNAP_REF } from "../../src/types.ts";
 import { fixture } from "../fixtures/manager.ts";
 
 const run = promisify(execFile);
@@ -875,4 +877,240 @@ test(
 			}
 		}),
 	45000,
+);
+
+test(
+	"v2 end-to-end with real child Pi processes: contract mount, verify ephemeral, artifact scalar outputs, 2-writer worktree -> combine -> deliver",
+	() =>
+		withCore(async ({ node, home, dir, env, parentTerminalId, socket }) => {
+			const projectDir = path.join(home, "v2-project");
+			await mkdir(projectDir, { recursive: true });
+			const git = (...args: string[]) => run("git", args, { cwd: projectDir, env });
+			await git("init", "-q");
+			await writeFile(path.join(projectDir, "a.txt"), "base-a\n");
+			await writeFile(path.join(projectDir, "b.txt"), "base-b\n");
+			await git("add", ".");
+			await git("-c", "user.name=Herald", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial");
+
+			const contractPath = path.join(home, "worker-contract.md");
+			await writeFile(contractPath, "CONTRACT_SENTINEL_V2: Always stay within scope.\n");
+
+			const configPath = path.join(dir, "herald", "v2-config.json");
+			await writeFile(
+				configPath,
+				JSON.stringify({
+					mode: "auto",
+					maxConcurrent: 2,
+					worktree: { backend: "git" },
+					profiles: {
+						worker: { description: "Offline worker", model: "fixture/fixture", thinking: "off" },
+					},
+				}),
+			);
+
+			const client = new CoreClient({ ...env, HC_TERMINAL_ID: parentTerminalId, HC_TERMINAL_SOCKET: socket });
+			const execute = coreExecutor(path.join(repo, "index.ts"), configPath, client, {
+				invocation: [node, cli, "--offline"],
+				agentDir: dir,
+			});
+
+			const session = SessionManager.inMemory(projectDir);
+			const registeredTools = new Map<string, any>();
+			const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+			const pi = {
+				events: { on: () => () => {} },
+				on(event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) {
+					const list = handlers.get(event) ?? [];
+					list.push(fn);
+					handlers.set(event, list);
+				},
+				registerTool(tool: any) {
+					registeredTools.set(tool.name, tool);
+				},
+				registerCommand() {},
+				registerMessageRenderer() {},
+				registerShortcut() {},
+				appendEntry(customType: string, data: unknown) {
+					session.appendCustomEntry(customType, data);
+				},
+				sendMessage() {},
+				getThinkingLevel: () => "off",
+				getAllTools: () => [
+					{ name: "read" },
+					{ name: "write" },
+					{ name: "edit" },
+					{ name: "bash" },
+					{ name: "herald_artifact" },
+					{ name: "herald_report" },
+				],
+			} as unknown as ExtensionAPI;
+
+			const model = { provider: "fixture", id: "fixture", reasoning: false };
+			const overlayTui = { terminal: { rows: 30, columns: 100 }, requestRender() {} };
+			const overlayTheme = { bold: (s: string) => s, fg: (_c: string, s: string) => s };
+			const ctx = {
+				cwd: projectDir,
+				mode: "tui",
+				hasUI: true,
+				sessionManager: session,
+				model,
+				modelRegistry: {
+					find: () => model,
+					getAvailable: () => [model],
+					hasConfiguredAuth: () => true,
+				},
+				isProjectTrusted: () => true,
+				isIdle: () => true,
+				ui: {
+					notify() {},
+					setStatus() {},
+					setWidget() {},
+					confirm: async () => true,
+					custom: async (factory: any) => {
+						let outcome = false;
+						const comp = factory(overlayTui, overlayTheme, {}, (v: boolean) => {
+							outcome = v;
+						});
+						comp.render(100);
+						comp.handleInput("\x1b[C");
+						comp.render(100);
+						comp.handleInput("\r");
+						return outcome;
+					},
+				},
+			} as unknown as ExtensionContext;
+
+			const runsRoot = path.join(dir, "herald-runs-v2-e2e");
+			await registerParent(pi, configPath, runsRoot, execute);
+			const emit = async (event: string, payload: unknown = {}) => {
+				for (const fn of handlers.get(event) ?? []) await fn(payload, ctx);
+			};
+			await emit("session_start");
+			try {
+				const heraldTool = registeredTools.get("herald");
+				const ctlTool = registeredTools.get("herald_ctl");
+				const spaceTool = registeredTools.get("herald_space");
+				assert.ok(heraldTool && ctlTool && spaceTool);
+
+				// 1) Mount branch contract
+				const contractRes = await ctlTool.execute(
+					"c-1",
+					{ action: "contract", contractFile: contractPath },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(contractRes.isError ?? false, false);
+				assert.equal((contractRes.structuredContent as { ok: boolean }).ok, true);
+
+				// 2) authority: "verify" ephemeral execution (sees contract, mutates disposable copy, leaves Main untouched)
+				const verifyRes = await heraldTool.execute(
+					"v-1",
+					{
+						tasks: [
+							{
+								name: "ephem-verify",
+								authority: "verify",
+								task: "v2-verify-ephemeral",
+							},
+						],
+					},
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(verifyRes.isError ?? false, false, JSON.stringify(verifyRes.structuredContent));
+				const vSc = verifyRes.structuredContent as {
+					ok: boolean;
+					runs: Array<{ name: string; status: string; report?: { summary?: string } }>;
+				};
+				assert.equal(vSc.ok, true);
+				assert.equal(vSc.runs[0]?.report?.summary, "verify-ok-with-contract");
+				await assert.rejects(lstat(path.join(projectDir, "ephemeral-scratch.txt")), { code: "ENOENT" });
+
+				// 3) authority: "artifact" with scalar outputs string
+				const artRes = await heraldTool.execute(
+					"a-1",
+					{
+						tasks: [
+							{
+								name: "art-scalar",
+								authority: "artifact",
+								outputs: "docs/summary.md",
+								task: "v2-artifact-scalar",
+							},
+						],
+					},
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(artRes.isError ?? false, false, JSON.stringify(artRes.structuredContent));
+				const aSc = artRes.structuredContent as {
+					ok: boolean;
+					runs: Array<{ report?: { summary?: string } }>;
+				};
+				assert.equal(aSc.ok, true);
+				assert.equal(aSc.runs[0]?.report?.summary, "artifact-ok-with-contract");
+				assert.equal(
+					await readFile(path.join(projectDir, "docs/summary.md"), "utf8"),
+					"# V2 Artifact\nContract verified.\n",
+				);
+
+				// 4) 2-writer worktree -> herald_space combine -> deliver
+				const writersRes = await heraldTool.execute(
+					"w-1",
+					{
+						tasks: [
+							{ name: "wa", group: "v2-e2e", authority: "write", space: "worktree", task: "v2-write-a" },
+							{ name: "wb", group: "v2-e2e", authority: "write", space: "worktree", task: "v2-write-b" },
+						],
+					},
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(writersRes.isError ?? false, false, JSON.stringify(writersRes.structuredContent));
+				const wSc = writersRes.structuredContent as {
+					ok: boolean;
+					runs: Array<{ name: string; snapId?: string }>;
+				};
+				assert.equal(wSc.ok, true);
+				const snapA = wSc.runs.find((r) => r.name === "wa")?.snapId;
+				const snapB = wSc.runs.find((r) => r.name === "wb")?.snapId;
+				assert.ok(snapA && SNAP_REF.test(snapA), `expected snapA, got ${snapA}`);
+				assert.ok(snapB && SNAP_REF.test(snapB), `expected snapB, got ${snapB}`);
+				// Main still untouched before delivery
+				assert.equal(await readFile(path.join(projectDir, "a.txt"), "utf8"), "base-a\n");
+				assert.equal(await readFile(path.join(projectDir, "b.txt"), "utf8"), "base-b\n");
+
+				const combRes = await spaceTool.execute(
+					"s-comb",
+					{ action: "combine", target: [snapA, snapB], group: "v2-e2e" },
+					undefined,
+					undefined,
+					ctx,
+				);
+				const cSc = combRes.structuredContent as { ok: boolean; snapId?: string };
+				assert.equal(cSc.ok, true, JSON.stringify(cSc));
+				assert.ok(cSc.snapId && SNAP_REF.test(cSc.snapId));
+
+				const delRes = await spaceTool.execute(
+					"s-del",
+					{ action: "deliver", target: cSc.snapId },
+					undefined,
+					undefined,
+					ctx,
+				);
+				const dSc = delRes.structuredContent as { ok: boolean; delivered?: boolean; opId?: string };
+				assert.equal(dSc.ok, true, JSON.stringify(dSc));
+				assert.equal(dSc.delivered, true);
+				assert.ok(dSc.opId && DELIVER_OP_REF.test(dSc.opId));
+				assert.equal(await readFile(path.join(projectDir, "a.txt"), "utf8"), "v2-from-writer-a\n");
+				assert.equal(await readFile(path.join(projectDir, "b.txt"), "utf8"), "v2-from-writer-b\n");
+			} finally {
+				await emit("session_shutdown");
+			}
+		}),
+	90000,
 );

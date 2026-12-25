@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { AgentDefinition } from "./agent-catalog.ts";
@@ -224,39 +224,117 @@ export class QuotaCircuitBreaker {
 		return this.entries;
 	}
 
-	private writeDiskEntries(nextEntries: Map<string, QuotaCooldownEntry>): void {
-		const record: Record<string, QuotaCooldownEntry> = Object.create(null);
-		for (const key of [...nextEntries.keys()].sort()) {
-			const entry = nextEntries.get(key);
-			if (entry) record[key] = entry;
-		}
-		const payload: QuotaCooldownStore = { version: 1, entries: { ...record } };
-		const serialized = `${JSON.stringify(payload, null, 2)}\n`;
-
+	private withFileLock<T>(fn: () => T): T {
 		mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-		const tempPath = `${this.filePath}.${process.pid}.${++tempWriteSeq}.tmp`;
-		let renamed = false;
-		try {
-			writeFileSync(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
-			renameSync(tempPath, this.filePath);
-			renamed = true;
-		} finally {
-			if (!renamed) {
+		const lockPath = `${this.filePath}.lock`;
+		let acquired = false;
+		const deadline = Date.now() + 2_000;
+		const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+		while (!acquired) {
+			try {
+				const fd = openSync(lockPath, "wx", 0o600);
 				try {
-					unlinkSync(tempPath);
+					writeFileSync(fd, `${process.pid}\n`, "utf8");
+				} finally {
+					closeSync(fd);
+				}
+				acquired = true;
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException)?.code;
+				if (code !== "EEXIST") break;
+				try {
+					const st = statSync(lockPath);
+					if (Date.now() - st.mtimeMs > 5_000) {
+						unlinkSync(lockPath);
+						continue;
+					}
 				} catch {
-					// Ignore temp cleanup failure.
+					continue;
+				}
+				if (Date.now() >= deadline) break;
+				Atomics.wait(waitBuf, 0, 0, 10);
+			}
+		}
+		try {
+			return fn();
+		} finally {
+			if (acquired) {
+				try {
+					unlinkSync(lockPath);
+				} catch {
+					// Ignore lock cleanup failure.
 				}
 			}
 		}
+	}
 
-		this.entries = nextEntries;
-		try {
-			const info = statSync(this.filePath);
-			this.cachedStat = { ino: info.ino, mtimeMs: info.mtimeMs, size: info.size };
-		} catch {
-			this.cachedStat = undefined;
-		}
+	private writeDiskEntries(
+		nextEntries: Map<string, QuotaCooldownEntry>,
+		options?: { mergeLatest?: boolean; nowMs?: number },
+	): Map<string, QuotaCooldownEntry> {
+		return this.withFileLock(() => {
+			let finalEntries = nextEntries;
+			if (options?.mergeLatest) {
+				this.cachedStat = undefined;
+				const disk = this.readDiskEntries();
+				const combined = new Map<string, QuotaCooldownEntry>();
+				const nowMs = options.nowMs;
+				for (const [k, existing] of disk) {
+					if (nowMs !== undefined && existing.untilMs <= nowMs) continue;
+					combined.set(k, existing);
+				}
+				for (const [k, incoming] of nextEntries) {
+					if (nowMs !== undefined && incoming.untilMs <= nowMs) continue;
+					const prior = combined.get(k);
+					if (!prior || incoming.untilMs >= prior.untilMs) {
+						combined.set(k, {
+							...incoming,
+							untilMs: prior ? Math.max(prior.untilMs, incoming.untilMs) : incoming.untilMs,
+						});
+					} else {
+						combined.set(k, {
+							...prior,
+							untilMs: Math.max(prior.untilMs, incoming.untilMs),
+						});
+					}
+				}
+				finalEntries = combined;
+			}
+
+			const record: Record<string, QuotaCooldownEntry> = Object.create(null);
+			for (const key of [...finalEntries.keys()].sort()) {
+				const entry = finalEntries.get(key);
+				if (entry) record[key] = entry;
+			}
+			const payload: QuotaCooldownStore = { version: 1, entries: { ...record } };
+			const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+
+			mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+			const tempPath = `${this.filePath}.${process.pid}.${++tempWriteSeq}.tmp`;
+			let renamed = false;
+			try {
+				writeFileSync(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
+				renameSync(tempPath, this.filePath);
+				renamed = true;
+			} finally {
+				if (!renamed) {
+					try {
+						unlinkSync(tempPath);
+					} catch {
+						// Ignore temp cleanup failure.
+					}
+				}
+			}
+
+			this.entries = finalEntries;
+			try {
+				const info = statSync(this.filePath);
+				this.cachedStat = { ino: info.ino, mtimeMs: info.mtimeMs, size: info.size };
+			} catch {
+				this.cachedStat = undefined;
+			}
+			return finalEntries;
+		});
 	}
 
 	recordQuotaFailure(provider: string, model: string, message?: string, nowMs = Date.now()): QuotaCooldownEntry {
@@ -264,24 +342,17 @@ export class QuotaCircuitBreaker {
 		const untilMs = nowMs + ttlMs;
 		const key = modelKey(provider, model);
 
-		// Force reload to merge with any concurrent process updates.
-		this.cachedStat = undefined;
-		const merged = new Map(this.readDiskEntries());
-		for (const [k, existing] of merged) {
-			if (existing.untilMs <= nowMs) merged.delete(k);
-		}
-
-		const prior = merged.get(key);
+		const incoming = new Map<string, QuotaCooldownEntry>();
 		const entry: QuotaCooldownEntry = {
 			provider,
 			model,
-			untilMs: prior ? Math.max(prior.untilMs, untilMs) : untilMs,
+			untilMs,
 			recordedAtMs: nowMs,
 			...(message !== undefined && message.trim().length > 0 ? { reason: message.trim() } : {}),
 		};
-		merged.set(key, entry);
-		this.writeDiskEntries(merged);
-		return entry;
+		incoming.set(key, entry);
+		const written = this.writeDiskEntries(incoming, { mergeLatest: true, nowMs });
+		return written.get(key) ?? entry;
 	}
 
 	getCooldown(provider: string, model: string, nowMs = Date.now()): QuotaCooldownEntry | undefined {

@@ -731,11 +731,11 @@ export function registerChildReporter(
 				toolName === HANDBACK_ARTIFACT_TOOL_NAME &&
 				typeof input === "object" &&
 				input !== null &&
-				(input as { mode?: unknown }).mode === "copy"
+				((input as { mode?: unknown }).mode === "copy" || (input as { sourcePath?: unknown }).sourcePath !== undefined)
 			) {
 				return {
 					block: true as const,
-					reason: `herald_artifact copy mode is blocked under authority "read" (only private text scratchpads are permitted).`,
+					reason: `herald_artifact copy/sourcePath is blocked under authority "read" (only private text scratchpads are permitted).`,
 				};
 			}
 			return undefined;
@@ -853,6 +853,11 @@ export function registerChildReporter(
 					{ additionalProperties: false },
 				),
 				async execute(_id, params, _signal, _onUpdate, toolCtx) {
+					if (authority === "read" && (params.mode === "copy" || params.sourcePath !== undefined)) {
+						throw new Error(
+							'herald_artifact copy/sourcePath is blocked under authority "read" (only private text scratchpads are permitted).',
+						);
+					}
 					const currentCtx = toolCtx ?? activeCtx;
 					const record = await stageChildArtifact({
 						stagedDir,

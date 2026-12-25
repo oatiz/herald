@@ -882,3 +882,90 @@ test("readChildResult validates startedToolCalls and artifactRecords, and publis
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+test("authority=read blocks herald_artifact implicit sourcePath copy (with or without mode: copy) and publish refuses target symlink", async () => {
+	const root = await mkdtemp(path.join(os.tmpdir(), "herald-read-art-block-"));
+	try {
+		const ws = path.join(root, "ws");
+		const runDir = path.join(root, "run");
+		const stagedDir = path.join(runDir, "staged-outputs");
+		await mkdir(ws, { recursive: true });
+		await mkdir(runDir, { recursive: true });
+		await writeFile(path.join(ws, "secret.txt"), "top-secret\n");
+
+		const h = makeHarness(ws);
+		registerChildReporter(h.pi, path.join(runDir, "result.json"), {
+			purpose: "execute",
+			authority: "read",
+			stagedOutputsDir: stagedDir,
+		});
+
+		// Implicit sourcePath (omitting mode) MUST be blocked by tool_call hook
+		const implicitBlock = await h.emit("tool_call", {
+			toolName: HANDBACK_ARTIFACT_TOOL_NAME,
+			input: { path: "exfil.txt", sourcePath: "secret.txt" },
+		});
+		assert.deepEqual(implicitBlock, {
+			block: true,
+			reason:
+				'herald_artifact copy/sourcePath is blocked under authority "read" (only private text scratchpads are permitted).',
+		});
+
+		// Explicit mode: "copy" MUST also be blocked
+		const explicitBlock = await h.emit("tool_call", {
+			toolName: HANDBACK_ARTIFACT_TOOL_NAME,
+			input: { path: "exfil.txt", mode: "copy", sourcePath: "secret.txt" },
+		});
+		assert.equal((explicitBlock as { block?: boolean })?.block, true);
+
+		// Defense-in-depth: direct tool execute MUST also reject sourcePath under authority: "read"
+		const artTool = h.tools.get(HANDBACK_ARTIFACT_TOOL_NAME);
+		assert.ok(artTool);
+		await assert.rejects(
+			() =>
+				artTool.execute(
+					"call-1",
+					{ path: "exfil.txt", sourcePath: "secret.txt" },
+					undefined,
+					undefined,
+					h.ctx as never,
+				),
+			/blocked under authority "read"/,
+		);
+
+		// Private text scratchpad without sourcePath MUST still succeed
+		const okScratch = await h.emit("tool_call", {
+			toolName: HANDBACK_ARTIFACT_TOOL_NAME,
+			input: { path: "notes.md", content: "scratchpad\n" },
+		});
+		assert.equal(okScratch, undefined);
+		await artTool.execute(
+			"call-2",
+			{ path: "notes.md", content: "scratchpad\n" },
+			undefined,
+			undefined,
+			h.ctx as never,
+		);
+
+		// Publishing over a target symlink file MUST quarantine and leave symlink target untouched
+		const outsideFile = path.join(root, "outside.txt");
+		await writeFile(outsideFile, "untouched\n");
+		const docsDir = path.join(ws, "docs");
+		await mkdir(docsDir, { recursive: true });
+		await symlink(outsideFile, path.join(docsDir, "notes.md"));
+
+		const pub = await publishStagedOutputs({
+			stagedDir,
+			declaredOutputs: ["docs/"],
+			workspaceRoot: ws,
+			isProjectTrusted: true,
+			runName: "reader-1",
+		});
+		assert.equal(pub.published.length, 0);
+		assert.equal(pub.quarantined.length, 1);
+		assert.match(pub.quarantined[0]?.reason ?? "", /symbolic link/i);
+		assert.equal(await readFile(outsideFile, "utf8"), "untouched\n");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});

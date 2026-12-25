@@ -560,9 +560,11 @@ const heraldSpaceOutputSchema = Type.Object(
 		conflicts: optional(Type.Array(Type.String())),
 		delivered: optional(Type.Boolean()),
 		staged: optional(Type.Unknown()),
+		checksPassed: optional(Type.Boolean()),
 		checks: optional(Type.Unknown()),
 		status: optional(Type.Unknown()),
 		diff: optional(Type.String()),
+		destDir: optional(Type.String()),
 		message: optional(Type.String()),
 		error: optional(Type.String()),
 	},
@@ -598,12 +600,20 @@ function buildTaskSchema(agentDescriptions: string, resumeRule: string, modelPre
 			),
 		),
 		outputs: optional(
-			Type.Array(nonBlankString, {
-				minItems: 1,
-				maxItems: 32,
-				uniqueItems: true,
-				description: "Declared output file/dir paths published atomically from staged-outputs on completion.",
-			}),
+			Type.Union(
+				[
+					nonBlankString,
+					Type.Array(nonBlankString, {
+						minItems: 1,
+						maxItems: 32,
+						uniqueItems: true,
+					}),
+				],
+				{
+					description:
+						"Declared output file/dir path (string or string[]) published atomically from staged-outputs on completion.",
+				},
+			),
 		),
 		space: optional(
 			Type.Union([
@@ -664,6 +674,14 @@ function buildTaskSchema(agentDescriptions: string, resumeRule: string, modelPre
 		context: optional(contextSchema),
 		cwd: optional(stringSchema("Working directory")),
 		scope: optional(scopeSchema),
+		scopePaths: optional(
+			Type.Array(nonBlankString, {
+				minItems: 1,
+				maxItems: 64,
+				uniqueItems: true,
+				description: "Allowed cwd-relative paths for this task (shorthand for scope.paths).",
+			}),
+		),
 		workspace: optional(Type.Unsafe<WorkspaceMode>(StringEnum(WORKSPACE_MODES))),
 		purpose: optional(Type.Unsafe<TaskPurpose>(StringEnum(TASK_PURPOSES))),
 		candidates: optional(Type.Array(seatSchema, { minItems: 2, maxItems: 6 })),
@@ -1007,8 +1025,22 @@ export async function registerParent(
 				}
 
 				if (action === "wait") {
-					if (!params.target) return fail("Specify target for action: wait.");
-					const jobs = manager.resolveTargets(params.target);
+					let jobs: Job[];
+					if (params.target) {
+						jobs = manager.resolveTargets(params.target);
+					} else {
+						const allJobs = manager.jobs();
+						const activeJobs = allJobs.filter((j) => !j.ready);
+						if (activeJobs.length > 0) {
+							jobs = activeJobs;
+						} else {
+							const unconsumed = allJobs.filter((j) => j.ready && j.background && !j.consumed);
+							jobs = unconsumed.length > 0 ? unconsumed : allJobs;
+						}
+						if (jobs.length === 0) {
+							return fail("No active or visible Herald jobs on this branch to wait on.");
+						}
+					}
 					const mode = params.until ?? "all";
 					const waitKey = `${mode}:${jobs
 						.map((j) => j.id)
@@ -1319,7 +1351,6 @@ export async function registerParent(
 			discardSiblings: optional(Type.Boolean()),
 			side: optional(StringEnum(["base", "result"] as const)),
 			acceptCurrent: optional(Type.Boolean()),
-			destDir: optional(nonBlankString),
 			group: optional(workIdSchema),
 		}),
 		outputSchema: heraldSpaceOutputSchema,
@@ -1448,9 +1479,10 @@ export async function registerParent(
 					return {
 						content: [{ type: "text", text }],
 						structuredContent: asJsonValue({
-							ok: true,
+							ok: res.checksPassed !== false,
 							action,
 							snapId: res.snapId,
+							...(res.checksPassed !== undefined ? { checksPassed: res.checksPassed } : {}),
 							checks: res.checkReceipt,
 							message: text,
 						}),
@@ -1537,18 +1569,22 @@ export async function registerParent(
 				if (action === "export") {
 					const single = typeof params.target === "string" ? params.target : params.target[0];
 					if (!single) return fail("Specify target for export.");
-					if (!params.destDir) return fail("Specify destDir for export.");
 					const side: "base" | "result" = params.side === "base" ? "base" : "result";
 					const res = await manager.spaceExport({
 						target: single,
-						destDir: params.destDir,
 						side,
 						signal,
 					});
 					const text = `Exported ${res.snapId} (${res.side}) to ${res.destDir}.`;
 					return {
 						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({ ok: true, action, snapId: res.snapId, message: text }),
+						structuredContent: asJsonValue({
+							ok: true,
+							action,
+							snapId: res.snapId,
+							destDir: res.destDir,
+							message: text,
+						}),
 						details: undefined,
 					};
 				}
@@ -1835,6 +1871,11 @@ export async function registerParent(
 						});
 						if (!combined.ok) {
 							ctx.ui.notify(`Stage conflicts:\n${combined.conflicts.join("\n")}`, "warning");
+						} else if (combined.checksPassed === false || combined.checkReceipt?.passed === false) {
+							ctx.ui.notify(
+								`Cannot stage ${combined.snapId} for group ${groupId}: isolated checks failed${combined.checkReceipt?.diagnostic ? ` (${combined.checkReceipt.diagnostic})` : ""}.`,
+								"error",
+							);
 						} else {
 							await manager.spaceStage(combined.snapId, groupId);
 							ctx.ui.notify(`Staged ${combined.snapId} for group ${groupId}.`, "info");

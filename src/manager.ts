@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { copyFile, cp, lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -17,7 +17,6 @@ import {
 	toRunReceiptV2,
 } from "./admission.ts";
 import { type AgentCatalog, type AgentDefinition, loadAgentCatalog } from "./agent-catalog.ts";
-import { OutputFileClaims } from "./artifacts.ts";
 import {
 	type HeraldConfig,
 	loadHeraldConfig,
@@ -54,6 +53,8 @@ import {
 	mountCheckoutExtras,
 	reconstructCheckoutFromSnap,
 	runCheckoutSetup,
+	runGitBuffer,
+	sourceRevision,
 } from "./snap-store.ts";
 import {
 	type CheckSnapResult,
@@ -108,6 +109,7 @@ import {
 	type TargetRef,
 	validWork,
 	type WorkspaceMode,
+	type WorkspaceReport,
 } from "./types.ts";
 import {
 	type CheckExecutor,
@@ -126,7 +128,9 @@ import {
 	prepareAgentWorkspace,
 	readAgentWorkspaceDiff,
 	readWorkspaceRecord,
+	saveWorkspaceRecord,
 	settleAgentWorkspace,
+	type WorkspaceMemberRecord,
 } from "./worktree.ts";
 
 export const HERALD_BRANCH_MODELS_ENTRY = "herald:branch-models";
@@ -238,7 +242,6 @@ export class HeraldManager {
 	private readonly visibleByName = new Map<string, Job>();
 
 	private readonly queue: RunQueue;
-	private readonly claims = new OutputFileClaims();
 	private readonly groupGoals = new GroupGoalStore();
 	private readonly contracts = new BranchContractStore();
 	private readonly breaker: QuotaCircuitBreaker;
@@ -308,6 +311,8 @@ export class HeraldManager {
 			sessionDir: this.baseDir,
 			worktreeConfig: this.config.worktree,
 			parentSessionId: parentId,
+			isHandoffActive: async (runId) => !(await handoffExited(path.join(this.baseDir, "runs", runId))),
+			isExitConfirmed: async (runId) => exited(path.join(this.baseDir, "runs", runId), { unconfirmed: true }),
 		});
 
 		const spacePort = this.createSpacePort();
@@ -327,7 +332,6 @@ export class HeraldManager {
 			spacePort,
 			queue: this.queue,
 			execute: this.execute,
-			claims: this.claims,
 			groupGoals: this.groupGoals,
 			contracts: this.contracts,
 			appender: { appendEntry: (type, data) => this.pi.appendEntry(type, data) },
@@ -385,8 +389,11 @@ export class HeraldManager {
 				};
 			},
 
-			reconstructFromSnap: async ({ snapId, agentDir, originCwd, signal }) => {
+			reconstructFromSnap: async ({ snapId, agentId, agentDir, originCwd, signal }) => {
 				const checkoutDir = path.join(agentDir, "workspace");
+				if (await readWorkspaceRecord(agentDir).catch(() => undefined)) {
+					await discardAgentWorkspace(agentDir, { signal }).catch(() => {});
+				}
 				const reconstructed = await reconstructCheckoutFromSnap({
 					sessionDir: this.baseDir,
 					snapId,
@@ -394,22 +401,56 @@ export class HeraldManager {
 					worktreeConfig: this.config.worktree,
 					signal,
 				});
+				const members: WorkspaceMemberRecord[] = reconstructed.members
+					.filter((m) => m.worktreeLinked && m.baseCommitId)
+					.map((m, idx) => ({
+						relPath: m.relRoot,
+						slug: m.relRoot === "." ? "root" : `m-${idx}`,
+						originRepoRoot: m.originRepoRoot,
+						backend: "git",
+						wsRepoPath: m.checkoutRepoPath,
+						baseCommitId: m.baseCommitId ?? "",
+					}));
+				await saveWorkspaceRecord(agentDir, {
+					version: 1,
+					agentId,
+					kind: members.length > 1 ? "multi-repo" : "single-repo",
+					originRoot: reconstructed.originRoot,
+					subpath: "",
+					wsRoot: checkoutDir,
+					workerCwd: reconstructed.checkoutDir,
+					state: "active",
+					symlinkedPaths: reconstructed.symlinkedPaths,
+					looseFiles: [],
+					members,
+				});
 				return {
 					agentDir,
 					wsRoot: checkoutDir,
 					workerCwd: reconstructed.checkoutDir,
-					originRoot: originCwd,
+					originRoot: reconstructed.originRoot || originCwd,
 					reconstructedCheckout: true,
 					parentSnapId: snapId,
 				};
 			},
 
-			prepareFromGitRef: async ({ gitRef, agentDir, originCwd, signal }) => {
+			prepareFromGitRef: async ({ gitRef, agentId, agentDir, originCwd, signal }) => {
 				const destDir = path.join(agentDir, "workspace");
 				await mkdir(path.dirname(destDir), { recursive: true, mode: 0o700 });
 				const realOrigin = await realpath(originCwd).catch(() => originCwd);
+				if (await readWorkspaceRecord(agentDir).catch(() => undefined)) {
+					await discardAgentWorkspace(agentDir, { signal }).catch(() => {});
+				}
+				if (existsSync(destDir)) {
+					await runGitBuffer(["worktree", "remove", "--force", destDir], { cwd: realOrigin, signal }).catch(() => {});
+					await rm(destDir, { recursive: true, force: true }).catch(() => {});
+					await runGitBuffer(["worktree", "prune"], { cwd: realOrigin, signal }).catch(() => {});
+				}
+				const baseCommitId = (
+					await execGit(["rev-parse", "--verify", `${gitRef}^{commit}`], { cwd: realOrigin, signal })
+				).trim();
 				await execGit(["worktree", "add", "--detach", destDir, gitRef], { cwd: realOrigin, signal });
-				await mountCheckoutExtras({
+				const symlinkedPaths = await mountCheckoutExtras({
 					originRepoRoot: realOrigin,
 					checkoutRepoPath: destDir,
 					worktreeConfig: this.config.worktree,
@@ -418,6 +459,28 @@ export class HeraldManager {
 				if (this.config.worktree?.setup) {
 					await runCheckoutSetup(destDir, this.config.worktree, signal);
 				}
+				await saveWorkspaceRecord(agentDir, {
+					version: 1,
+					agentId,
+					kind: "single-repo",
+					originRoot: realOrigin,
+					subpath: "",
+					wsRoot: destDir,
+					workerCwd: destDir,
+					state: "active",
+					symlinkedPaths,
+					looseFiles: [],
+					members: [
+						{
+							relPath: ".",
+							slug: "root",
+							originRepoRoot: realOrigin,
+							backend: "git",
+							wsRepoPath: destDir,
+							baseCommitId,
+						},
+					],
+				});
 				return {
 					agentDir,
 					wsRoot: destDir,
@@ -457,7 +520,8 @@ export class HeraldManager {
 					await exportSnap(options?.sessionDir ?? this.baseDir, snapId, mountDir, "result", {
 						signal: options?.signal,
 					});
-					mounts.push({ snapId, mountDir, label: `snap-${i + 1}` });
+					const revision = await sourceRevision(mountDir).catch(() => undefined);
+					mounts.push({ snapId, mountDir, label: `snap-${i + 1}`, ...(revision ? { revision } : {}) });
 				}
 				return mounts;
 			},
@@ -474,7 +538,7 @@ export class HeraldManager {
 				signal,
 			}) => {
 				const wsRecord = await readWorkspaceRecord(agentDir).catch(() => undefined);
-				if (wsRecord && wsRecord.state === "active" && existsSync(wsRecord.wsRoot)) {
+				if (wsRecord && wsRecord.state === "active" && wsRecord.members.length > 0 && existsSync(wsRecord.wsRoot)) {
 					await settleAgentWorkspace(agentDir, path.join(this.baseDir, "runs", runId), { runId });
 					return captureSnapFromWorkspace({
 						sessionDir: this.baseDir,
@@ -874,14 +938,57 @@ export class HeraldManager {
 
 		// Resolve group inheritance from SnapId `from` targets and enforce grant budgets
 		const originForGrant = realpathSync(ctx.cwd);
+		if (this.detachedMode) {
+			const active = this.activeGrant(originForGrant, this.detachedMode.workId);
+			if (!active) {
+				throw new Error(`No active grant for detached work ${this.detachedMode.workId}.`);
+			}
+			if (active.maxUsd !== undefined && this.knownWorkUsd(this.detachedMode.workId) >= active.maxUsd) {
+				throw new Error(`Detached grant USD allowance exhausted for work ${this.detachedMode.workId}.`);
+			}
+		}
 		for (const req of normalized) {
-			if (!req.group && !req.workId && req.from && isSnapId(req.from)) {
-				const snap = await this.spaceService.snapStore.read(req.from).catch(() => undefined);
+			const reqSpaceFrom =
+				isPlainRecord(req.space) && "from" in req.space && typeof req.space.from === "string"
+					? req.space.from
+					: undefined;
+			const reqSpaceGitRef =
+				isPlainRecord(req.space) && "gitRef" in req.space && typeof req.space.gitRef === "string"
+					? req.space.gitRef
+					: undefined;
+			const reqReviewTarget =
+				isPlainRecord(req.review) && typeof req.review.target === "string" ? req.review.target : undefined;
+			const effectiveFrom = req.from ?? reqSpaceFrom ?? reqReviewTarget;
+
+			if (this.detachedMode) {
+				const explicitGroup = req.group ?? req.workId;
+				if (explicitGroup !== undefined && explicitGroup !== this.detachedMode.workId) {
+					throw new Error(`Detached mode requires group "${this.detachedMode.workId}" (received "${explicitGroup}").`);
+				}
+				req.group = this.detachedMode.workId;
+				const isReadOrNonWrite =
+					req.authority === "read" ||
+					req.authority === "artifact" ||
+					req.authority === "verify" ||
+					Boolean(req.review || req.purpose === "review") ||
+					(req.authority === undefined && Boolean(req.outputs?.length));
+				const hasIsolatedWriteSpace =
+					req.space === "worktree" ||
+					Boolean(effectiveFrom) ||
+					Boolean(req.gitRef ?? reqSpaceGitRef) ||
+					req.topology?.kind === "race";
+				if (!isReadOrNonWrite && !hasIsolatedWriteSpace) {
+					throw new Error(
+						'Detached mode forbids authority: "write" with space: "shared". Use an isolated worktree, from, or gitRef.',
+					);
+				}
+			} else if (!req.group && !req.workId && effectiveFrom && isSnapId(effectiveFrom)) {
+				const snap = await this.spaceService.snapStore.read(effectiveFrom).catch(() => undefined);
 				if (snap?.group) req.group = snap.group;
 			}
 			const workId = req.group ?? req.workId;
 			if (!workId) continue;
-			if (req.from || req.review || req.purpose === "review") {
+			if (effectiveFrom || req.review || req.purpose === "review") {
 				const isReview = Boolean(req.review || req.purpose === "review" || req.authority === "read");
 				if (this.detachedMode) {
 					const ok = this.consumeBaseLaunchGrant(originForGrant, workId, isReview, req.checks ?? []);
@@ -890,7 +997,7 @@ export class HeraldManager {
 							`Detached grant allowance exhausted for ${isReview ? "reviews" : "repairs"} on work ${workId}.`,
 						);
 					}
-				} else if (req.from && isSnapId(req.from)) {
+				} else if (effectiveFrom && isSnapId(effectiveFrom)) {
 					const active = this.activeGrant(originForGrant, workId);
 					if (active) {
 						const ok = this.consumeBaseLaunchGrant(originForGrant, workId, isReview, req.checks ?? []);
@@ -954,6 +1061,7 @@ export class HeraldManager {
 				background,
 				isProjectTrusted: ctx.isProjectTrusted(),
 				isPlanning: this.guard.planning,
+				...(this.detachedMode ? { detachedGroup: this.detachedMode.workId } : {}),
 				signal,
 			});
 		});
@@ -1218,6 +1326,7 @@ export class HeraldManager {
 
 	async diff(job: Job, paths?: string[]): Promise<string> {
 		await this.assertLatestWorktreeRun(job, { allowLiveDiff: true });
+		await this.ensureHandoffSnapSettled(job);
 		const snapId = job.entry.snapId ?? job.entry.details?.snapId;
 		if (snapId && isSnapId(snapId)) {
 			const result = await this.spaceService.diff({
@@ -1237,6 +1346,7 @@ export class HeraldManager {
 		options?: { env?: NodeJS.ProcessEnv; exec?: EmacsExecRunner },
 	): Promise<{ opened: boolean; summary: string }> {
 		await this.assertLatestWorktreeRun(job, { allowLiveDiff: true });
+		await this.ensureHandoffSnapSettled(job);
 		const label = job.entry.name ?? job.id;
 		const snapId = job.entry.snapId ?? job.entry.details?.snapId;
 		if (snapId && isSnapId(snapId)) {
@@ -1284,6 +1394,8 @@ export class HeraldManager {
 		for (const other of this.visibleByAgentId.values()) {
 			if (other.entry.agentId === agentId || other.entry.candidateGroupId !== candidateGroupId) continue;
 			if (!other.ready) continue;
+			if (other.entry.failureKind === "exit-unconfirmed") continue;
+			if (other.entry.agentId && this.spaceService.snapStore.hotCache.isPinned(other.entry.agentId)) continue;
 			const otherState = other.entry.details?.worktree?.state;
 			const hasSnap = Boolean(other.entry.snapId ?? other.entry.details?.snapId);
 			if (otherState === "ready" || (hasSnap && otherState !== "applied" && otherState !== "discarded")) {
@@ -1293,6 +1405,87 @@ export class HeraldManager {
 		return siblings;
 	}
 
+	private async ensureHandoffSnapSettled(job: Job, signal?: AbortSignal): Promise<SnapId | undefined> {
+		const existingSnap = job.entry.snapId ?? job.entry.details?.snapId;
+		if (existingSnap && isSnapId(existingSnap)) return existingSnap;
+		if (!job.entry.handoff || !job.entry.agentId) return undefined;
+		const agentId = job.entry.agentId;
+		if (!(await handoffExited(job.dir))) {
+			throw new Error(`Handoff terminal is still active for ${job.entry.name ?? job.id}; wait for terminal exit.`);
+		}
+		const agentDir = path.join(this.baseDir, "agents", agentId);
+		const wsRecord = await readWorkspaceRecord(agentDir).catch(() => undefined);
+		const wsDir = wsRecord?.wsRoot ?? path.join(agentDir, "workspace");
+		if (!wsRecord && !existsSync(wsDir)) return undefined;
+
+		const spacePort = this.createSpacePort();
+		const manifest = await spacePort.captureSettledSnap({
+			sessionDir: this.baseDir,
+			agentId,
+			agentDir,
+			runId: job.id,
+			parentSessionId: this.guard.parentId,
+			originRoot: wsRecord?.originRoot ?? job.entry.originCwd ?? this.guard.ctx.cwd,
+			...(job.entry.workId ? { group: job.entry.workId } : {}),
+			signal,
+		});
+
+		const changedFiles = manifest.members.flatMap((m) => m.changedFiles);
+		const additions = manifest.members.reduce((sum, m) => sum + m.additions, 0);
+		const deletions = manifest.members.reduce((sum, m) => sum + m.deletions, 0);
+		const wtReport: WorkspaceReport = {
+			kind: manifest.members.length > 1 ? "multi-repo" : "single-repo",
+			backend: manifest.members.some((m) => m.vcs === "jj" || m.vcs === "colocated-jj") ? "jj" : "git",
+			state: manifest.empty ? "empty" : "ready",
+			path: wsDir,
+			changedFiles,
+			additions,
+			deletions,
+		};
+
+		job.entry = {
+			...job.entry,
+			snapId: manifest.snapId,
+			...(job.entry.details
+				? {
+						details: {
+							...job.entry.details,
+							snapId: manifest.snapId,
+							worktree: wtReport,
+						},
+					}
+				: {}),
+		};
+		await writeJsonAtomic(path.join(job.dir, "state.json"), job.entry);
+		await this.spaceService.snapStore.hotCache.settleAndRegister(
+			{
+				agentId,
+				agentDir,
+				sessionDir: this.baseDir,
+				snapId: manifest.snapId,
+				outliveParent: false,
+				unconfirmed: false,
+				captureFailed: false,
+			},
+			{ signal },
+		);
+		this.onChange();
+		return manifest.snapId;
+	}
+
+	private async maybeSettleHandoffTarget(target: TargetRef, signal?: AbortSignal): Promise<void> {
+		if (isSnapId(target)) return;
+		let job: Job | undefined;
+		try {
+			job = this.lookup(target);
+		} catch {
+			return;
+		}
+		if (job?.entry.handoff && !(job.entry.snapId ?? job.entry.details?.snapId)) {
+			await this.ensureHandoffSnapSettled(job, signal);
+		}
+	}
+
 	async spaceDiff(options: {
 		target: TargetRef;
 		paths?: readonly string[];
@@ -1300,6 +1493,7 @@ export class HeraldManager {
 		openInEmacs?: boolean;
 		signal?: AbortSignal;
 	}): Promise<SpaceDiffResult> {
+		await this.maybeSettleHandoffTarget(options.target, options.signal);
 		return this.spaceService.diff({
 			target: options.target,
 			entries: this.visibleJobs.map((j) => j.entry),
@@ -1420,6 +1614,7 @@ export class HeraldManager {
 		if (activeCtx.mode !== "tui" || !activeCtx.isProjectTrusted()) {
 			throw new Error("Delivering changes to Main requires the trusted project TUI.");
 		}
+		await this.maybeSettleHandoffTarget(options.target, options.signal);
 		const result = await this.spaceService.deliver({
 			target: options.target,
 			entries: this.visibleJobs.map((j) => j.entry),
@@ -1430,22 +1625,11 @@ export class HeraldManager {
 			discardSiblings: options.discardSiblings,
 			signal: options.signal,
 			confirm: async (plan) => {
-				const header = [
-					`Target: ${plan.snapId} (${plan.mode} mode)`,
-					`Files (${plan.updates.length}): +${plan.additions} -${plan.deletions}`,
-					...plan.updates.slice(0, 30).map((f) => `  ${f.status} ${f.displayPath}`),
-					...(plan.updates.length > 30 ? [`  … and ${plan.updates.length - 30} more`] : []),
-					...(plan.partialSelection
-						? ["Warning: partial path/hunk selection is not covered by full-tree checks/review."]
-						: []),
-					...(plan.fullDiffPath ? [`Full diff saved to: ${plan.fullDiffPath}`] : []),
-					"",
-					plan.summaryView,
-				].join("\n");
+				const body = plan.viewClipped ? plan.summaryView : plan.fullView;
 				return this.confirmWriteback(
 					activeCtx,
 					`Deliver ${plan.snapId} to Main?`,
-					header,
+					body,
 					options.signal ?? this.guard.verificationLifetime.signal,
 				);
 			},
@@ -1517,7 +1701,7 @@ export class HeraldManager {
 
 	async spaceExport(options: {
 		target: TargetRef;
-		destDir: string;
+		destDir?: string;
 		side?: "base" | "result";
 		signal?: AbortSignal;
 	}): Promise<{ snapId: SnapId; side: "base" | "result"; destDir: string; manifest: SnapManifestV1 }> {
@@ -1532,10 +1716,14 @@ export class HeraldManager {
 
 	async spaceDiscard(target: TargetRef, signal?: AbortSignal): Promise<SpaceDiscardResult> {
 		let agentDir: string | undefined;
+		let targetJob: Job | undefined;
 		try {
-			const job = this.lookup(target);
-			if (job.entry.agentId) agentDir = path.join(this.baseDir, "agents", job.entry.agentId);
+			targetJob = this.lookup(target);
+			if (targetJob.entry.agentId) agentDir = path.join(this.baseDir, "agents", targetJob.entry.agentId);
 		} catch {}
+		if (targetJob) {
+			await this.assertDiscardAllowed(targetJob);
+		}
 		const result = await this.spaceService.discard({
 			target,
 			entries: this.visibleJobs.map((j) => j.entry),
@@ -1574,6 +1762,12 @@ export class HeraldManager {
 			);
 		}
 		await this.assertLatestWorktreeRun(job);
+		if (job.entry.handoff) {
+			const settledSnapId = await this.ensureHandoffSnapSettled(job);
+			if (settledSnapId && job.entry.details?.worktree?.state === "empty") {
+				return `Workspace for ${job.entry.name ?? job.entry.agentId} has no changes to apply.`;
+			}
+		}
 		if (job.entry.agentId) {
 			const agentDir = path.join(this.baseDir, "agents", job.entry.agentId);
 			const wsRecord = await readWorkspaceRecord(agentDir).catch(() => undefined);
@@ -1627,8 +1821,26 @@ export class HeraldManager {
 		return text;
 	}
 
+	private async assertDiscardAllowed(job: Job): Promise<void> {
+		if (!job.ready) {
+			throw new Error(`Cannot discard workspace while ${job.entry.name ?? job.id} is still running.`);
+		}
+		if (job.entry.handoff && !(await handoffExited(job.dir))) {
+			throw new Error(
+				`Cannot discard active handoff workspace for ${job.entry.name ?? job.id}; wait for terminal exit.`,
+			);
+		}
+		if (job.entry.failureKind === "exit-unconfirmed" && !(await exited(job.dir, { unconfirmed: true }))) {
+			throw new Error(`Cannot discard workspace while worker exit is unconfirmed for ${job.entry.name ?? job.id}.`);
+		}
+		if (job.entry.agentId && this.spaceService.snapStore.hotCache.isPinned(job.entry.agentId)) {
+			throw new Error(`Cannot discard pinned workspace for ${job.entry.name ?? job.id}.`);
+		}
+	}
+
 	async discard(job: Job): Promise<string> {
-		await this.assertLatestWorktreeRun(job, { allowLiveDiff: true });
+		await this.assertDiscardAllowed(job);
+		await this.assertLatestWorktreeRun(job);
 		const target = job.entry.snapId ?? job.entry.details?.snapId ?? job.id;
 		const res = await this.spaceDiscard(target);
 		if (!res.discarded && job.entry.agentId) {
@@ -1651,6 +1863,10 @@ export class HeraldManager {
 		}
 		const names: string[] = [];
 		for (const sib of this.siblingReadyWorktrees(job)) {
+			if (!sib.ready) continue;
+			if (sib.entry.failureKind === "exit-unconfirmed") continue;
+			if (sib.entry.agentId && this.spaceService.snapStore.hotCache.isPinned(sib.entry.agentId)) continue;
+			if (sib.entry.handoff && !(await handoffExited(sib.dir))) continue;
 			if (sib.entry.agentId) {
 				const sibHead = await readJson<{ runId?: string }>(
 					path.join(this.baseDir, "agents", sib.entry.agentId, "session", "head.json"),

@@ -126,7 +126,7 @@ export interface TaskRequestV2 extends ModelRequest {
 	profile?: string;
 	authority?: TaskAuthority;
 	outputs?: string | readonly string[];
-	space?: "shared" | "ephemeral" | "worktree";
+	space?: "shared" | "ephemeral" | "worktree" | { from: TargetRef } | { gitRef: string } | { snaps: readonly SnapId[] };
 	from?: TargetRef;
 	gitRef?: string;
 	snaps?: readonly SnapId[];
@@ -191,6 +191,7 @@ export interface ParseTaskSpecOptions {
 	activeContractHash?: string;
 	groupTopology?: GroupTopologyKind;
 	requireKnownAgent?: boolean;
+	detachedGroup?: string;
 }
 
 export interface ParsedTaskSpecV2 {
@@ -226,6 +227,7 @@ export interface ExpandTopologiesOptions {
 	breaker?: QuotaCircuitBreaker;
 	isProjectTrusted: boolean;
 	isPlanning?: boolean;
+	detachedGroup?: string;
 	nowMs?: number;
 }
 
@@ -301,6 +303,7 @@ export interface MountedSnapInfo {
 	snapId: SnapId;
 	mountDir: string;
 	label?: string;
+	revision?: string;
 }
 
 export interface HotWorktreeCachePort {
@@ -417,6 +420,7 @@ export interface AdmissionPlanV2 {
 	predecessors?: ReadonlySet<string>;
 	saveAgent?: () => Promise<void>;
 	priorSnapId?: SnapId;
+	claims: OutputFileClaims;
 }
 
 export interface AdmissionCoordinatorOptions {
@@ -455,6 +459,7 @@ export interface AdmitBatchOptions {
 	background?: boolean;
 	isProjectTrusted?: boolean;
 	isPlanning?: boolean;
+	detachedGroup?: string;
 	signal?: AbortSignal;
 	nowMs?: number;
 }
@@ -863,30 +868,81 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 	}
 
 	// Validate mutual exclusivity of space sources (from | gitRef | snaps)
+	let spaceString: "shared" | "ephemeral" | "worktree" | undefined;
+	let spaceFrom: TargetRef | undefined;
+	let spaceGitRef: string | undefined;
+	let spaceSnaps: readonly SnapId[] | undefined;
+	if (typeof request.space === "string") {
+		if (request.space !== "shared" && request.space !== "ephemeral" && request.space !== "worktree") {
+			throw new Error(
+				`Invalid space "${String(request.space)}". Expected "shared", "ephemeral", "worktree", or an object.`,
+			);
+		}
+		spaceString = request.space;
+	} else if (request.space !== undefined) {
+		if (!isPlainRecord(request.space)) {
+			throw new Error('space must be "shared", "ephemeral", "worktree", or { from | gitRef | snaps }.');
+		}
+		const spaceObj = request.space as Record<string, unknown>;
+		const spaceKeys = Object.keys(spaceObj).filter((k) => spaceObj[k] !== undefined);
+		if (spaceKeys.length !== 1) {
+			throw new Error("Object-valued space must specify exactly one of 'from', 'gitRef', or 'snaps'.");
+		}
+		const key = spaceKeys[0];
+		if (key === "from") {
+			spaceFrom = spaceObj.from as TargetRef;
+		} else if (key === "gitRef") {
+			spaceGitRef = spaceObj.gitRef as string;
+		} else if (key === "snaps") {
+			spaceSnaps = spaceObj.snaps as readonly SnapId[];
+		} else {
+			throw new Error(`Unknown space key "${String(key)}". Expected 'from', 'gitRef', or 'snaps'.`);
+		}
+	}
+
+	if (request.from !== undefined && spaceFrom !== undefined && request.from.trim() !== String(spaceFrom).trim()) {
+		throw new Error("Conflicting 'from' and 'space.from' values.");
+	}
+	if (
+		request.gitRef !== undefined &&
+		spaceGitRef !== undefined &&
+		request.gitRef.trim() !== String(spaceGitRef).trim()
+	) {
+		throw new Error("Conflicting 'gitRef' and 'space.gitRef' values.");
+	}
+	if (request.snaps !== undefined && spaceSnaps !== undefined) {
+		throw new Error("Specify either 'snaps' or 'space.snaps', not both.");
+	}
+	const rawFrom = request.from ?? spaceFrom;
+	const rawGitRef = request.gitRef ?? spaceGitRef;
+	const rawSnaps = request.snaps ?? spaceSnaps;
+
+	if (history.kind === "resume" && (rawFrom !== undefined || rawGitRef !== undefined || rawSnaps !== undefined)) {
+		throw new Error("Cannot specify 'from', 'gitRef', or 'snaps' on resume.");
+	}
+
 	const sourceCount =
-		(request.from !== undefined ? 1 : 0) +
-		(request.gitRef !== undefined ? 1 : 0) +
-		(request.snaps !== undefined ? 1 : 0);
+		(rawFrom !== undefined ? 1 : 0) + (rawGitRef !== undefined ? 1 : 0) + (rawSnaps !== undefined ? 1 : 0);
 	if (sourceCount > 1) {
 		throw new Error("Specify at most one of 'from', 'gitRef', or 'snaps'.");
 	}
 	const validatedFrom =
-		request.from !== undefined
+		rawFrom !== undefined
 			? (() => {
-					if (!isNonBlankString(request.from)) throw new Error("from must be a non-empty target reference.");
-					return request.from.trim();
+					if (!isNonBlankString(rawFrom)) throw new Error("from must be a non-empty target reference.");
+					return rawFrom.trim();
 				})()
 			: undefined;
-	const validatedGitRef = request.gitRef !== undefined ? validateGitRef(request.gitRef) : undefined;
+	const validatedGitRef = rawGitRef !== undefined ? validateGitRef(rawGitRef) : undefined;
 	const validatedSnaps =
-		request.snaps !== undefined
+		rawSnaps !== undefined
 			? (() => {
-					if (!Array.isArray(request.snaps) || request.snaps.length === 0) {
+					if (!Array.isArray(rawSnaps) || rawSnaps.length === 0) {
 						throw new Error("snaps must be a non-empty array of SnapIds.");
 					}
 					const unique: SnapId[] = [];
 					const seen = new Set<string>();
-					for (const item of request.snaps) {
+					for (const item of rawSnaps) {
 						if (!isSnapId(item)) {
 							throw new Error(`Invalid SnapId in snaps: "${String(item)}". Expected format s:<24-hex>.`);
 						}
@@ -916,28 +972,35 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 		if (validatedGitRef !== undefined) {
 			throw new Error('Authority "read" forbids gitRef. Use { from } or { snaps }, or authority: "verify".');
 		}
-		if (request.space === "worktree" || request.space === "ephemeral") {
-			throw new Error(`Authority "read" forbids space: "${request.space}". Use "shared", { from }, or { snaps }.`);
+		if (spaceString === "worktree" || spaceString === "ephemeral") {
+			throw new Error(`Authority "read" forbids space: "${spaceString}". Use "shared", { from }, or { snaps }.`);
 		}
-		if (request.space === "shared" && (validatedFrom !== undefined || validatedSnaps !== undefined)) {
-			throw new Error('Cannot combine space: "shared" with "from" or "snaps".');
+		if (
+			spaceString === "shared" &&
+			(validatedFrom !== undefined || validatedSnaps !== undefined || reviewSpec?.target !== undefined)
+		) {
+			throw new Error('Cannot combine space: "shared" with "from", "snaps", or "review.target".');
 		}
-		const space: "shared" | { from: TargetRef } | { snaps: readonly SnapId[] } = validatedSnaps
-			? { snaps: validatedSnaps }
-			: validatedFrom
-				? { from: validatedFrom }
-				: "shared";
 
 		if (reviewSpec?.target !== undefined && validatedFrom !== undefined && reviewSpec.target !== validatedFrom) {
 			throw new Error(`review.target ("${reviewSpec.target}") must match space source 'from' ("${validatedFrom}").`);
 		}
+		if (
+			reviewSpec?.target !== undefined &&
+			validatedSnaps !== undefined &&
+			(validatedSnaps.length !== 1 || validatedSnaps[0] !== reviewSpec.target)
+		) {
+			throw new Error(`review.target ("${reviewSpec.target}") conflicts with multi-snap space source 'snaps'.`);
+		}
+		const effectiveReviewFrom = validatedFrom ?? reviewSpec?.target;
+		const space: "shared" | { from: TargetRef } | { snaps: readonly SnapId[] } = validatedSnaps
+			? { snaps: validatedSnaps }
+			: effectiveReviewFrom
+				? { from: effectiveReviewFrom }
+				: "shared";
 		const effectiveReview = reviewSpec
 			? {
-					...(reviewSpec.target !== undefined
-						? { target: reviewSpec.target }
-						: validatedFrom !== undefined
-							? { target: validatedFrom }
-							: {}),
+					...(effectiveReviewFrom !== undefined ? { target: effectiveReviewFrom } : {}),
 				}
 			: undefined;
 
@@ -962,10 +1025,10 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 		if (validatedGitRef !== undefined) {
 			throw new Error('Authority "artifact" forbids gitRef. Use "shared", { from }, or { snaps }.');
 		}
-		if (request.space === "worktree" || request.space === "ephemeral") {
-			throw new Error(`Authority "artifact" forbids space: "${request.space}". Use "shared", { from }, or { snaps }.`);
+		if (spaceString === "worktree" || spaceString === "ephemeral") {
+			throw new Error(`Authority "artifact" forbids space: "${spaceString}". Use "shared", { from }, or { snaps }.`);
 		}
-		if (request.space === "shared" && (validatedFrom !== undefined || validatedSnaps !== undefined)) {
+		if (spaceString === "shared" && (validatedFrom !== undefined || validatedSnaps !== undefined)) {
 			throw new Error('Cannot combine space: "shared" with "from" or "snaps".');
 		}
 		const space: "shared" | { from: TargetRef } | { snaps: readonly SnapId[] } = validatedSnaps
@@ -983,9 +1046,9 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 		if (isReview) {
 			throw new Error('Authority "verify" cannot be combined with review. Use authority: "read" for reviews.');
 		}
-		if (request.space === "shared" || request.space === "worktree") {
+		if (spaceString === "shared" || spaceString === "worktree") {
 			throw new Error(
-				`Authority "verify" requires a disposable checkout and forbids space: "${request.space}". Use "ephemeral", { from }, or { gitRef }.`,
+				`Authority "verify" requires a disposable checkout and forbids space: "${spaceString}". Use "ephemeral", { from }, or { gitRef }.`,
 			);
 		}
 		if (validatedSnaps !== undefined) {
@@ -1025,11 +1088,11 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 		if (validatedSnaps !== undefined) {
 			throw new Error('Authority "write" forbids snaps. Use "shared", "worktree", { from }, or { gitRef }.');
 		}
-		if (request.space === "ephemeral") {
+		if (spaceString === "ephemeral") {
 			throw new Error('Authority "write" forbids space: "ephemeral". Use "worktree" or authority: "verify".');
 		}
 		const isRace = request.topology?.kind === "race" || options.groupTopology === "race";
-		if (request.space === "shared" && (validatedFrom !== undefined || validatedGitRef !== undefined || isRace)) {
+		if (spaceString === "shared" && (validatedFrom !== undefined || validatedGitRef !== undefined || isRace)) {
 			throw new Error(
 				'Cannot use space: "shared" with "from", "gitRef", or topology "race". Use an isolated worktree.',
 			);
@@ -1040,9 +1103,9 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 					? ("worktree" as const)
 					: ("shared" as const)
 				: undefined;
-		if (priorWriteSpace !== undefined && request.space !== undefined && request.space !== priorWriteSpace) {
+		if (priorWriteSpace !== undefined && spaceString !== undefined && spaceString !== priorWriteSpace) {
 			throw new Error(
-				`Cannot change workspace space on resume (prior: "${priorWriteSpace}", requested: "${request.space}"). Start a fresh agent.`,
+				`Cannot change workspace space on resume (prior: "${priorWriteSpace}", requested: "${spaceString}"). Start a fresh agent.`,
 			);
 		}
 		const space: "shared" | "worktree" | { from: TargetRef } | { gitRef: string } = validatedFrom
@@ -1051,7 +1114,13 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 				? { gitRef: validatedGitRef }
 				: isRace
 					? "worktree"
-					: (request.space ?? priorWriteSpace ?? "shared");
+					: (spaceString ?? priorWriteSpace ?? "shared");
+
+		if (options.detachedGroup !== undefined && space === "shared") {
+			throw new Error(
+				'Detached mode forbids authority: "write" with space: "shared". Use an isolated worktree, from, or gitRef.',
+			);
+		}
 
 		env = {
 			authority: "write",
@@ -1059,6 +1128,14 @@ export function parseTaskSpecV2(request: TaskRequestV2, options: ParseTaskSpecOp
 			...(normalizedChecks ? { checks: normalizedChecks } : {}),
 			...(normalizedOutputs ? { outputs: normalizedOutputs } : {}),
 		};
+	}
+
+	// Detached mode requires every task to belong to detachedGroup
+	if (options.detachedGroup !== undefined) {
+		if (effectiveGroup !== undefined && effectiveGroup !== options.detachedGroup) {
+			throw new Error(`Detached mode requires group "${options.detachedGroup}" (received "${effectiveGroup}").`);
+		}
+		effectiveGroup = options.detachedGroup;
 	}
 
 	// Validate group & goal
@@ -1336,7 +1413,10 @@ export function expandTaskTopologiesV2(
 
 		const { topology: _topology, ...baseWithoutTopology } = request;
 		const baseGroup = request.group ?? request.workId;
-		const sharedGroup = baseGroup ?? `${kind}-${batchPrefix}`;
+		if (options.detachedGroup !== undefined && baseGroup !== undefined && baseGroup !== options.detachedGroup) {
+			throw new Error(`Detached mode requires group "${options.detachedGroup}" (received "${baseGroup}").`);
+		}
+		const sharedGroup = options.detachedGroup ?? baseGroup ?? `${kind}-${batchPrefix}`;
 		const basePrefix = sanitizeSeatSlug(request.name ?? kind);
 		const candidateGroupId = randomUUID();
 		const usedNames = new Set<string>();
@@ -1368,7 +1448,10 @@ export function expandTaskTopologiesV2(
 					`Topology "race" requires authority: "write" (resolved "${effectiveAuthority}"). Use topology: "panel" for read or verify.`,
 				);
 			}
-			if (request.space === "shared" || request.space === "ephemeral" || request.snaps !== undefined) {
+			const spaceHasSnaps = isPlainRecord(request.space) && "snaps" in request.space;
+			const spaceHasFromOrGitRef =
+				isPlainRecord(request.space) && ("from" in request.space || "gitRef" in request.space);
+			if (request.space === "shared" || request.space === "ephemeral" || request.snaps !== undefined || spaceHasSnaps) {
 				throw new Error(
 					'Topology "race" requires an isolated writable workspace ("worktree", { from }, or { gitRef }).',
 				);
@@ -1376,7 +1459,9 @@ export function expandTaskTopologiesV2(
 
 			const parsedSeats = seats.map((seat, idx) => parseSeatSpec(seat, idx, "race", options.catalog, options.config));
 			const raceSpace =
-				request.from !== undefined || request.gitRef !== undefined ? request.space : ("worktree" as const);
+				request.from !== undefined || request.gitRef !== undefined || spaceHasFromOrGitRef
+					? request.space
+					: ("worktree" as const);
 
 			for (let idx = 0; idx < parsedSeats.length; idx++) {
 				const seat = parsedSeats[idx];
@@ -2157,6 +2242,7 @@ export class AdmissionCoordinatorV2 {
 		await mkdir(path.join(this.sessionDir, "agents"), { recursive: true, mode: 0o700 });
 
 		const batch: AdmissionBatch = { id: batchId, background, jobs: [] };
+		const batchClaims = new OutputFileClaims();
 		const plans = new Map<AdmissionJob, AdmissionPlanV2>();
 		const batchJobsByName = new Map<string, AdmissionJob>();
 		const batchRejectedNames = new Set<string>();
@@ -2180,6 +2266,7 @@ export class AdmissionCoordinatorV2 {
 					breaker: this.breaker,
 					isProjectTrusted,
 					isPlanning,
+					detachedGroup: options.detachedGroup,
 					nowMs,
 				});
 				for (const item of items) expandedEntries.push({ req: item });
@@ -2217,11 +2304,13 @@ export class AdmissionCoordinatorV2 {
 				const plan = await this.admitSingleTask(job, req, {
 					isProjectTrusted,
 					isPlanning,
+					detachedGroup: options.detachedGroup,
 					nowMs,
 					batchJobs: batch.jobs,
 					batchJobsByName,
 					batchRejectedNames,
 					batchDeclaredNameCounts,
+					batchClaims,
 				});
 				await mkdir(runDir, { recursive: true, mode: 0o700 });
 				await writeJsonAtomic(path.join(runDir, "state.json"), job.entry);
@@ -2273,11 +2362,13 @@ export class AdmissionCoordinatorV2 {
 		ctx: {
 			isProjectTrusted: boolean;
 			isPlanning: boolean;
+			detachedGroup?: string;
 			nowMs: number;
 			batchJobs: readonly AdmissionJob[];
 			batchJobsByName: ReadonlyMap<string, AdmissionJob>;
 			batchRejectedNames: ReadonlySet<string>;
 			batchDeclaredNameCounts: ReadonlyMap<string, number>;
+			batchClaims: OutputFileClaims;
 		},
 	): Promise<AdmissionPlanV2> {
 		// Look up prior job for resume
@@ -2322,6 +2413,7 @@ export class AdmissionCoordinatorV2 {
 			prior: priorIdentity,
 			activeContractHash: this.contracts.contractHash(),
 			groupTopology: req.groupTopology,
+			detachedGroup: ctx.detachedGroup,
 		});
 
 		if (parsed.history.kind !== "resume" && parsed.name) {
@@ -2723,6 +2815,7 @@ export class AdmissionCoordinatorV2 {
 			predecessors,
 			saveAgent,
 			priorSnapId: priorIdentity?.snapId,
+			claims: ctx.batchClaims,
 		};
 	}
 
@@ -2918,6 +3011,8 @@ export class AdmissionCoordinatorV2 {
 		let worktreeParentSnapId: SnapId | undefined;
 		let worktreeBaseGitRef: string | undefined;
 		let reconstructedCheckout = false;
+		let mountedReviewSnapId: SnapId | undefined;
+		let mountedReviewRevision: string | undefined;
 		let unconfirmed = false;
 		let currentModel = plan.routedModel;
 		let fallbackUsed = plan.routedModel.fallbackUsed;
@@ -3108,6 +3203,18 @@ export class AdmissionCoordinatorV2 {
 							signal,
 						});
 						job.entry = { ...job.entry, mountedSnaps: [...snapsToMount] };
+						if (
+							authority === "read" &&
+							parsed.purpose === "review" &&
+							snapsToMount.length === 1 &&
+							mounts.length === 1
+						) {
+							mountedReviewSnapId = snapsToMount[0];
+							mountedReviewRevision = mounts[0]?.revision;
+							if (mountedReviewSnapId && !job.entry.base) {
+								job.entry = { ...job.entry, base: mountedReviewSnapId };
+							}
+						}
 						const header = formatMountedSnapsHeader(mounts);
 						if (header) {
 							taskText = `${header}\n${taskText}`;
@@ -3166,13 +3273,16 @@ export class AdmissionCoordinatorV2 {
 						const failureReason = details.output ?? details.handback?.summary ?? "quota exceeded";
 						this.breaker.recordQuotaFailure(currentModel.provider, currentModel.model, failureReason, this.nowMs());
 
-						const startedToolCalls = details.startedToolCalls ?? details.metrics?.toolCalls ?? 0;
-						const eligible = canAutoRetryOnQuota({
-							isFresh: parsed.history.kind === "fresh",
-							exitConfirmed: true,
-							startedToolCalls,
-							retryCount,
-						});
+						const hasConfirmedZeroToolCalls =
+							typeof details.startedToolCalls === "number" && details.startedToolCalls === 0;
+						const eligible =
+							hasConfirmedZeroToolCalls &&
+							canAutoRetryOnQuota({
+								isFresh: parsed.history.kind === "fresh",
+								exitConfirmed: true,
+								startedToolCalls: 0,
+								retryCount,
+							});
 						if (!eligible) break;
 
 						let fallbackPlan: RoutedModelPlan | undefined;
@@ -3236,7 +3346,7 @@ export class AdmissionCoordinatorV2 {
 						workspaceRoot: plan.originCwd,
 						isProjectTrusted: plan.isProjectTrusted,
 						runName: agent.name,
-						claims: this.claims,
+						claims: plan.claims,
 					});
 					if (pub.published.length > 0) publishedArtifacts = pub.published;
 					if (pub.quarantined.length > 0)
@@ -3250,7 +3360,7 @@ export class AdmissionCoordinatorV2 {
 						workspaceRoot: plan.originCwd,
 						isProjectTrusted: plan.isProjectTrusted,
 						runName: agent.name,
-						claims: this.claims,
+						claims: plan.claims,
 					});
 					if (pub.published.length > 0) publishedArtifacts = pub.published;
 					if (pub.quarantined.length > 0)
@@ -3273,7 +3383,7 @@ export class AdmissionCoordinatorV2 {
 					workspaceRoot: plan.originCwd,
 					isProjectTrusted: plan.isProjectTrusted,
 					runName: agent.name,
-					claims: this.claims,
+					claims: plan.claims,
 				});
 				if (pub.published.length > 0) publishedArtifacts = pub.published;
 				if (pub.quarantined.length > 0)
@@ -3341,6 +3451,28 @@ export class AdmissionCoordinatorV2 {
 				artifacts: publishedArtifacts,
 			});
 
+			let reviewProof: BatchEntry["reviewProof"];
+			let effectiveReviewRevision = details.reviewRevision;
+			if (
+				mountedReviewSnapId &&
+				details.status === "completed" &&
+				!details.postEditCheck?.edited &&
+				details.handback?.review
+			) {
+				const childRev = details.reviewRevision;
+				const revMatches = !mountedReviewRevision || !childRev || childRev === mountedReviewRevision;
+				const candidateRev = childRev ?? mountedReviewRevision;
+				if (revMatches && candidateRev && /^[a-f0-9]{64}$/.test(candidateRev)) {
+					effectiveReviewRevision = candidateRev;
+					reviewProof = {
+						ref: mountedReviewSnapId,
+						runId: job.id,
+						revision: candidateRev,
+						indexRevision: candidateRev,
+					};
+				}
+			}
+
 			const enrichedDetails: RunDetails = {
 				...details,
 				provider: currentModel.provider,
@@ -3348,6 +3480,7 @@ export class AdmissionCoordinatorV2 {
 				thinking: currentModel.thinking,
 				finishedAt: settledAt,
 				reportPath,
+				...(effectiveReviewRevision ? { reviewRevision: effectiveReviewRevision } : {}),
 				...(publishedArtifacts ? { artifactRecords: publishedArtifacts } : {}),
 				...(wtReport ? { worktree: wtReport } : {}),
 				...(capturedSnap ? { snapId: capturedSnap.snapId } : {}),
@@ -3360,6 +3493,7 @@ export class AdmissionCoordinatorV2 {
 				...job.entry,
 				status: details.status,
 				settledAt,
+				...(reviewProof ? { reviewProof } : {}),
 				plan: {
 					provider: currentModel.provider,
 					model: currentModel.model,
@@ -3456,7 +3590,8 @@ export class AdmissionCoordinatorV2 {
 			}
 		} finally {
 			// ALWAYS destroy ephemeral checkout for "verify" after outputs have been published (or on error)
-			if (ephemeralCreated && spacePort) {
+			// UNLESS exit is unconfirmed, in which case leave <runDir>/ephemeral.json intact for post-exit recovery!
+			if (ephemeralCreated && spacePort && !unconfirmed) {
 				await spacePort.cleanupEphemeral(job.dir, { signal: undefined }).catch((err) => this.options.onWarn?.(err));
 			}
 			job.controller = undefined;

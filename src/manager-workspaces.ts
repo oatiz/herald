@@ -67,6 +67,12 @@ export interface WorkspaceHost {
 }
 
 export class WorkspaceService {
+	private readonly sharedDirLeases = new Map<
+		string,
+		{ count: number; release: Awaited<ReturnType<typeof acquireLease>> }
+	>();
+	private readonly pendingSharedAcquires = new Map<string, Promise<void>>();
+
 	constructor(private readonly host: WorkspaceHost) {}
 	static sessionDir(root: string, parentId: string): string {
 		return sessionDirectory(root, parentId);
@@ -280,7 +286,7 @@ export class WorkspaceService {
 			entryOutcome(job.entry) === "done" &&
 			!job.entry.handoff &&
 			tree?.state === "ready" &&
-			tree.backend === "git" &&
+			(tree.backend === "git" || (tree.backend === "jj" && existsSync(path.join(origin, ".git")))) &&
 			tree.kind === "single-repo" &&
 			job.entry.originCwd === origin
 		) {
@@ -315,11 +321,103 @@ export class WorkspaceService {
 		);
 	}
 
+	private async acquireSharedDirLease(dir: string): Promise<() => Promise<void>> {
+		while (this.pendingSharedAcquires.has(dir)) {
+			await this.pendingSharedAcquires.get(dir);
+		}
+		const existing = this.sharedDirLeases.get(dir);
+		if (existing) {
+			existing.count++;
+		} else {
+			let done!: () => void;
+			const gate = new Promise<void>((resolve) => {
+				done = resolve;
+			});
+			this.pendingSharedAcquires.set(dir, gate);
+			try {
+				const release = await acquireLease(dir, dir);
+				this.sharedDirLeases.set(dir, { count: 1, release });
+			} finally {
+				if (this.pendingSharedAcquires.get(dir) === gate) this.pendingSharedAcquires.delete(dir);
+				done();
+			}
+		}
+		let released = false;
+		return async () => {
+			if (released) return;
+			released = true;
+			await this.releaseSharedDirLease(dir);
+		};
+	}
+
+	private async releaseSharedDirLease(dir: string): Promise<void> {
+		while (this.pendingSharedAcquires.has(dir)) {
+			await this.pendingSharedAcquires.get(dir);
+		}
+		const existing = this.sharedDirLeases.get(dir);
+		if (!existing) return;
+		if (existing.count > 1) {
+			existing.count--;
+			return;
+		}
+		let done!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			done = resolve;
+		});
+		this.pendingSharedAcquires.set(dir, gate);
+		this.sharedDirLeases.delete(dir);
+		try {
+			await existing.release(false);
+		} finally {
+			if (this.pendingSharedAcquires.get(dir) === gate) this.pendingSharedAcquires.delete(dir);
+			done();
+		}
+	}
+
+	async withSharedRevisionReadLeases<T>(sourceJobs: Job[], ownJob: Job, use: () => Promise<T>): Promise<T> {
+		const releases: Array<() => Promise<void>> = [];
+		try {
+			const uniqueSources = new Map<string, Job>();
+			for (const source of sourceJobs) {
+				if (source.dir !== ownJob.dir) uniqueSources.set(source.dir, source);
+			}
+			const targets: Array<{ id: string; dir: string; shared: boolean }> = [
+				...[...uniqueSources.values()].map((job) => ({ id: job.id, dir: job.dir, shared: true })),
+				{ id: ownJob.id, dir: ownJob.dir, shared: false },
+			].toSorted((a, b) => a.id.localeCompare(b.id));
+			for (const target of targets) {
+				if (target.shared) {
+					releases.push(await this.acquireSharedDirLease(target.dir));
+				} else {
+					if (this.sharedDirLeases.has(target.dir) || this.pendingSharedAcquires.has(target.dir)) {
+						throw new Error(
+							`Previous worker may still be running. Inspect ${path.join(target.dir, ".running")} before resuming.`,
+						);
+					}
+					const release = await acquireLease(target.dir, target.dir);
+					releases.push(() => release(false));
+				}
+			}
+			return await use();
+		} finally {
+			for (const release of releases.reverse()) {
+				await release().catch((err) => this.host.warn(err));
+			}
+		}
+	}
+
 	async withRevisionLeases<T>(jobs: Job[], use: () => Promise<T>, lockTrees = false): Promise<T> {
 		const releases: Array<Awaited<ReturnType<typeof acquireLease>>> = [];
 		try {
 			const ordered = jobs.toSorted((a, b) => a.id.localeCompare(b.id));
-			for (const job of ordered) releases.push(await acquireLease(job.dir, job.dir));
+			for (const job of ordered) {
+				if (this.sharedDirLeases.has(job.dir) || this.pendingSharedAcquires.has(job.dir)) {
+					throw new Error(
+						`Previous worker may still be running. Inspect ${path.join(job.dir, ".running")} before resuming.`,
+					);
+				}
+				releases.push(await acquireLease(job.dir, job.dir));
+			}
 			if (lockTrees) {
 				for (const job of ordered) {
 					const { agentId, sessionDir } = this.requireWorktreeAgent(job);

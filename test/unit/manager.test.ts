@@ -1,7 +1,7 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -10,8 +10,12 @@ import {
 	parseSessionEntries,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { sourceRevision } from "../../src/checks.ts";
 import { loadHeraldConfig, parseOrchestratorStatePair } from "../../src/config.ts";
+import { captureReviewGitSnapshot, coreExecutor } from "../../src/core.ts";
+import { classifyFailureKind } from "../../src/manager-types.ts";
 import { registerDelivery, registerParent } from "../../src/parent.ts";
+import { scopeBrief } from "../../src/scope.ts";
 import { acquireLease, exited, extractForkEntries } from "../../src/storage.ts";
 import { blocked, details, fixture, gate, writeSession } from "../fixtures/manager.ts";
 
@@ -1621,3 +1625,556 @@ test("herald_manage supports save without popup, 3-way compose, overlay-gated ch
 		await rm(dir, { recursive: true, force: true });
 	}
 }, 30000);
+
+test("scopeBrief appends review git snapshot hint only for non-base reviews", () => {
+	assert.equal(scopeBrief(), "");
+	assert.equal(
+		scopeBrief({ access: "read" }),
+		'\n## Workspace boundaries for this run\n\nRead only. Do not modify files. Stay within: ["."].\n',
+	);
+	const diffPath = "/tmp/run-1/changes.diff";
+	assert.equal(
+		scopeBrief(undefined, false, undefined, diffPath),
+		`\nGit snapshot captured before review (read-only tasks disable bash): read ${diffPath} for status, recent commits, and diff.\n`,
+	);
+	assert.equal(
+		scopeBrief({ access: "read", paths: ["src"] }, false, undefined, diffPath),
+		'\n## Workspace boundaries for this run\n\nRead only. Do not modify files. Stay within: ["src"].\n\nGit snapshot captured before review (read-only tasks disable bash): read /tmp/run-1/changes.diff for status, recent commits, and diff.\n',
+	);
+	assert.doesNotMatch(scopeBrief({ access: "read" }, false, `v:${"a".repeat(24)}`, diffPath), /Git snapshot captured/);
+});
+
+test("captureReviewGitSnapshot and coreExecutor snapshot working tree, branch diff, HEAD fallback, unborn repo, truncation, and non-git cwd", async () => {
+	const base = await realpath(await mkdtemp(path.join(tmpdir(), "herald-review-snap-")));
+	try {
+		const nonGit = path.join(base, "plain");
+		const runPlain = path.join(base, "run-plain");
+		await mkdir(nonGit, { recursive: true });
+		await mkdir(runPlain, { recursive: true });
+		assert.equal(await captureReviewGitSnapshot(nonGit, runPlain), undefined);
+		await assert.rejects(stat(path.join(runPlain, "changes.diff")), { code: "ENOENT" });
+
+		const unborn = path.join(base, "unborn");
+		const runUnborn = path.join(base, "run-unborn");
+		await mkdir(unborn, { recursive: true });
+		await mkdir(runUnborn, { recursive: true });
+		execFileSync("git", ["init", "-q"], { cwd: unborn });
+		await writeFile(path.join(unborn, "staged.txt"), "staged-line\n");
+		execFileSync("git", ["add", "staged.txt"], { cwd: unborn });
+		await writeFile(path.join(unborn, "staged.txt"), "staged-line\nunstaged-line\n");
+		const unbornPath = await captureReviewGitSnapshot(unborn, runUnborn);
+		assert.equal(unbornPath, path.join(runUnborn, "changes.diff"));
+		const unbornText = await readFile(unbornPath!, "utf8");
+		assert.match(unbornText, /staged-line/);
+		assert.match(unbornText, /unstaged-line/);
+
+		const repo = path.join(base, "repo");
+		await mkdir(path.join(repo, "pkg-a"), { recursive: true });
+		await mkdir(path.join(repo, "pkg-b"), { recursive: true });
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+		git("init", "-q", "-b", "main");
+		git("config", "user.name", "Herald Test");
+		git("config", "user.email", "test@example.invalid");
+		await writeFile(path.join(repo, "pkg-a", "a.txt"), "v1\n");
+		await writeFile(path.join(repo, "pkg-b", "b.txt"), "v1\n");
+		git("add", "-A");
+		git("commit", "-qm", "initial commit");
+
+		const runHead = path.join(base, "run-head");
+		await mkdir(runHead, { recursive: true });
+		const headSnap = await captureReviewGitSnapshot(repo, runHead);
+		assert.equal(headSnap, path.join(runHead, "changes.diff"));
+		assert.equal((await stat(headSnap!)).mode & 0o777, 0o600);
+		const headText = await readFile(headSnap!, "utf8");
+		assert.match(headText, /initial commit/);
+		assert.match(headText, /\+v1/);
+
+		git("checkout", "-qb", "feat/work");
+		await writeFile(path.join(repo, "pkg-a", "a.txt"), "v2-branch\n");
+		git("add", "pkg-a/a.txt");
+		git("commit", "-qm", "branch change");
+		const runBranch = path.join(base, "run-branch");
+		await mkdir(runBranch, { recursive: true });
+		const branchSnap = await captureReviewGitSnapshot(repo, runBranch, ["pkg-a"]);
+		const branchText = await readFile(branchSnap!, "utf8");
+		assert.match(branchText, /feat\/work/);
+		assert.match(branchText, /branch change/);
+		assert.match(branchText, /\+v2-branch/);
+		assert.doesNotMatch(branchText, /pkg-b\/b\.txt/);
+
+		await writeFile(path.join(repo, "pkg-a", "a.txt"), "v3-dirty\n");
+		await writeFile(path.join(repo, "pkg-b", "b.txt"), "v3-other\n");
+		await writeFile(path.join(repo, "pkg-a", "new.txt"), "untracked\n");
+
+		const runExec = path.join(base, "parent-1", "runs", "00000000-0000-4000-8000-000000000011");
+		await mkdir(runExec, { recursive: true });
+		const fakeClient = {
+			socket: "",
+			parent: undefined,
+			identity: async () => "core-1",
+			call: async (method: string) => {
+				if (method === "terminal.run") throw new Error("stop-after-task-write");
+				throw new Error(`unexpected ${method}`);
+			},
+		};
+		const exec = coreExecutor("/ext.ts", "/cfg.json", fakeClient as any, {
+			invocation: ["pi"],
+			agentDir: base,
+		});
+		await assert.rejects(
+			exec(
+				{
+					agent: {
+						id: "00000000-0000-4000-8000-000000000001",
+						parentId: "parent-1",
+						name: "reviewer",
+						cwd: repo,
+						trusted: true,
+					},
+					runDir: runExec,
+					sessionDir: path.join(base, "session"),
+					task: "Review pkg-a",
+					purpose: "review",
+					scope: { access: "read", paths: ["pkg-a"] },
+					selection: {
+						provider: "offline",
+						model: "mock",
+						thinking: "off",
+						sources: { provider: "parent", model: "parent", thinking: "parent" },
+					},
+				},
+				new AbortController().signal,
+				() => {},
+			),
+			/stop-after-task-write/,
+		);
+		const taskMd = await readFile(path.join(runExec, "task.md"), "utf8");
+		const snapPath = path.join(runExec, "changes.diff");
+		assert.match(taskMd, new RegExp(snapPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		const dirtyText = await readFile(snapPath, "utf8");
+		assert.match(dirtyText, /\+v3-dirty/);
+		assert.match(dirtyText, /pkg-a\/new\.txt/);
+		assert.doesNotMatch(dirtyText, /v3-other/);
+
+		const runBaseReview = path.join(base, "parent-1", "runs", "00000000-0000-4000-8000-000000000012");
+		await mkdir(runBaseReview, { recursive: true });
+		await assert.rejects(
+			exec(
+				{
+					agent: {
+						id: "00000000-0000-4000-8000-000000000002",
+						parentId: "parent-1",
+						name: "rev-base",
+						cwd: repo,
+						trusted: true,
+					},
+					runDir: runBaseReview,
+					sessionDir: path.join(base, "session-2"),
+					task: "Review saved revision",
+					purpose: "review",
+					reviewTarget: `v:${"a".repeat(24)}`,
+					scope: { access: "read" },
+					selection: {
+						provider: "offline",
+						model: "mock",
+						thinking: "off",
+						sources: { provider: "parent", model: "parent", thinking: "parent" },
+					},
+				},
+				new AbortController().signal,
+				() => {},
+			),
+			/stop-after-task-write/,
+		);
+		await assert.rejects(stat(path.join(runBaseReview, "changes.diff")), { code: "ENOENT" });
+
+		const runLarge = path.join(base, "run-large");
+		await mkdir(runLarge, { recursive: true });
+		await writeFile(path.join(repo, "pkg-a", "a.txt"), `${"x".repeat(200)}\n`.repeat(7000));
+		const largeSnap = await captureReviewGitSnapshot(repo, runLarge, ["pkg-a"]);
+		const largeBuf = await readFile(largeSnap!);
+		assert.ok(largeBuf.byteLength <= 1024 * 1024);
+		assert.match(largeBuf.toString("utf8"), /\[Diff snapshot truncated at 1 MiB; use read on individual files\.\]/);
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("ChildFailureKind quota propagates through classifyFailureKind and HeraldManager", async () => {
+	assert.equal(classifyFailureKind("failed", false, true, "quota"), "quota");
+	assert.equal(classifyFailureKind("failed", false, true), "runtime");
+	assert.equal(classifyFailureKind("failed", false, false, "quota"), "launch");
+	assert.equal(classifyFailureKind("failed", true, true, "quota"), "exit-unconfirmed");
+	assert.equal(classifyFailureKind("stopped", false, true, "quota"), undefined);
+
+	const f = await fixture(async (launch, _signal, publish) => {
+		if (launch.task === "quota-throw") {
+			publish({ ...details(launch), status: "failed", failureKind: "quota" });
+			throw new Error("quota exceeded");
+		}
+		if (launch.task === "quota-return") {
+			return { ...details(launch), status: "failed", failureKind: "quota" };
+		}
+		publish({ ...details(launch), status: "running" });
+		throw new Error("generic runtime error");
+	});
+	try {
+		const batch = await f.manager.dispatch(
+			[
+				{ name: "q1", task: "quota-throw" },
+				{ name: "q2", task: "quota-return" },
+				{ name: "r1", task: "runtime-throw" },
+			],
+			false,
+			f.ctx,
+		);
+		assert.deepEqual(
+			batch.tasks.map((t) => [t.name, t.status, t.failureKind]),
+			[
+				["q1", "failed", "quota"],
+				["q2", "failed", "quota"],
+				["r1", "failed", "runtime"],
+			],
+		);
+		const reopened = f.open();
+		await reopened.selectBranch(f.ctx);
+		assert.equal(reopened.lookup("q1").entry.failureKind, "quota");
+		assert.equal(reopened.lookup("q2").entry.failureKind, "quota");
+		assert.equal(reopened.lookup("r1").entry.failureKind, "runtime");
+		await reopened.shutdown();
+	} finally {
+		await f.cleanup();
+	}
+});
+
+test("herald_manage supports workId filtering on list and status while rejecting conflicting selectors", async () => {
+	const dir = await mkdtemp(path.join(tmpdir(), "herald-manage-workid-"));
+	try {
+		const configPath = path.join(dir, "config.json");
+		await writeFile(configPath, JSON.stringify({ mode: "auto" }));
+		const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+		const tools = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
+		const session = SessionManager.inMemory(dir);
+		const pi = {
+			on(name: string, fn: (event: any, ctx: any) => any) {
+				handlers.set(name, [...(handlers.get(name) ?? []), fn]);
+			},
+			appendEntry: (customType: string, data: unknown) => session.appendCustomEntry(customType, data),
+			getThinkingLevel: () => "off",
+			getAllTools: () => [],
+			registerTool(def: { name: string; execute: (...args: any[]) => Promise<any> }) {
+				tools.set(def.name, def);
+			},
+			registerMessageRenderer() {},
+			registerCommand() {},
+		} as unknown as ExtensionAPI;
+		const model = { id: "mock", provider: "offline", reasoning: false };
+		const ctx = {
+			cwd: dir,
+			mode: "print",
+			sessionManager: session,
+			model,
+			modelRegistry: { find: () => model },
+			isProjectTrusted: () => true,
+			isIdle: () => false,
+			ui: { notify() {} },
+		} as unknown as ExtensionContext;
+
+		await registerParent(pi, configPath, dir, async (launch) => details(launch));
+		for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+
+		const herald = tools.get("herald")!;
+		const manage = tools.get("herald_manage")!;
+		const textOf = (res: { content: Array<{ type: string; text: string }> }) => res.content[0]?.text ?? "";
+
+		await herald.execute(
+			"d1",
+			{
+				tasks: [
+					{ name: "alpha-w", workId: "alpha", task: "build alpha" },
+					{ name: "beta-w", workId: "beta", task: "build beta" },
+					{ name: "loose-w", task: "loose task" },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		const allList = textOf(await manage.execute("l1", { action: "list" }, undefined, undefined, ctx));
+		assert.match(allList, /alpha-w/);
+		assert.match(allList, /beta-w/);
+		assert.match(allList, /loose-w/);
+
+		const alphaList = textOf(
+			await manage.execute("l2", { action: "list", workId: "alpha" }, undefined, undefined, ctx),
+		);
+		assert.match(alphaList, /alpha-w/);
+		assert.doesNotMatch(alphaList, /beta-w|loose-w/);
+
+		const emptyList = textOf(
+			await manage.execute("l3", { action: "list", workId: "missing" }, undefined, undefined, ctx),
+		);
+		assert.equal(emptyList, "No Herald runs for work missing on this branch.");
+
+		const alphaStatus = textOf(
+			await manage.execute("s1", { action: "status", workId: "alpha" }, undefined, undefined, ctx),
+		);
+		const alphaWork = textOf(
+			await manage.execute("w1", { action: "work", workId: "alpha" }, undefined, undefined, ctx),
+		);
+		assert.equal(alphaStatus, alphaWork);
+		assert.match(alphaStatus, /Work alpha/);
+		assert.doesNotMatch(alphaStatus, /Work beta/);
+
+		const agentStatus = textOf(
+			await manage.execute("s2", { action: "status", agent: "alpha-w" }, undefined, undefined, ctx),
+		);
+		assert.match(agentStatus, /alpha-w/);
+		assert.match(agentStatus, /Run files:/);
+
+		await assert.rejects(
+			manage.execute("e1", { action: "status", workId: "alpha", agent: "alpha-w" }, undefined, undefined, ctx),
+			/Specify either workId or agent, not both\./,
+		);
+		await assert.rejects(
+			manage.execute("e2", { action: "list", workId: "alpha", agent: "alpha-w" }, undefined, undefined, ctx),
+			/Specify either workId or agent, not both\./,
+		);
+		await assert.rejects(
+			manage.execute("e3", { action: "work", agent: "alpha-w" }, undefined, undefined, ctx),
+			/Use workId instead of agent for work, verify or report\./,
+		);
+		await assert.rejects(
+			manage.execute("e4", { action: "stop", workId: "alpha" }, undefined, undefined, ctx),
+			/workId requires work, verify, report, list or status\./,
+		);
+
+		for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("captureReviewGitSnapshot scopes default cwd to subdir, treats pathspecs literally, reports Git failures honestly, and coreExecutor binds PI_HERALD_REVIEW_SNAPSHOT_REVISION", async () => {
+	const base = await realpath(await mkdtemp(path.join(tmpdir(), "herald-review-hardening-")));
+	try {
+		const repo = path.join(base, "repo");
+		const pkgA = path.join(repo, "pkg-a");
+		const pkgB = path.join(repo, "pkg-b");
+		await mkdir(pkgA, { recursive: true });
+		await mkdir(pkgB, { recursive: true });
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+		git("init", "-q", "-b", "main");
+		git("config", "user.name", "Herald Test");
+		git("config", "user.email", "test@example.invalid");
+		await writeFile(path.join(pkgA, "a.txt"), "base-a\n");
+		await writeFile(path.join(pkgB, "b.txt"), "base-b\n");
+		git("add", "-A");
+		git("commit", "-qm", "base commit");
+
+		git("checkout", "-qb", "feat/subdir");
+		await writeFile(path.join(pkgB, "b.txt"), "branch-b-only\n");
+		git("add", "pkg-b/b.txt");
+		git("commit", "-qm", "pkg-b branch commit");
+		await writeFile(path.join(pkgA, "a.txt"), "branch-a-only\n");
+		git("add", "pkg-a/a.txt");
+		git("commit", "-qm", "pkg-a branch commit");
+
+		const runSubBranch = path.join(base, "run-sub-branch");
+		await mkdir(runSubBranch, { recursive: true });
+		const subBranchPath = await captureReviewGitSnapshot(pkgA, runSubBranch);
+		const subBranchText = await readFile(subBranchPath!, "utf8");
+		assert.match(subBranchText, /pkg-a branch commit/);
+		assert.doesNotMatch(subBranchText, /pkg-b branch commit/);
+		assert.match(subBranchText, /\+branch-a-only/);
+		assert.doesNotMatch(subBranchText, /branch-b-only/);
+
+		await writeFile(path.join(pkgA, "a.txt"), "dirty-a\n");
+		await writeFile(path.join(pkgB, "b.txt"), "dirty-b\n");
+		await writeFile(path.join(pkgB, "untracked-b.txt"), "secret-b\n");
+		const runSubDirty = path.join(base, "run-sub-dirty");
+		await mkdir(runSubDirty, { recursive: true });
+		const subDirtyPath = await captureReviewGitSnapshot(pkgA, runSubDirty);
+		const subDirtyText = await readFile(subDirtyPath!, "utf8");
+		assert.match(subDirtyText, /\+dirty-a/);
+		assert.doesNotMatch(subDirtyText, /dirty-b/);
+		assert.doesNotMatch(subDirtyText, /untracked-b/);
+
+		await writeFile(path.join(repo, "[id].ts"), "literal-bracket\n");
+		await writeFile(path.join(repo, "i.ts"), "glob-trap-i\n");
+		await writeFile(path.join(repo, "d.ts"), "glob-trap-d\n");
+		git("add", "[id].ts", "i.ts", "d.ts");
+		git("commit", "-qm", "add bracket files");
+		await writeFile(path.join(repo, "[id].ts"), "literal-bracket-v2\n");
+		await writeFile(path.join(repo, "i.ts"), "glob-trap-i-v2\n");
+		await writeFile(path.join(repo, "d.ts"), "glob-trap-d-v2\n");
+		const runLiteral = path.join(base, "run-literal");
+		await mkdir(runLiteral, { recursive: true });
+		const literalPath = await captureReviewGitSnapshot(repo, runLiteral, ["[id].ts"]);
+		const literalText = await readFile(literalPath!, "utf8");
+		assert.match(literalText, /\+literal-bracket-v2/);
+		assert.doesNotMatch(literalText, /glob-trap-i-v2/);
+		assert.doesNotMatch(literalText, /glob-trap-d-v2/);
+
+		const expectedRev = await sourceRevision(repo);
+		assert.ok(expectedRev);
+		const runEnv = path.join(base, "parent-1", "runs", "00000000-0000-4000-8000-000000000021");
+		await mkdir(runEnv, { recursive: true });
+		const capturedEnvs: Array<Record<string, string> | undefined> = [];
+		const captureClient = {
+			socket: "",
+			parent: undefined,
+			identity: async () => "core-1",
+			call: async (method: string, params?: Record<string, unknown>) => {
+				if (method === "terminal.run") {
+					capturedEnvs.push(params?.env as Record<string, string> | undefined);
+					throw new Error("stop-after-env");
+				}
+				throw new Error(`unexpected ${method}`);
+			},
+		};
+		const exec = coreExecutor("/ext.ts", "/cfg.json", captureClient as unknown as Parameters<typeof coreExecutor>[2], {
+			invocation: ["pi"],
+			agentDir: base,
+		});
+		await assert.rejects(
+			exec(
+				{
+					agent: {
+						id: "00000000-0000-4000-8000-000000000003",
+						parentId: "parent-1",
+						name: "reviewer-env",
+						cwd: repo,
+						trusted: true,
+					},
+					runDir: runEnv,
+					sessionDir: path.join(base, "session-env"),
+					task: "Review repo",
+					purpose: "review",
+					scope: { access: "read" },
+					selection: {
+						provider: "offline",
+						model: "mock",
+						thinking: "off",
+						sources: { provider: "parent", model: "parent", thinking: "parent" },
+					},
+				},
+				new AbortController().signal,
+				() => {},
+			),
+			/stop-after-env/,
+		);
+		assert.equal(capturedEnvs[0]?.PI_HERALD_REVIEW_SNAPSHOT_REVISION, expectedRev);
+
+		const runBaseEnv = path.join(base, "parent-1", "runs", "00000000-0000-4000-8000-000000000022");
+		await mkdir(runBaseEnv, { recursive: true });
+		await assert.rejects(
+			exec(
+				{
+					agent: {
+						id: "00000000-0000-4000-8000-000000000004",
+						parentId: "parent-1",
+						name: "reviewer-base-env",
+						cwd: repo,
+						trusted: true,
+					},
+					runDir: runBaseEnv,
+					sessionDir: path.join(base, "session-base-env"),
+					task: "Review saved revision",
+					purpose: "review",
+					reviewTarget: `v:${"a".repeat(24)}`,
+					scope: { access: "read" },
+					selection: {
+						provider: "offline",
+						model: "mock",
+						thinking: "off",
+						sources: { provider: "parent", model: "parent", thinking: "parent" },
+					},
+				},
+				new AbortController().signal,
+				() => {},
+			),
+			/stop-after-env/,
+		);
+		assert.equal(capturedEnvs[1]?.PI_HERALD_REVIEW_SNAPSHOT_REVISION, undefined);
+
+		assert.equal(capturedEnvs[0]?.PI_HERALD_REVIEW_SNAPSHOT_HEAD, git("rev-parse", "--verify", "HEAD").trim());
+		assert.equal(capturedEnvs[1]?.PI_HERALD_REVIEW_SNAPSHOT_HEAD, undefined);
+
+		await symlink("pkg-a", path.join(repo, "alias-a"));
+		const runSym = path.join(base, "run-sym");
+		await mkdir(runSym, { recursive: true });
+		const symDiffPath = await captureReviewGitSnapshot(repo, runSym, ["alias-a"]);
+		const symDiffText = await readFile(symDiffPath!, "utf8");
+		assert.match(symDiffText, /\+dirty-a/);
+		assert.match(symDiffText, /pkg-a branch commit/);
+		assert.doesNotMatch(symDiffText, /pkg-b/);
+		await rm(path.join(repo, "alias-a"), { force: true });
+
+		const indexBackup = await readFile(path.join(repo, ".git", "index"));
+		await writeFile(path.join(repo, ".git", "index"), "not-a-valid-git-index");
+		const runBroken = path.join(base, "run-broken");
+		await mkdir(runBroken, { recursive: true });
+		const brokenPath = await captureReviewGitSnapshot(repo, runBroken);
+		const brokenText = await readFile(brokenPath!, "utf8");
+		assert.match(brokenText, /\(unavailable: git status failed\)/);
+		assert.doesNotMatch(brokenText, /## Status\n\(clean\)/);
+		assert.match(brokenText, /## Diff \(working tree\)\n\(unavailable: git diff failed\)/);
+		assert.doesNotMatch(brokenText, /branch-a-only/);
+		assert.doesNotMatch(brokenText, /diff --git/);
+		assert.doesNotMatch(brokenText, /## Diff \(HEAD\)|## Diff \([0-9a-f]+\.\.HEAD\)/);
+
+		await writeFile(path.join(repo, ".git", "index"), indexBackup);
+		const headOid = git("rev-parse", "HEAD").trim();
+		const headObjPath = path.join(repo, ".git", "objects", headOid.slice(0, 2), headOid.slice(2));
+		await rm(headObjPath, { force: true });
+		const runBrokenLog = path.join(base, "run-broken-log");
+		await mkdir(runBrokenLog, { recursive: true });
+		const brokenLogPath = await captureReviewGitSnapshot(repo, runBrokenLog);
+		const brokenLogText = await readFile(brokenLogPath!, "utf8");
+		assert.match(brokenLogText, /\(unavailable: git log failed\)/);
+		assert.match(brokenLogText, /\(unavailable: git diff failed\)/);
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("admission merges profile preflightChecks into entry.checks and launch.checks on writable tasks only", async () => {
+	const launchedChecks = new Map<string, string[] | undefined>();
+	const f = await fixture(
+		async (launch) => {
+			launchedChecks.set(launch.agent.name, launch.checks);
+			return details(launch);
+		},
+		2,
+		{
+			checked: {
+				description: "Checked writer",
+				preflightChecks: ["bun run lint", "bun run check"],
+			},
+		},
+	);
+	try {
+		const batch = await f.manager.dispatch(
+			[
+				{ name: "writer", profile: "checked", task: "Edit file", checks: ["bun run check", "bun test"] },
+				{ name: "reader", profile: "checked", scope: { access: "read" }, task: "Inspect file" },
+				{ name: "reviewer", profile: "checked", purpose: "review", task: "Review file" },
+			],
+			false,
+			f.ctx,
+		);
+		const writer = batch.tasks.find((t) => t.name === "writer")!;
+		const reader = batch.tasks.find((t) => t.name === "reader")!;
+		const reviewer = batch.tasks.find((t) => t.name === "reviewer")!;
+		assert.deepEqual(writer.checks, ["bun run lint", "bun run check", "bun test"]);
+		assert.equal(reader.checks, undefined);
+		assert.equal(reviewer.checks, undefined);
+		assert.deepEqual(launchedChecks.get("writer"), ["bun run lint", "bun run check", "bun test"]);
+		assert.equal(launchedChecks.get("reader"), undefined);
+		assert.equal(launchedChecks.get("reviewer"), undefined);
+	} finally {
+		await f.cleanup();
+	}
+});

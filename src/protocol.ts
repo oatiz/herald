@@ -16,6 +16,7 @@ import { isValidScope } from "./scope.ts";
 import {
 	type Attention,
 	type BatchDetails,
+	type ChildFailureKind,
 	type Handback,
 	handbackOutcome,
 	type ModelTrace,
@@ -138,6 +139,17 @@ export type HeraldReportParams = Static<typeof reviewReportParameters>;
 const ATTENTION_KEYS = new Set(["kind", "question", "options", "evidence", "canContinue"]);
 const FINDING_KEYS = new Set(["blocking", "description", "evidence"]);
 const REVIEW_KEYS = new Set(["verdict", "reviewedRevision", "findings", "missingEvidence"]);
+const REPORT_JSON_KEYS = new Set([
+	"outcome",
+	"summary",
+	"artifacts",
+	"verification",
+	"remaining",
+	"blockers",
+	"attention",
+	"review",
+]);
+const CHILD_FAILURE_KIND_SET = new Set<string>(["runtime", "quota"]);
 
 function isValidAttention(value: unknown): value is Attention {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ATTENTION_KEYS)) return false;
@@ -232,12 +244,16 @@ export function validBatchEntry(entry: unknown): boolean {
 		isOptionalNonBlankString(entry.originCwd) &&
 		(entry.candidateGroupId === undefined ||
 			(typeof entry.candidateGroupId === "string" && uuid.test(entry.candidateGroupId))) &&
+		(entry.batchId === undefined || (typeof entry.batchId === "string" && uuid.test(entry.batchId))) &&
+		isOptionalNonNegativeFinite(entry.admittedAt) &&
+		isOptionalNonNegativeFinite(entry.settledAt) &&
 		(entry.checks === undefined || (Array.isArray(entry.checks) && entry.checks.every(isNonBlankString))) &&
 		(entry.details === undefined ||
 			(isPlainRecord(entry.details) &&
 				isValidPostEditCheck(entry.details.postEditCheck) &&
 				(!entry.base || entry.purpose !== "review" || validHandback(entry.details.handback)) &&
-				isOptionalNonBlankString(entry.details.reviewRevision))) &&
+				isOptionalNonBlankString(entry.details.reviewRevision) &&
+				isOptionalNonBlankString(entry.details.reviewHead))) &&
 		(entry.scope === undefined || isValidScope(entry.scope)) &&
 		isOptionalNonBlankString(entry.exclusiveGroup) &&
 		(entry.workspaceRoots === undefined ||
@@ -454,7 +470,26 @@ function removeMatchedStatusLine(text: string, match: StatusLineMatch, hasCarria
 	return (hasCarriageReturn ? withoutStatus.replaceAll("\r\n", "\n") : withoutStatus).trim();
 }
 
-export function parsePlainHandback(text: string): Handback {
+function parseJsonHandbackFallback(text: string, purpose?: TaskPurpose): Handback | undefined {
+	const trimmed = text.trim();
+	let candidate = trimmed;
+	if (!candidate.startsWith("{")) {
+		const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(candidate);
+		if (!fenced?.[1]) return undefined;
+		candidate = fenced[1].trim();
+	}
+	if (!candidate.startsWith("{") || !candidate.endsWith("}")) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(candidate);
+		if (!isPlainRecord(parsed) || !hasOnlyKeys(parsed, REPORT_JSON_KEYS)) return undefined;
+		const inferredPurpose: TaskPurpose = purpose ?? (parsed.review !== undefined ? "review" : "execute");
+		return normalizeHandbackInput(parsed as HeraldReportParams, inferredPurpose);
+	} catch {
+		return undefined;
+	}
+}
+
+export function parsePlainHandback(text: string, purpose?: TaskPurpose): Handback {
 	const length = text.length;
 	let activeFence: string | undefined;
 	let hasCarriageReturn = false;
@@ -511,7 +546,9 @@ export function parsePlainHandback(text: string): Handback {
 		lineStart = newlineIndex + 1;
 	}
 
-	if (!matchedStatus) return { outcome: "unknown", summary: text.trim() };
+	if (!matchedStatus) {
+		return parseJsonHandbackFallback(text, purpose) ?? { outcome: "unknown", summary: text.trim() };
+	}
 	const summary = removeMatchedStatusLine(text, matchedStatus, hasCarriageReturn);
 	return { outcome: matchedStatus.outcome, summary: summary || text.trim() };
 }
@@ -565,6 +602,7 @@ export interface ChildResult extends ModelTrace {
 	supersededReports?: number;
 	output: string;
 	error?: string;
+	failureKind?: ChildFailureKind;
 	stopReason?: string;
 	sessionFile?: string;
 	provider?: string;
@@ -575,6 +613,7 @@ export interface ChildResult extends ModelTrace {
 	recentSteps?: TaskActivityStep[];
 	postEditCheck?: PostEditCheck;
 	reviewRevision?: string;
+	reviewHead?: string;
 	finishedAt: number;
 }
 
@@ -660,12 +699,15 @@ export async function readChildResult(filePath: string): Promise<ChildResult | u
 	if (
 		result?.version !== 1 ||
 		(result.status !== "completed" && result.status !== "failed") ||
+		(result.failureKind !== undefined &&
+			(result.status !== "failed" || !CHILD_FAILURE_KIND_SET.has(result.failureKind))) ||
 		(result.outcome !== undefined && !TASK_OUTCOME_SET.has(result.outcome)) ||
 		!validSupersededCount ||
 		!validTrace(result) ||
 		!validHandback(result.handback) ||
 		!isValidPostEditCheck(result.postEditCheck) ||
 		!isOptionalNonBlankString(result.reviewRevision) ||
+		!isOptionalNonBlankString(result.reviewHead) ||
 		!isValidSessionMetrics(result.metrics) ||
 		typeof result.output !== "string" ||
 		!Number.isFinite(result.finishedAt)
@@ -704,6 +746,7 @@ export function applyReport(
 	return {
 		...details,
 		status: succeeded ? "completed" : "failed",
+		...(!succeeded && report.failureKind && { failureKind: report.failureKind }),
 		stopReason: report.stopReason,
 		output: truncateToolText(report.output.trim() || "(no text output)"),
 		sessionFile: report.sessionFile,
@@ -720,6 +763,7 @@ export function applyReport(
 		recentSteps: report.recentSteps ?? details.recentSteps,
 		postEditCheck: report.postEditCheck ?? details.postEditCheck,
 		reviewRevision: succeeded ? report.reviewRevision : undefined,
+		...(succeeded && report.reviewHead !== undefined && { reviewHead: report.reviewHead }),
 		finishedAt: report.finishedAt,
 		prompt: undefined,
 	};

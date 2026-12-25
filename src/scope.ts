@@ -108,7 +108,12 @@ export async function resolveScope(cwd: string, scope: TaskScope): Promise<Works
 const ISOLATED_WORKTREE_NOTE =
 	"Isolated worktree checkout: edit files and run tests directly; do not push or switch branches.";
 
-export function scopeBrief(scope?: TaskScope, isolated = false, reviewTarget?: string): string {
+export function scopeBrief(
+	scope?: TaskScope,
+	isolated = false,
+	reviewTarget?: string,
+	reviewDiffPath?: string,
+): string {
 	if (reviewTarget)
 		return [
 			"\n## Isolated revision review",
@@ -117,13 +122,19 @@ export function scopeBrief(scope?: TaskScope, isolated = false, reviewTarget?: s
 			"Report missing evidence as inconclusive. Omit reviewedRevision or use the exact revision reference above.\n",
 		].join("\n");
 	if (!scope) {
-		if (!isolated) return "";
-		return `\n## Workspace boundaries for this run\n\n${ISOLATED_WORKTREE_NOTE}\n`;
+		const reviewDiffNote = reviewDiffPath
+			? `\nGit snapshot captured before review (read-only tasks disable bash): read ${reviewDiffPath} for status, recent commits, and diff.\n`
+			: "";
+		if (!isolated) return reviewDiffNote;
+		return `\n## Workspace boundaries for this run\n\n${ISOLATED_WORKTREE_NOTE}\n${reviewDiffNote}`;
 	}
 	const guidance =
 		scope.access === "read"
 			? "Read only. Do not modify files."
 			: "If a fix needs files outside scope, report attention.kind=scope-conflict and name those paths.";
 	const isolatedPrefix = isolated && scope.access !== "read" ? `${ISOLATED_WORKTREE_NOTE} ` : "";
-	return `\n## Workspace boundaries for this run\n\n${isolatedPrefix}${guidance} Stay within: ${JSON.stringify(scope.paths ?? ["."])}.\n`;
+	const reviewDiffNote = reviewDiffPath
+		? `\nGit snapshot captured before review (read-only tasks disable bash): read ${reviewDiffPath} for status, recent commits, and diff.\n`
+		: "";
+	return `\n## Workspace boundaries for this run\n\n${isolatedPrefix}${guidance} Stay within: ${JSON.stringify(scope.paths ?? ["."])}.\n${reviewDiffNote}`;
 }

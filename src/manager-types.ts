@@ -10,6 +10,7 @@ import {
 	admitted,
 	type BatchDetails,
 	type BatchEntry,
+	type ChildFailureKind,
 	checkStatus,
 	entryOutcome,
 	entryReview,
@@ -34,6 +35,7 @@ export interface Receipt {
 export interface TaskRequest {
 	base?: string;
 	fromCheckpoint?: { agent: string; name: string };
+	fromWorktree?: string;
 	context?: ContextPack;
 	after?: string[];
 	checks?: string[];
@@ -120,6 +122,7 @@ export interface AdmittedPlan {
 	workspaceTargets?: DiscoveredWorkspaceTargets;
 	baseSnapshotCache?: BaseSnapshotCache;
 	predecessors?: ReadonlySet<string>;
+	logicalRoots?: string[];
 	saveAgent?: () => Promise<void>;
 }
 
@@ -245,6 +248,7 @@ export function expandCandidateRequest(
 				request.resume,
 				request.cwd,
 				request.fromCheckpoint,
+				request.fromWorktree,
 				request.candidates,
 				request.after,
 				request.fork,
@@ -447,6 +451,7 @@ export async function validateWorkConstraints(
 	request: Pick<BatchEntry, "purpose" | "scope" | "agentId"> & { forkSourceAgentId?: string },
 	dependencies: Job[],
 	existingJobs: Job[],
+	overlapsExisting: (job: Job) => boolean = () => true,
 ): Promise<void> {
 	const action = classifyWorkAction(request);
 	if (action === "review" && request.scope?.access !== "read") {
@@ -469,7 +474,8 @@ export async function validateWorkConstraints(
 		if (
 			!job.ready &&
 			!dependencies.includes(job) &&
-			(previousAction === "review" || (action === "review" && previousAction === "write"))
+			((action === "review" && previousAction === "write") || (action === "write" && previousAction === "review")) &&
+			overlapsExisting(job)
 		) {
 			throw new Error(
 				`Work ${workId} has a pending ${previousAction}. Wait for it to settle before dispatching a ${action}.`,
@@ -488,10 +494,11 @@ export function classifyFailureKind(
 	status: "stopped" | "failed",
 	unconfirmed: boolean,
 	hasRunDetails: boolean,
+	detailKind?: ChildFailureKind,
 ): FailureKind | undefined {
 	if (status === "stopped") return undefined;
 	if (unconfirmed) return "exit-unconfirmed";
-	return hasRunDetails ? "runtime" : "launch";
+	return hasRunDetails ? (detailKind ?? "runtime") : "launch";
 }
 
 export function effectiveProgressStatus(nextStatus: BatchEntry["status"], aborted: boolean): BatchEntry["status"] {

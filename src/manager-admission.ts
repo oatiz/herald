@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSeed } from "./checkpoint.ts";
+import { checkpointSeed, settledWorktreeSeed } from "./checkpoint.ts";
 import {
 	expandPreset,
 	type HeraldConfig,
@@ -39,7 +39,7 @@ import { isValidPeerAgentName, normalizePeerTargets } from "./peer.ts";
 import type { RunQueue } from "./queue.ts";
 import type { RepairAuthorization } from "./repair.ts";
 import { checkoutReadOnlyRevision, deriveRevision, reviewRevision } from "./revision.ts";
-import { resolveScope } from "./scope.ts";
+import { overlaps, resolveScope } from "./scope.ts";
 import type { SessionEpochGuard } from "./session-guard.ts";
 import {
 	type Agent,
@@ -62,6 +62,7 @@ import {
 	RequestRejected,
 	type RunDetails,
 	resolveWork,
+	type TaskScope,
 	UnconfirmedExit,
 	uuid,
 	type Workspace,
@@ -106,8 +107,32 @@ export interface AdmissionHost {
 	warn(error: unknown): void;
 }
 
+async function logicalTargetRoots(targetOrigin: string, targetScope?: TaskScope): Promise<string[]> {
+	if (targetScope?.paths?.length) {
+		return (await resolveScope(targetOrigin, targetScope)).roots;
+	}
+	return [targetOrigin];
+}
+
 export class AdmissionService {
+	private readonly admittedRoots = new WeakMap<Job, string[]>();
+
 	constructor(private readonly host: AdmissionHost) {}
+
+	private async resolveExistingLogicalRoots(job: Job, parentCwd: string): Promise<string[] | undefined> {
+		const cached = this.admittedRoots.get(job);
+		if (cached) return cached;
+		if (job.entry.base) return [job.entry.originCwd ?? parentCwd];
+		if (job.entry.workspaceMode !== "worktree" && job.entry.workspaceRoots?.length) {
+			this.admittedRoots.set(job, job.entry.workspaceRoots);
+			return job.entry.workspaceRoots;
+		}
+		const jobBase = job.entry.originCwd ?? job.entry.details?.cwd;
+		if (!jobBase) return undefined;
+		const roots = await logicalTargetRoots(jobBase, job.entry.scope).catch(() => undefined);
+		if (roots) this.admittedRoots.set(job, roots);
+		return roots;
+	}
 
 	private requestName(request: TaskRequest): string | undefined {
 		const key = request.resume;
@@ -141,6 +166,7 @@ export class AdmissionService {
 		const config = this.host.config();
 		const parentTrusted = ctx.isProjectTrusted();
 		const batch: Batch = { id: randomUUID(), background, jobs: [] };
+		const batchAdmittedAt = Date.now();
 		const launches = new Map<Job, AdmittedPlan>();
 		const visibleSnapshot = this.host.visibleJobs().slice();
 		const pendingWrites: Array<Promise<void>> = [];
@@ -183,7 +209,15 @@ export class AdmissionService {
 					background,
 					ready: false,
 					consumed: false,
-					entry: { runId, profile: request.profile, task: request.task, status: "queued", purpose: request.purpose },
+					entry: {
+						runId,
+						batchId: batch.id,
+						admittedAt: batchAdmittedAt,
+						profile: request.profile,
+						task: request.task,
+						status: "queued",
+						purpose: request.purpose,
+					},
 				};
 
 				try {
@@ -227,6 +261,7 @@ export class AdmissionService {
 					};
 					job.controller = new AbortController();
 					launches.set(job, plan);
+					if (plan.logicalRoots) this.admittedRoots.set(job, plan.logicalRoots);
 					if (plan.saveAgent) pendingWrites.push(plan.saveAgent());
 				} catch (error) {
 					if (repair) throw error;
@@ -472,12 +507,6 @@ export class AdmissionService {
 			base?.jobs[0]?.entry ?? priorEntry,
 			existingJobs.map((job) => job.entry),
 		);
-		await validateWorkConstraints(
-			work.workId,
-			{ purpose, scope, agentId, forkSourceAgentId },
-			dependencies,
-			existingJobs,
-		);
 
 		const resolvedAgentId = agentId ?? randomUUID();
 		const agentDir = path.join(baseDir, "agents", resolvedAgentId);
@@ -559,6 +588,38 @@ export class AdmissionService {
 		}
 
 		let seed: AdmittedPlan["seed"];
+		let handoffRelayPrefix = "";
+		if (request.fromWorktree !== undefined && request.fromCheckpoint !== undefined) {
+			throw new Error("Specify either fromWorktree or fromCheckpoint, not both.");
+		}
+		if (request.fromWorktree !== undefined) {
+			if (workspaceMode !== "worktree" || priorAgent || request.handoff || !parentTrusted) {
+				throw new Error('fromWorktree requires a fresh managed task with workspace: "worktree" in a trusted project.');
+			}
+			const source = this.host.lookup(request.fromWorktree);
+			const {
+				agentId: srcAgentId,
+				agentDir: srcAgentDir,
+				sessionDir: srcSessionDir,
+			} = this.host.workspaces.requireWorktreeAgent(source);
+			await this.host.workspaces.assertAgentIdleForWorkspaceOp(srcAgentId);
+			const release = await acquireLease(srcSessionDir, source.dir);
+			try {
+				await this.host.workspaces.assertRunHead(source, srcSessionDir);
+				seed = await settledWorktreeSeed(srcAgentDir);
+			} finally {
+				await release(false).catch((err) => this.host.warn(err));
+			}
+			const srcLabel = source.entry.name ?? source.id;
+			const srcSummary = source.entry.details?.handback?.summary ?? source.entry.details?.output ?? "";
+			const srcFiles = source.entry.details?.worktree?.changedFiles?.map((f) => `${f.status} ${f.path}`).slice(0, 24);
+			handoffRelayPrefix = [
+				`Relayed from settled worktree agent '${srcLabel}' (fresh low-context session continuing existing worktree files):`,
+				...(srcFiles?.length ? [`Prior changed files: ${srcFiles.join(", ")}`] : []),
+				...(srcSummary ? [`Prior summary: ${srcSummary.slice(0, 1200)}`] : []),
+				"",
+			].join("\n");
+		}
 		if (request.fromCheckpoint !== undefined) {
 			if (workspaceMode !== "worktree" || priorAgent || request.handoff || !parentTrusted) {
 				throw new Error("fromCheckpoint requires a fresh managed worktree in a trusted project.");
@@ -657,6 +718,29 @@ export class AdmissionService {
 			workspace = clonedScope !== undefined ? await resolveScope(cwd, clonedScope) : undefined;
 		}
 
+		const logicalRoots = base ? [originCwd ?? parentCwd] : await logicalTargetRoots(originCwd ?? cwd, clonedScope);
+		const existingRootsMap = new Map<Job, string[] | undefined>();
+		if (work.workId) {
+			await Promise.all(
+				existingJobs
+					.filter((job) => job.entry.workId === work.workId && admitted(job.entry) && !job.ready)
+					.map(async (job) => {
+						existingRootsMap.set(job, await this.resolveExistingLogicalRoots(job, parentCwd));
+					}),
+			);
+		}
+		await validateWorkConstraints(
+			work.workId,
+			{ purpose, scope, agentId, forkSourceAgentId },
+			dependencies,
+			existingJobs,
+			(job) => {
+				const existingRoots = existingRootsMap.get(job);
+				if (!existingRoots) return true;
+				return logicalRoots.some((a) => existingRoots.some((b) => overlaps(a, b)));
+			},
+		);
+
 		const profile = priorAgent?.profile ?? request.profile;
 		const rawBranchOverride = !priorAgent ? this.host.guard.getBranchModelOverride(profile) : undefined;
 		const branchOverride =
@@ -690,6 +774,15 @@ export class AdmissionService {
 		if (sharedPrompt !== undefined) {
 			selection.systemPrompt = selection.systemPrompt ? `${sharedPrompt}\n\n${selection.systemPrompt}` : sharedPrompt;
 		}
+
+		const effectiveChecks =
+			!repair &&
+			!request.handoff &&
+			purpose !== "review" &&
+			clonedScope?.access !== "read" &&
+			selection.preflightChecks?.length
+				? [...new Set([...selection.preflightChecks, ...(checks ?? [])])]
+				: checks;
 
 		if (
 			base &&
@@ -743,14 +836,34 @@ export class AdmissionService {
 			};
 		}
 
+		const scopePathsKey = JSON.stringify([...(clonedScope?.paths ?? [])].sort());
+		const previousReviewHead =
+			purpose === "review" && !base && work.workId
+				? existingJobs.findLast((job) => {
+						const verdict = job.entry.details?.handback?.review?.verdict;
+						const priorScopeKey = JSON.stringify([...(job.entry.scope?.paths ?? [])].sort());
+						return (
+							job.ready &&
+							job.entry.workId === work.workId &&
+							job.entry.purpose === "review" &&
+							(verdict === "pass" || verdict === "changes-requested") &&
+							priorScopeKey === scopePathsKey &&
+							job.entry.details?.reviewHead !== undefined &&
+							(job.entry.originCwd ?? job.entry.details.cwd) === cwd
+						);
+					})?.entry.details?.reviewHead
+				: undefined;
+
 		const launch: CoreLaunch = {
 			agent,
 			runDir,
 			sessionDir,
-			task: assignment(request.task, request.context),
+			task: assignment(handoffRelayPrefix ? `${handoffRelayPrefix}${request.task}` : request.task, request.context),
 			...(base && purpose === "review" && { reviewTarget: base.ref }),
+			...(previousReviewHead && { previousReviewHead }),
+			...(request.context?.files?.length && { contextFiles: [...request.context.files] }),
 			purpose,
-			checks,
+			checks: effectiveChecks,
 			scope: clonedScope,
 			workspace,
 			...(workspaceMode === "worktree" && { isolated: true }),
@@ -795,7 +908,7 @@ export class AdmissionService {
 			const workId = work.workId;
 			let autoApproved = peerAuthorized;
 			if (!autoApproved && workId) {
-				autoApproved = this.host.consumeBaseGrant(parentCwd, workId, review, checks ?? []);
+				autoApproved = this.host.consumeBaseGrant(parentCwd, workId, review, effectiveChecks ?? []);
 			}
 			if (!autoApproved) {
 				if (this.host.detachedMode()) {
@@ -812,7 +925,7 @@ export class AdmissionService {
 						? "Start a fresh read-only reviewer with the complete original files, the saved result and their net diff. No checks or write-back."
 						: "Start one writer in a disposable local copy without Git history or installed dependencies. On success, retain the complete source trees privately, then remove the copy including ignored files. No write-back.",
 					"This is not a sandbox. The worker may access files outside the copy. Review the task before sharing code with this model.",
-					...(checks ?? []).map((cmd) => `Declared check: ${cmd}`),
+					...(effectiveChecks ?? []).map((cmd) => `Declared check: ${cmd}`),
 				].join("\n");
 				if (
 					!(await ctx.ui.confirm(
@@ -842,6 +955,7 @@ export class AdmissionService {
 			...(workspaceTargets && { workspaceTargets }),
 			...(workspaceMode === "worktree" && { baseSnapshotCache }),
 			predecessors,
+			logicalRoots,
 			saveAgent,
 		};
 	}
@@ -958,7 +1072,7 @@ export class AdmissionService {
 
 				const { base } = plan;
 				if (!base) return execute();
-				return this.host.workspaces.withRevisionLeases([...base.jobs, job], async () => {
+				const runWithBase = async () => {
 					const assertCurrent = () => {
 						signal.throwIfAborted();
 						base.assertCurrent();
@@ -1002,7 +1116,11 @@ export class AdmissionService {
 					if (!finished) throw new Error("Missing revision worker result.");
 					if (revision) job.entry = { ...job.entry, revision };
 					return finished;
-				});
+				};
+				if (launch.purpose === "review" || launch.scope?.access === "read") {
+					return this.host.workspaces.withSharedRevisionReadLeases(base.jobs, job, runWithBase);
+				}
+				return this.host.workspaces.withRevisionLeases([...base.jobs, job], runWithBase);
 			});
 
 			finished = details;
@@ -1029,11 +1147,13 @@ export class AdmissionService {
 				}
 			}
 
+			const settledAt = details.finishedAt ?? Date.now();
 			job.entry = {
 				...job.entry,
 				status: details.status,
+				settledAt,
 				...(reviewProof && { reviewProof }),
-				...(details.status === "failed" && { failureKind: "runtime" as const }),
+				...(details.status === "failed" && { failureKind: details.failureKind ?? ("runtime" as const) }),
 				details: { ...details, ...(wtReport && { worktree: wtReport }) },
 			};
 			if (launch.handoff) {
@@ -1051,23 +1171,25 @@ export class AdmissionService {
 						})
 					: undefined;
 
+			const settledAt = previousDetails?.finishedAt ?? Date.now();
 			job.entry = {
 				...job.entry,
 				status,
+				settledAt,
 				error:
 					status === "stopped"
 						? String(signal.reason)
 						: finished
 							? `Could not settle workspace at ${agent.cwd}: ${errorMessage(error)}`
 							: errorMessage(error),
-				failureKind: classifyFailureKind(status, unconfirmed, Boolean(previousDetails)),
+				failureKind: classifyFailureKind(status, unconfirmed, Boolean(previousDetails), previousDetails?.failureKind),
 				details: previousDetails && {
 					...previousDetails,
 					status,
 					handback: undefined,
 					outcome: undefined,
 					...(wtReport && { worktree: wtReport }),
-					finishedAt: previousDetails.finishedAt ?? Date.now(),
+					finishedAt: settledAt,
 				},
 			};
 		} finally {

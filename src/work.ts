@@ -35,6 +35,69 @@ function isWriter(run: BatchEntry): boolean {
 	return run.purpose !== "review" && run.scope?.access !== "read";
 }
 
+function normalizeWorkPath(raw: string): string {
+	const trimmed = raw.replaceAll("\\", "/").replace(/\/+$/u, "");
+	return trimmed || "/";
+}
+
+function joinWorkPath(base: string, rel: string): string {
+	const root = normalizeWorkPath(base);
+	const parts = rel
+		.replaceAll("\\", "/")
+		.split("/")
+		.filter((part) => part.length > 0 && part !== ".");
+	if (parts.length === 0) return root;
+	return root === "/" ? `/${parts.join("/")}` : `${root}/${parts.join("/")}`;
+}
+
+function entryTargetRoots(run: BatchEntry): string[] | undefined {
+	if (!run.base && run.workspaceMode !== "worktree" && run.workspaceRoots?.length) {
+		return run.workspaceRoots.map(normalizeWorkPath);
+	}
+	const base = run.originCwd ?? run.details?.cwd;
+	if (!base) return undefined;
+	const root = normalizeWorkPath(base);
+	const paths = run.scope?.paths;
+	if (!paths?.length || paths.includes(".")) return [root];
+	return paths.map((rel) => joinWorkPath(root, rel));
+}
+
+function pathContains(parent: string, child: string): boolean {
+	return parent === child || parent === "/" || child.startsWith(`${parent}/`);
+}
+
+function targetsOverlap(a: BatchEntry, b: BatchEntry): boolean {
+	const rootsA = entryTargetRoots(a);
+	const rootsB = entryTargetRoots(b);
+	if (!rootsA || !rootsB) return true;
+	return rootsA.some((ra) => rootsB.some((rb) => pathContains(ra, rb) || pathContains(rb, ra)));
+}
+
+function targetCovers(covering: BatchEntry, target: BatchEntry): boolean {
+	const rootsCovering = entryTargetRoots(covering);
+	if (!rootsCovering) return true;
+	const rootsTarget = entryTargetRoots(target);
+	if (!rootsTarget)
+		return rootsCovering.length === 1 && (!covering.scope?.paths?.length || covering.scope.paths.includes("."));
+	return rootsTarget.every((rt) => rootsCovering.some((rc) => pathContains(rc, rt)));
+}
+
+function isSupersededAttempt(earlier: BatchEntry, later: BatchEntry, checkCoverage: boolean): boolean {
+	if (earlier.batchId !== undefined && later.batchId !== undefined && earlier.batchId === later.batchId) {
+		return false;
+	}
+	if (checkCoverage && !targetCovers(later, earlier)) return false;
+	const earlierSettled = earlier.settledAt ?? earlier.details?.finishedAt;
+	if (later.admittedAt !== undefined) {
+		return earlierSettled !== undefined && later.admittedAt >= earlierSettled;
+	}
+	return (
+		earlier.details?.finishedAt !== undefined &&
+		later.details?.startedAt !== undefined &&
+		later.details.startedAt >= earlier.details.finishedAt
+	);
+}
+
 function obstacle(focus: BatchEntry): Decision | undefined {
 	if (focus.status === "failed") return { focus, state: "failed", next: "Inspect the failure before retrying." };
 	if (focus.handoff && focus.details?.worktree?.state !== "applied") {
@@ -85,7 +148,12 @@ function decide(runs: BatchEntry[], integration?: Integration): Decision {
 	const live = active.findLast((r) => isWriter(r) || r.purpose === "review");
 	if (live) return { focus: live, state: "active", next: "Wait for the run to settle." };
 	const afterWrite = runs.slice(lastWrite + 1);
-	const reviews = afterWrite.filter((run) => run.purpose === "review" && !run.base);
+	const reviews = runs.filter((run, index) => {
+		if (run.purpose !== "review" || run.base) return false;
+		return !runs
+			.slice(index + 1)
+			.some((later) => isWriter(later) && later.details?.worktree?.state !== "discarded" && targetsOverlap(run, later));
+	});
 	const review = reviews.at(-1);
 	const lookups = new Map<string | undefined, BatchEntry>();
 	for (const run of afterWrite) {
@@ -151,11 +219,16 @@ function decide(runs: BatchEntry[], integration?: Integration): Decision {
 			};
 		}
 	}
-	if (review) {
-		const issue = obstacle(review);
+	const currentReviews = reviews.filter(
+		(audit, index) => !reviews.slice(index + 1).some((later) => isSupersededAttempt(audit, later, true)),
+	);
+	for (const audit of currentReviews) {
+		const issue = obstacle(audit);
 		if (issue) return issue;
-		if (review.details?.handback?.review?.verdict !== "pass") {
-			return { focus: review, state: "review inconclusive", next: "Obtain a conclusive review." };
+	}
+	for (const audit of currentReviews) {
+		if (audit.details?.handback?.review?.verdict !== "pass") {
+			return { focus: audit, state: "review inconclusive", next: "Obtain a conclusive review." };
 		}
 	}
 	const lookup = active.at(-1);
@@ -197,19 +270,41 @@ function decide(runs: BatchEntry[], integration?: Integration): Decision {
 			};
 		}
 	}
-	if (review) {
-		const reviewStart = review.details?.startedAt;
-		const independent =
-			(!integrated || (reviewStart !== undefined && reviewStart >= integrated.finishedAt)) &&
-			review.scope?.access === "read" &&
-			!review.details?.postEditCheck?.edited &&
-			!runs.some((run) => run.agentId === review.agentId && run.forkedFrom) &&
-			!writers.some(
-				(r) =>
-					r.agentId === review.agentId ||
-					(reviewStart !== undefined && r.details?.finishedAt !== undefined && r.details.finishedAt > reviewStart),
+	if (review && revision) {
+		const isIndependentPass = (audit: BatchEntry) => {
+			const reviewStart = audit.details?.startedAt;
+			const independent =
+				(!integrated || (reviewStart !== undefined && reviewStart >= integrated.finishedAt)) &&
+				audit.scope?.access === "read" &&
+				!audit.details?.postEditCheck?.edited &&
+				!runs.some((run) => run.agentId === audit.agentId && run.forkedFrom) &&
+				!writers.some(
+					(r) =>
+						r.agentId === audit.agentId ||
+						(r.details?.worktree?.state !== "discarded" &&
+							reviewStart !== undefined &&
+							r.details?.finishedAt !== undefined &&
+							r.details.finishedAt > reviewStart &&
+							targetsOverlap(audit, r)),
+				);
+			return (
+				independent && audit.details?.reviewRevision === revision && audit.details?.handback?.review?.verdict === "pass"
 			);
-		if (independent && revision && review.details?.reviewRevision === revision) {
+		};
+		const activeAgentIds = new Set(current.map((w) => w.agentId).filter(Boolean));
+		const requiredWriters = writers.filter(
+			(w) =>
+				!w.base &&
+				w.details?.worktree?.state !== "discarded" &&
+				(current.includes(w) || (w.agentId !== undefined && activeAgentIds.has(w.agentId))),
+		);
+		if (
+			currentReviews.length > 0 &&
+			currentReviews.every(isIndependentPass) &&
+			requiredWriters.every((w) =>
+				currentReviews.some((r) => runs.indexOf(r) > runs.indexOf(w) && targetCovers(r, w) && isIndependentPass(r)),
+			)
+		) {
 			return {
 				focus: review,
 				state: "review passed",
@@ -229,8 +324,17 @@ function decide(runs: BatchEntry[], integration?: Integration): Decision {
 
 export function revisionReviewEvidence(entries: readonly BatchEntry[], ref: string) {
 	const attempts = entries.filter((run) => admitted(run) && run.base === ref && run.purpose === "review");
-	// A second opinion cannot silently retire a blocking finding on the same immutable files.
-	const run = attempts.findLast((run) => entryReview(run)?.verdict === "changes-requested") ?? attempts.at(-1);
+	const changesReq = attempts.findLast((run) => entryReview(run)?.verdict === "changes-requested");
+	const activeRun = attempts.findLast((run) => !isTerminal(run.status));
+	const currentAttempts = attempts.filter(
+		(audit, idx) => !attempts.slice(idx + 1).some((later) => isSupersededAttempt(audit, later, false)),
+	);
+	const nonPass = currentAttempts.find(
+		(run) =>
+			entries.some((other) => admitted(other) && other.agentId === run.agentId && isWriter(other)) ||
+			entryReview(run)?.verdict !== "pass",
+	);
+	const run = changesReq ?? activeRun ?? nonPass ?? currentAttempts.at(-1) ?? attempts.at(-1);
 	const reused = run && entries.some((other) => admitted(other) && other.agentId === run.agentId && isWriter(other));
 	const review = run && !reused ? entryReview(run) : undefined;
 	const state = !run ? "not run" : !isTerminal(run.status) ? "active" : (review?.verdict ?? "unconfirmed");
@@ -248,13 +352,17 @@ export function revisionReviewEvidence(entries: readonly BatchEntry[], ref: stri
 function composableGitReady(ready: readonly BatchEntry[]): boolean {
 	if (ready.length < 2) return false;
 	const origins = new Set<string>();
+	const backends = new Set<string>();
 	for (const run of ready) {
 		const tree = run.details?.worktree;
-		if (tree?.state !== "ready" || tree.backend !== "git" || tree.kind !== "single-repo") return false;
+		if (tree?.state !== "ready" || (tree.backend !== "git" && tree.backend !== "jj") || tree.kind !== "single-repo") {
+			return false;
+		}
 		if (run.candidateGroupId) return false;
 		if (run.originCwd) origins.add(run.originCwd);
+		backends.add(tree.backend);
 	}
-	return origins.size <= 1;
+	return origins.size <= 1 && backends.size <= 1;
 }
 
 export interface JointInput {

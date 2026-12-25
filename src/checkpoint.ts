@@ -45,6 +45,15 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 	).stdout;
 }
 
+async function isAncestor(cwd: string, base: string, descendant: string): Promise<boolean> {
+	try {
+		await git(cwd, "merge-base", "--is-ancestor", base, descendant);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function isolatedWorkspace(agentDir: string) {
 	const record = await readWorkspaceRecord(agentDir);
 	const member = record?.members[0];
@@ -83,13 +92,25 @@ async function isolatedWorkspace(agentDir: string) {
 			"HEAD",
 		)
 	).split("\n");
+	const wsHead = (await git(root, "rev-parse", "HEAD")).trimEnd();
+	const baseOk =
+		member.backend === "jj"
+			? (
+					await git(
+						root,
+						"rev-parse",
+						member.baseRefName ?? `refs/herald/bases/${record.agentId}-${member.slug}`,
+					).catch(() => "")
+				).trimEnd() === member.baseCommitId &&
+				(wsHead === member.baseCommitId || (await isAncestor(root, member.baseCommitId, wsHead)))
+			: wsHead === member.baseCommitId;
 	if (
 		top !== root ||
 		dirname(dir) !== join(common, "worktrees") ||
 		head !== "HEAD" ||
 		(await git(member.originRepoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")).trimEnd() !==
 			common ||
-		(await git(root, "rev-parse", "HEAD")).trimEnd() !== member.baseCommitId ||
+		!baseOk ||
 		!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(member.resultCommitId)
 	) {
 		throw new Error("The isolated worktree or its base changed.");
@@ -172,7 +193,7 @@ export async function revisionSource(agentDir: string, runId: string, origin: st
 		record.version !== 1 ||
 		record.originRoot !== origin ||
 		record.subpath ||
-		member.backend !== "git" ||
+		(member.backend !== "git" && member.backend !== "jj") ||
 		record.symlinkedPaths.length ||
 		member.resultRefName !== resultRef ||
 		!member.resultCommitId ||
@@ -182,17 +203,43 @@ export async function revisionSource(agentDir: string, runId: string, origin: st
 			"A revision requires the exact settled run at a single Git repository root without linked directories.",
 		);
 	}
-	const refs = await git(
-		member.wsRepoPath,
-		"rev-parse",
-		resultRef,
-		`${resultRef}^`,
-		`${resultRef}^{tree}`,
-		"HEAD^{tree}",
-	);
-	const [result, base, resultTree, baseTree] = refs.trimEnd().split("\n");
-	if (result !== member.resultCommitId || base !== member.baseCommitId || baseTree === resultTree)
-		throw new Error("The settled result or its base changed.");
+	let result: string | undefined;
+	let base: string | undefined;
+	let resultTree: string | undefined;
+	let baseTree: string | undefined;
+	if (member.backend === "jj") {
+		const baseRef = member.baseRefName ?? `refs/herald/bases/${record.agentId}-root`;
+		const refs = await git(
+			member.wsRepoPath,
+			"rev-parse",
+			resultRef,
+			baseRef,
+			`${resultRef}^{tree}`,
+			`${baseRef}^{tree}`,
+		);
+		[result, base, resultTree, baseTree] = refs.trimEnd().split("\n");
+		if (
+			result !== member.resultCommitId ||
+			base !== member.baseCommitId ||
+			baseTree === resultTree ||
+			!(await isAncestor(member.wsRepoPath, base, result))
+		) {
+			throw new Error("The settled result or its base changed.");
+		}
+	} else {
+		const refs = await git(
+			member.wsRepoPath,
+			"rev-parse",
+			resultRef,
+			`${resultRef}^`,
+			`${resultRef}^{tree}`,
+			"HEAD^{tree}",
+		);
+		[result, base, resultTree, baseTree] = refs.trimEnd().split("\n");
+		if (result !== member.resultCommitId || base !== member.baseCommitId || baseTree === resultTree) {
+			throw new Error("The settled result or its base changed.");
+		}
+	}
 	await capture(member, new Set(), true);
 	return { cwd: member.wsRepoPath, baseCommit: base, resultCommit: result, base: baseTree, result: resultTree };
 }
@@ -328,6 +375,34 @@ async function replacePaths(root: string, current: Snapshot, saved: Snapshot, ch
 		const after = saved.get(path);
 		if (after) await write(root, after);
 	}
+}
+
+export async function settledWorktreeSeed(agentDir: string) {
+	const { member, excluded } = await workspace(agentDir);
+	const saved = await capture(member, excluded, true);
+	const tree = await git(member.wsRepoPath, "rev-parse", `${member.baseCommitId}^{tree}`);
+	return async (record: AgentWorkspaceRecord) => {
+		const target = record.members[0];
+		if (
+			!target ||
+			record.kind !== "single-repo" ||
+			record.members.length !== 1 ||
+			target.originRepoRoot !== member.originRepoRoot ||
+			target.wsRepoPath === member.wsRepoPath ||
+			target.wsRepoPath === target.originRepoRoot ||
+			target.wsRepoPath !== record.wsRoot
+		)
+			throw new Error("fromWorktree requires another isolated worktree of the same repository.");
+		const root = target.wsRepoPath;
+		if (tree !== (await git(root, "rev-parse", `${target.baseCommitId}^{tree}`)))
+			throw new Error("Source worktree base changed since origin snapshot. Apply or save a revision first.");
+		const current = await capture(
+			{ ...target, resultCommitId: target.baseCommitId },
+			new Set(record.symlinkedPaths),
+			true,
+		);
+		await replacePaths(root, current, saved, await restorePaths(root, current, saved));
+	};
 }
 
 export async function checkpointSeed(agentDir: string, name: string) {

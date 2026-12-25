@@ -1264,3 +1264,118 @@ test("3-writer composition uses composed.<key>.rev, survives restart, passes wor
 		await f.cleanup();
 	}
 }, 45000);
+
+test("concurrent base revision reviews share read leases while blocking release and aggregating panel verdicts", async () => {
+	const startedA = gate();
+	const startedB = gate();
+	const holdA = gate();
+	const holdB = gate();
+	const f = await fixture(
+		async (launch) => {
+			if (launch.purpose === "review") {
+				const reviewRevision = await sourceRevision(launch.agent.cwd);
+				assert.ok(reviewRevision);
+				if (launch.task === "panel-inconclusive") {
+					startedA.release();
+					await holdA.entered;
+					return {
+						...details(launch),
+						reviewRevision,
+						handback: {
+							summary: "inconclusive review",
+							outcome: "done",
+							review: { verdict: "inconclusive" as const, missingEvidence: "incomplete trace" },
+						},
+					};
+				}
+				if (launch.task === "panel-pass") {
+					startedB.release();
+					await holdB.entered;
+				}
+				return {
+					...details(launch),
+					reviewRevision,
+					handback: { summary: "passed review", outcome: "done", review: { verdict: "pass" as const } },
+				};
+			}
+			await writeFile(join(launch.agent.cwd, "api"), launch.task);
+			return details(launch);
+		},
+		2,
+		{},
+		{},
+		true,
+	);
+	const peer = f.open();
+	try {
+		const repo = join(f.cwd, "repo");
+		await mkdir(repo);
+		f.ctx.cwd = repo;
+		f.config.worktree = { backend: "git" };
+		git(repo, "init", "-q");
+		git(repo, "config", "user.name", "Herald test");
+		git(repo, "config", "user.email", "test@example.invalid");
+		await writeFile(join(repo, "api"), "old");
+		git(repo, "add", "-A");
+		git(repo, "commit", "-qm", "initial");
+		const watch = new BranchWatch();
+		const run = (args: string, manager: HeraldManager = f.manager) => {
+			const ctx: ExtensionContext = { ...f.ctx, mode: "tui", ui: { ...f.ctx.ui, confirm: async () => true } };
+			return workCommand("revision", args, ctx, f.pi, manager, f.cwd, watch);
+		};
+		const trusted: ExtensionContext = { ...f.ctx, mode: "tui", ui: { ...f.ctx.ui, confirm: async () => true } };
+
+		const writeBatch = await f.manager.dispatch(
+			[{ name: "api", task: "next", workId, workspace: "worktree" }],
+			false,
+			f.ctx,
+		);
+		assert.equal(writeBatch.tasks[0]?.status, "completed");
+		const ref = refOf(await run("save api"));
+		await peer.selectBranch(f.ctx);
+
+		const panelRun = f.manager.dispatch(
+			[
+				{ name: "rev-a", task: "panel-inconclusive", purpose: "review", base: ref },
+				{ name: "rev-b", task: "panel-pass", purpose: "review", base: ref },
+			],
+			false,
+			trusted,
+		);
+		await Promise.all([startedA.entered, startedB.entered]);
+		await assert.rejects(run(`release ${ref}`, peer), /worker|lease/i);
+		await assert.rejects(run(`release ${ref}`, f.manager), /worker|lease/i);
+
+		holdA.release();
+		await Bun.sleep(20);
+		await assert.rejects(run(`release ${ref}`, peer), /worker|lease/i);
+
+		holdB.release();
+		const panel = await panelRun;
+		assert.deepEqual(
+			panel.tasks.map((t) => t.status),
+			["completed", "completed"],
+		);
+		assert.match(await run(`verify ${ref}`), /independent review: inconclusive/i);
+
+		const retryPanel = await f.manager.dispatch(
+			[
+				{ name: "rev-c", task: "pass-1", purpose: "review", base: ref },
+				{ name: "rev-d", task: "pass-2", purpose: "review", base: ref },
+			],
+			false,
+			trusted,
+		);
+		assert.deepEqual(
+			retryPanel.tasks.map((t) => t.status),
+			["completed", "completed"],
+		);
+		assert.match(await run(`verify ${ref}`), /independent review: pass/i);
+		assert.match(await run(`release ${ref}`, peer), /Released/i);
+	} finally {
+		holdA.release();
+		holdB.release();
+		await peer.shutdown();
+		await f.cleanup();
+	}
+}, 30000);

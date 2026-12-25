@@ -7,7 +7,13 @@ import type { Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveConfigPath } from "../../index.ts";
 import { registerHeraldToolPolicy } from "../../src/child.ts";
-import { type HeraldProfiles, loadHeraldConfig, resolveHeraldTask } from "../../src/config.ts";
+import {
+	allowsSkillsForTask,
+	allowsSkillTool,
+	type HeraldProfiles,
+	loadHeraldConfig,
+	resolveHeraldTask,
+} from "../../src/config.ts";
 
 const loadHeraldProfiles = async (file: string) => (await loadHeraldConfig(file)).profiles;
 
@@ -198,6 +204,7 @@ test("resolveHeraldTask supports inheriting the parent model and thinking with a
 		model: "role-model",
 		thinking: "high",
 		allowedTools: ["group:read", "bash"],
+		disableSkills: false,
 		systemPrompt: "Review only.",
 		sources: { provider: "profile", model: "profile", thinking: "profile" },
 	});
@@ -207,6 +214,7 @@ test("resolveHeraldTask supports inheriting the parent model and thinking with a
 		model: "parent-model",
 		thinking: "medium",
 		allowedTools: ["group:read", "bash"],
+		disableSkills: false,
 		systemPrompt: "Review only.",
 		sources: { provider: "parent", model: "parent", thinking: "parent" },
 	});
@@ -218,6 +226,7 @@ test("resolveHeraldTask supports inheriting the parent model and thinking with a
 			model: "parent-model",
 			thinking: "low",
 			allowedTools: ["group:read", "bash"],
+			disableSkills: false,
 			systemPrompt: "Review only.",
 			sources: { provider: "parent", model: "parent", thinking: "argument" },
 		},
@@ -228,6 +237,7 @@ test("resolveHeraldTask supports inheriting the parent model and thinking with a
 		model: "role-model",
 		thinking: "medium",
 		allowedTools: ["group:read", "bash"],
+		disableSkills: false,
 		systemPrompt: "Review only.",
 		sources: { provider: "profile", model: "profile", thinking: "parent" },
 	});
@@ -466,4 +476,138 @@ test("before_agent_start aligns selectedTools in place without turn_start desync
 	// Deferred MCP tool remains callable through tool_call without being eagerly declared.
 	assert.equal(handlers.get("tool_call")!({ toolName: "mcp__srv__query" }), undefined);
 	assert.equal(handlers.get("tool_call")!({ toolName: "codemode" })?.block, true);
+});
+
+test("resolveHeraldTask computes CLI excludedTools, codemodeOnly, and writable preflightChecks", async () => {
+	const file = await setup({
+		codemodeOnly: true,
+		preflightChecks: ["bun run lint"],
+		tools: { allow: ["group:read", "codemode", "bash"] },
+	});
+	const profiles = await loadHeraldProfiles(file);
+	const model = chatModel("fixture", "local");
+	const ctx = { model, modelRegistry: { find: () => undefined } } as unknown as Pick<
+		ExtensionContext,
+		"model" | "modelRegistry"
+	>;
+	const tools = ["read", "bash", "write", "edit", "codemode", "ask_user_question", "visual_explainer"].map((name) => ({
+		name,
+		exposure: "direct" as const,
+		sourceInfo: { source: "builtin", path: `builtin:${name}`, origin: "top-level" as const, scope: "user" as const },
+	}));
+
+	const writable = resolveHeraldTask({ profile: "worker" }, profiles, ctx, "off", tools);
+	assert.equal(writable.codemodeOnly, true);
+	assert.deepEqual(writable.preflightChecks, ["bun run lint"]);
+	assert.ok(writable.excludedTools?.includes("write"));
+	assert.ok(writable.excludedTools?.includes("edit"));
+	assert.equal(writable.excludedTools?.includes("ask_user_question"), false);
+	assert.equal(writable.excludedTools?.includes("visual_explainer"), false);
+	assert.equal(writable.excludedTools?.includes("codemode"), false);
+	assert.equal(writable.excludedTools?.includes("read"), false);
+
+	const review = resolveHeraldTask({ profile: "worker", purpose: "review" }, profiles, ctx, "off", tools);
+	assert.equal(review.codemodeOnly, undefined);
+	assert.equal(review.preflightChecks, undefined);
+	assert.ok(review.excludedTools?.includes("codemode"));
+	assert.ok(review.excludedTools?.includes("bash"));
+});
+
+test('resolveHeraldTask preserves codemodeOnly: "lookup" when codemode is allowed and strips it on read-only tasks', async () => {
+	const file = await setup({
+		codemodeOnly: "lookup",
+		tools: { allow: ["group:read", "read", "edit", "write", "bash", "codemode"] },
+	});
+	const profiles = await loadHeraldProfiles(file);
+	const model = chatModel("fixture", "local");
+	const ctx = { model, modelRegistry: { find: () => undefined } } as unknown as Pick<
+		ExtensionContext,
+		"model" | "modelRegistry"
+	>;
+	const tools = ["read", "edit", "write", "bash", "ffgrep", "codemode"].map((name) => ({
+		name,
+		exposure: "direct" as const,
+		sourceInfo: { source: "builtin", path: `builtin:${name}`, origin: "top-level" as const, scope: "user" as const },
+	}));
+
+	const writable = resolveHeraldTask({ profile: "worker" }, profiles, ctx, "off", tools);
+	assert.equal(writable.codemodeOnly, "lookup");
+
+	const review = resolveHeraldTask({ profile: "worker", purpose: "review" }, profiles, ctx, "off", tools);
+	assert.equal(review.codemodeOnly, undefined);
+	assert.ok(review.excludedTools?.includes("codemode"));
+
+	const readScoped = resolveHeraldTask({ profile: "worker", scope: { access: "read" } }, profiles, ctx, "off", tools);
+	assert.equal(readScoped.codemodeOnly, undefined);
+});
+
+test("allowsSkillTool, allowsSkillsForTask, and resolveHeraldTask handle load_skill hosts, read fallback, and profile skills override", async () => {
+	assert.equal(allowsSkillTool(undefined), true);
+	assert.equal(allowsSkillTool(["group:read", "read", "fffind"]), false);
+	assert.equal(allowsSkillTool(["group:read", "load_skill"]), true);
+	assert.equal(allowsSkillTool(["load_*"]), true);
+	assert.equal(allowsSkillTool(["extension:*"]), true);
+	assert.equal(allowsSkillTool(["package:skills"]), true);
+
+	const builtin = (name: string) => ({
+		name,
+		exposure: "direct" as const,
+		sourceInfo: { source: "builtin", path: `builtin:${name}`, origin: "top-level" as const, scope: "user" as const },
+	});
+	const withLoadSkill = [
+		builtin("read"),
+		builtin("bash"),
+		{
+			name: "load_skill",
+			exposure: "direct" as const,
+			sourceInfo: {
+				source: "npm:pi-skills",
+				path: "/pkg/skills/index.ts",
+				origin: "package" as const,
+				scope: "user" as const,
+			},
+		},
+	];
+	const withoutLoadSkill = [builtin("read"), builtin("bash")];
+
+	assert.equal(allowsSkillsForTask(["group:read", "bash"], withLoadSkill), false);
+	assert.equal(allowsSkillsForTask(["group:read", "load_skill"], withLoadSkill), true);
+	assert.equal(allowsSkillsForTask(["group:read", "bash"], withLoadSkill, true), true);
+	assert.equal(allowsSkillsForTask(["group:read", "load_skill"], withLoadSkill, false), false);
+
+	assert.equal(allowsSkillsForTask(["group:read", "bash"], withoutLoadSkill), true);
+	assert.equal(allowsSkillsForTask(["bash"], withoutLoadSkill), false);
+	assert.equal(allowsSkillsForTask(["group:read", "bash"], withoutLoadSkill, false), false);
+	assert.equal(allowsSkillsForTask(["bash"], withoutLoadSkill, true), true);
+
+	const file = await setup({
+		tools: { allow: ["group:read", "bash"] },
+	});
+	const profiles = await loadHeraldProfiles(file);
+	const model = chatModel("fixture", "local");
+	const ctx = { model, modelRegistry: { find: () => undefined } } as unknown as Pick<
+		ExtensionContext,
+		"model" | "modelRegistry"
+	>;
+
+	assert.equal(resolveHeraldTask({ profile: "worker" }, profiles, ctx, "off", withLoadSkill).disableSkills, true);
+	assert.equal(resolveHeraldTask({ profile: "worker" }, profiles, ctx, "off", withoutLoadSkill).disableSkills, false);
+
+	const optInFile = await setup({ skills: true, tools: { allow: ["group:read", "bash"] } });
+	const optInProfiles = await loadHeraldProfiles(optInFile);
+	assert.equal(resolveHeraldTask({ profile: "worker" }, optInProfiles, ctx, "off", withLoadSkill).disableSkills, false);
+
+	const optOutWithLoadSkillFile = await setup({ skills: false, tools: { allow: ["group:read", "load_skill"] } });
+	const optOutWithLoadSkillProfiles = await loadHeraldProfiles(optOutWithLoadSkillFile);
+	assert.equal(
+		resolveHeraldTask({ profile: "worker" }, optOutWithLoadSkillProfiles, ctx, "off", withLoadSkill).disableSkills,
+		true,
+	);
+
+	const optOutReadFile = await setup({ skills: false, tools: { allow: ["group:read"] } });
+	const optOutReadProfiles = await loadHeraldProfiles(optOutReadFile);
+	assert.equal(
+		resolveHeraldTask({ profile: "worker" }, optOutReadProfiles, ctx, "off", withoutLoadSkill).disableSkills,
+		true,
+	);
 });

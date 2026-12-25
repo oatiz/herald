@@ -3,7 +3,15 @@ import * as path from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { CheckTracker, sourceRevision } from "./checks.ts";
+import { CheckTracker, gitHeadIdentity, sourceRevision } from "./checks.ts";
+import {
+	type CodemodeOnlyMode,
+	computeCodemodeOnlyHiddenTools,
+	hasChildStrippedSections,
+	mergeHiddenCodemodeSection,
+	pruneChildSystemSections,
+	renderHiddenCodemodeTools,
+} from "./child-context.ts";
 import {
 	isChoice,
 	observedChoice,
@@ -42,6 +50,8 @@ import { validateRepairPath } from "./repair.ts";
 import { createChildSteering } from "./steering.ts";
 import { createTranscriptWriter, gone } from "./storage.ts";
 import {
+	type ChildFailureKind,
+	checkSummary,
 	type Handback,
 	type ModelChoice,
 	messageText,
@@ -491,9 +501,38 @@ class ActivityStepTracker {
 // Child reporter
 // ---------------------------------------------------------------------------
 
+const QUOTA_ERROR_RE =
+	/third-party quota reached|quota (?:exceeded|exhausted|reached)|rate[- ]limit(?:ed| exceeded)|upgrade your subscription to increase your limits|resource_exhausted|insufficient_quota/i;
+
+function hasZeroTokenUsage(assistant: AssistantMessage): boolean {
+	const usage = assistant.usage;
+	if (!usage) return false;
+	return (
+		(usage.totalTokens ?? 0) === 0 &&
+		(usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) === 0
+	);
+}
+
+function detectQuotaFailure(
+	assistant: AssistantMessage | undefined,
+	reportedHandback: Handback | undefined,
+): string | undefined {
+	if (reportedHandback || !assistant) return undefined;
+	if (assistant.errorMessage && QUOTA_ERROR_RE.test(assistant.errorMessage)) {
+		return assistant.errorMessage.trim();
+	}
+	const output = messageText(assistant).trim();
+	if (!output || !QUOTA_ERROR_RE.test(output)) return undefined;
+	if (assistant.stopReason === "error" || hasZeroTokenUsage(assistant)) {
+		return output;
+	}
+	return undefined;
+}
+
 function buildFinalChildResult(params: {
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
+	purpose?: TaskPurpose;
 	assistant: AssistantMessage | undefined;
 	reportedHandback: Handback | undefined;
 	supersededReports: number;
@@ -506,6 +545,7 @@ function buildFinalChildResult(params: {
 	const {
 		pi,
 		ctx,
+		purpose,
 		assistant,
 		reportedHandback,
 		supersededReports,
@@ -516,15 +556,21 @@ function buildFinalChildResult(params: {
 		fallbackError,
 	} = params;
 	const stopReason = assistant?.stopReason;
+	const quotaError = detectQuotaFailure(assistant, reportedHandback);
 	const failed =
-		(!assistant && !reportedHandback) || stopReason === "error" || stopReason === "aborted" || Boolean(fallbackError);
+		(!assistant && !reportedHandback) ||
+		stopReason === "error" ||
+		stopReason === "aborted" ||
+		Boolean(fallbackError) ||
+		Boolean(quotaError);
+	const failureKind: ChildFailureKind | undefined = quotaError ? "quota" : undefined;
 
 	let output = messageText(assistant);
 	let outcome: TaskOutcome | undefined;
 	let handback: Handback | undefined;
 
 	if (!failed) {
-		handback = reportedHandback ? { ...reportedHandback } : parsePlainHandback(output);
+		handback = reportedHandback ? { ...reportedHandback } : parsePlainHandback(output, purpose);
 		if (stopReason === "length") {
 			handback.outcome = "unknown";
 			handback.truncated = true;
@@ -535,12 +581,14 @@ function buildFinalChildResult(params: {
 
 	const error =
 		fallbackError ??
-		assistant?.errorMessage ??
+		(assistant?.errorMessage || undefined) ??
+		quotaError ??
 		(!assistant && !reportedHandback ? "Subagent exited without an assistant response." : undefined);
 
 	return {
 		version: 1,
 		status: failed ? "failed" : "completed",
+		...(failureKind && { failureKind }),
 		...(outcome !== undefined && { outcome }),
 		...(handback !== undefined && { handback }),
 		...(supersededReports > 0 && { supersededReports }),
@@ -572,6 +620,9 @@ export function registerChildReporter(
 		checks?: string[];
 		approvedRepair?: boolean;
 		peerConfig?: PeerChildConfig;
+		reviewSnapshotRevision?: string;
+		reviewSnapshotHead?: string;
+		codemodeOnly?: CodemodeOnlyMode | boolean;
 	} = {},
 ): void {
 	const runDir = path.dirname(resultPath);
@@ -585,6 +636,8 @@ export function registerChildReporter(
 	const stepTracker = new ActivityStepTracker();
 	let checks = new CheckTracker(launch.checks);
 	let reviewStart: string | undefined;
+	let reviewHeadStart: string | undefined;
+	let reviewSnapshotDrifted = false;
 	const peerConfig =
 		launch.peerConfig && launch.purpose !== "review" && !launch.approvedRepair ? launch.peerConfig : undefined;
 	const peerJournal = peerConfig ? new PeerJournal(peerConfig.sessionDir) : undefined;
@@ -622,6 +675,9 @@ export function registerChildReporter(
 	let observedModel: ModelChoice | undefined;
 	let reportedHandback: Handback | undefined;
 	let latestPreview: ChildPreview | undefined;
+	let activeCtx: ExtensionContext | undefined;
+	let lastUnverifiedReportKey: string | undefined;
+	let hiddenCodemodeBlock: string | undefined;
 
 	const previewWriter = new CoalescedWriter(async () => {
 		if (latestPreview) await writeJsonAtomic(previewPath, latestPreview);
@@ -647,13 +703,82 @@ export function registerChildReporter(
 	};
 
 	if (typeof pi.registerTool === "function") {
+		const codemodeMode: CodemodeOnlyMode | undefined =
+			launch.codemodeOnly === true || launch.codemodeOnly === "lookup" ? launch.codemodeOnly : undefined;
+		const directInCodemodeOnly = new Set<string>([
+			"codemode",
+			HANDBACK_TOOL_NAME,
+			"load_skill",
+			"smart_tools",
+			...(peerConfig ? [PEER_SEND_TOOL_NAME, PEER_INBOX_TOOL_NAME] : []),
+		]);
 		pi.registerTool({
 			name: HANDBACK_TOOL_NAME,
 			label: "Herald Report",
 			description: "Submit the final report and end this run.",
+			...(codemodeMode && {
+				prepareLoadout(loadout: {
+					declared: ReadonlyArray<{
+						name: string;
+						description?: string;
+						parameters?: unknown;
+						outputSchema?: unknown;
+					}>;
+					getPromptGuidelines?: (name: string) => readonly string[];
+				}) {
+					const hiddenDeclarations = computeCodemodeOnlyHiddenTools(
+						loadout.declared.map((t) => t.name),
+						directInCodemodeOnly,
+						codemodeMode,
+					);
+					if (hiddenDeclarations?.length) {
+						const hiddenSet = new Set(hiddenDeclarations);
+						hiddenCodemodeBlock = renderHiddenCodemodeTools(
+							loadout.declared
+								.filter((t) => hiddenSet.has(t.name))
+								.map((t) => ({
+									name: t.name,
+									description: t.description,
+									parameters: t.parameters,
+									outputSchema: t.outputSchema,
+									guidelines: loadout.getPromptGuidelines?.(t.name),
+								})),
+						);
+					} else {
+						hiddenCodemodeBlock = undefined;
+					}
+					return hiddenDeclarations ? { hiddenDeclarations } : undefined;
+				},
+			}),
 			parameters: launch.purpose === "review" ? reviewReportParameters : heraldReportParameters,
-			async execute(_id, params) {
+			async execute(_id, params, _signal, _onUpdate, toolCtx) {
+				const currentCtx = toolCtx ?? activeCtx;
 				const handback = normalizeHandbackInput(params, launch.purpose);
+				if (launch.purpose !== "review" && launch.checks?.length && handback.outcome === "done" && currentCtx?.cwd) {
+					const checkSnapshot = await checks.inspect(currentCtx.cwd);
+					const nonGitAllZero =
+						checkSnapshot !== undefined &&
+						checkSnapshot.revision === undefined &&
+						Array.isArray(checkSnapshot.results) &&
+						checkSnapshot.results.length > 0 &&
+						checkSnapshot.results.every((r) => r.exitCode === 0);
+					if (checkSnapshot?.edited && !checkSnapshot.verified && !nonGitAllZero) {
+						const key = JSON.stringify([checkSnapshot.revision ?? null, checkSnapshot.results]);
+						if (lastUnverifiedReportKey !== key) {
+							lastUnverifiedReportKey = key;
+							return {
+								content: [
+									{
+										type: "text",
+										text: `Declared post-edit checks are not yet confirmed on the current checkout (${checkSummary(checkSnapshot)}). Run unconfirmed or failed commands verbatim with foreground bash (individually or chained with &&), or call herald_report with outcome "partial" or "blocked" if a check cannot pass.`,
+									},
+								],
+								details: checkSnapshot,
+								isError: true,
+							};
+						}
+					}
+				}
 				reportedHandback = handback;
 				return {
 					content: [{ type: "text", text: formatHandbackMarkdown(handback) }],
@@ -751,6 +876,8 @@ export function registerChildReporter(
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
+		activeCtx = ctx;
+		lastUnverifiedReportKey = undefined;
 		const entries = ctx.sessionManager.getEntries();
 		const branch = ctx.sessionManager.getBranch();
 		historyBoundary = captureBoundary(entries);
@@ -758,7 +885,26 @@ export function registerChildReporter(
 		reportedHandback = undefined;
 		needsFreshReport = false;
 		checks = new CheckTracker(launch.checks);
-		if (launch.purpose === "review") reviewStart = await sourceRevision(ctx.cwd);
+		if (launch.purpose === "review") {
+			const [startRev, startHead] = await Promise.all([
+				sourceRevision(ctx.cwd),
+				launch.reviewSnapshotHead !== undefined ? gitHeadIdentity(ctx.cwd) : Promise.resolve(undefined),
+			]);
+			const revMismatch =
+				launch.reviewSnapshotRevision !== undefined &&
+				(!startRev || launch.reviewSnapshotRevision === "drifted" || launch.reviewSnapshotRevision !== startRev);
+			const headMismatch =
+				launch.reviewSnapshotHead !== undefined && (!startHead || launch.reviewSnapshotHead !== startHead);
+			if (revMismatch || headMismatch) {
+				reviewSnapshotDrifted = true;
+				reviewStart = undefined;
+				reviewHeadStart = undefined;
+			} else {
+				reviewSnapshotDrifted = false;
+				reviewStart = startRev;
+				reviewHeadStart = startHead;
+			}
+		}
 		usageTracker.reset(entries);
 		metricsTracker.reset(entries, branch);
 		refreshUnreadNotice();
@@ -766,8 +912,10 @@ export function registerChildReporter(
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
+		activeCtx = ctx;
 		refreshUnreadNotice();
 		if (event?.systemPromptOptions?.sections) {
+			pruneChildSystemSections(event.systemPromptOptions.sections);
 			event.systemPromptOptions.sections.herald_handback = instructions;
 			const peerSection = formatPeerSection();
 			if (peerSection) event.systemPromptOptions.sections.herald_peers = peerSection;
@@ -778,7 +926,8 @@ export function registerChildReporter(
 	pi.on("agent_start", (_event, ctx) => steering?.start(ctx, true));
 
 	// If another turn begins after a terminating report (e.g. via steering), archive the stale verdict.
-	pi.on("turn_start", async () => {
+	pi.on("turn_start", async (_event, ctx) => {
+		activeCtx = ctx;
 		refreshUnreadNotice();
 		if (!reportedHandback) return;
 		const superseded = reportedHandback;
@@ -795,15 +944,20 @@ export function registerChildReporter(
 
 	pi.on("context_with_system", ({ messages }) => {
 		const peerSection = formatPeerSection();
-		if (!needsFreshReport && !peerSection) return;
 		const systemMessage = messages.findLast((message) => message.role === "system");
-		if (systemMessage?.role === "system") {
-			systemMessage.sections = {
-				...systemMessage.sections,
-				...(needsFreshReport && { herald_handback: `${FRESH_REPORT_INSTRUCTIONS} ${instructions}` }),
-				...(peerSection && { herald_peers: peerSection }),
-			};
-		}
+		if (systemMessage?.role !== "system") return;
+		const mergedCodemode = hiddenCodemodeBlock
+			? mergeHiddenCodemodeSection(systemMessage.sections?.codemode as string | null | undefined, hiddenCodemodeBlock)
+			: undefined;
+		const needsCodemodeUpdate = mergedCodemode !== undefined && mergedCodemode !== systemMessage.sections?.codemode;
+		if (!needsFreshReport && !peerSection && !needsCodemodeUpdate && !hasChildStrippedSections(systemMessage.sections))
+			return;
+		const nextSections = { ...systemMessage.sections };
+		pruneChildSystemSections(nextSections);
+		if (needsFreshReport) nextSections.herald_handback = `${FRESH_REPORT_INSTRUCTIONS} ${instructions}`;
+		if (peerSection) nextSections.herald_peers = peerSection;
+		if (needsCodemodeUpdate) nextSections.codemode = mergedCodemode;
+		systemMessage.sections = nextSections;
 	});
 
 	pi.on("message_start", ({ message }) => (message?.role === "user" ? steering?.onUserMessage(message) : undefined));
@@ -829,6 +983,7 @@ export function registerChildReporter(
 	});
 
 	pi.on("tool_execution_start", async (event, ctx) => {
+		activeCtx = ctx;
 		if (event.toolName === "bash") await checks.start(event.toolCallId, event.args, ctx.cwd);
 		const target = extractToolTarget(event.toolName, event.args);
 		stepTracker.recordStart(event.toolCallId, event.toolName, target);
@@ -871,6 +1026,7 @@ export function registerChildReporter(
 		const result = buildFinalChildResult({
 			pi,
 			ctx,
+			purpose: launch.purpose,
 			assistant,
 			reportedHandback,
 			supersededReports,
@@ -881,9 +1037,20 @@ export function registerChildReporter(
 			fallbackError,
 		});
 		if (launch.purpose === "review" && result.status === "completed") {
-			if (reviewStart && reviewStart === (await sourceRevision(ctx.cwd))) {
+			const [endRev, endHead] = await Promise.all([
+				sourceRevision(ctx.cwd),
+				reviewHeadStart !== undefined ? gitHeadIdentity(ctx.cwd) : Promise.resolve(undefined),
+			]);
+			const headStable = reviewHeadStart === undefined || endHead === reviewHeadStart;
+			if (!reviewSnapshotDrifted && reviewStart && headStable && reviewStart === endRev) {
 				result.reviewRevision = reviewStart;
-			} else if (reviewStart && result.handback?.review?.verdict === "pass") {
+				if (endHead && /^[0-9a-f]{40,64}$/i.test(endHead)) {
+					result.reviewHead = endHead;
+				}
+			} else if (
+				(reviewSnapshotDrifted || reviewStart || reviewHeadStart) &&
+				result.handback?.review?.verdict === "pass"
+			) {
 				result.handback.review.verdict = "inconclusive";
 				result.handback.review.missingEvidence = "Checkout changed or became unavailable during review. Review again.";
 				result.output = formatHandbackMarkdown(result.handback);
@@ -985,6 +1152,14 @@ export async function registerChild(pi: ExtensionAPI): Promise<void> {
 		model: process.env.PI_HERALD_LAUNCH_MODEL,
 		error: launchError,
 		peerConfig,
+		reviewSnapshotRevision: process.env.PI_HERALD_REVIEW_SNAPSHOT_REVISION || undefined,
+		reviewSnapshotHead: process.env.PI_HERALD_REVIEW_SNAPSHOT_HEAD || undefined,
+		codemodeOnly:
+			process.env.PI_HERALD_CODEMODE_ONLY === "lookup"
+				? "lookup"
+				: process.env.PI_HERALD_CODEMODE_ONLY === "1"
+					? true
+					: undefined,
 	});
 
 	const ownerPid = Number(process.env.PI_HERALD_OWNER_PID);

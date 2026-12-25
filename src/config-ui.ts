@@ -600,10 +600,16 @@ export class HeraldConfigView {
 			const badge =
 				profile.allowResume === false ? "no-resume" : profile.preset ? "preset" : profile.model ? "pinned" : "inherit";
 			const toolsText = profile.tools?.allow ? profile.tools.allow.join(", ") || "(none)" : "all non-delegation tools";
+			const profileExtras = [
+				...(profile.codemodeOnly ? [profile.codemodeOnly === "lookup" ? "codemodeOnly: lookup" : "codemodeOnly"] : []),
+				...(profile.skills !== undefined ? [`skills: ${profile.skills ? "enabled" : "disabled"}`] : []),
+				...(profile.preflightChecks?.length ? [`Preflight: ${profile.preflightChecks.join("; ")}`] : []),
+			];
 			const details = [
 				profile.description,
 				`Tools: ${toolsText}`,
 				`Resume: ${profile.allowResume === false ? "disabled" : "allowed"}${profile.exclusiveGroup ? ` · Group: ${profile.exclusiveGroup}` : ""}${rawProfile?.systemPromptFile ? ` · Prompt: ${rawProfile.systemPromptFile}` : ""}`,
+				...(profileExtras.length ? [profileExtras.join(" · ")] : []),
 			];
 			rows.push({
 				section: "Profiles",

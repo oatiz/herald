@@ -94,7 +94,7 @@ export function buildHeraldPolicyPrompt(mode: HeraldMode, codemode = false, resu
 		"",
 		"Respect user limits on delegation. No nested delegation.",
 		"- Workers lack parent history unless fork is set: put the goal and context in task. Set task.scope (read or write cwd-relative paths) when coordinating shared-checkout work. For writable tasks, declare exact verification commands in checks.",
-		"- Use background: true when you have independent work. Steer running workers, or resume settled workers when their profile permits.",
+		"- Use foreground dispatch when waiting on the result; use background: true only when you have independent work (omit timeout on herald_wait instead of polling). Steer running workers, or resume settled workers when their profile permits.",
 		'- Set workspace: "worktree" to isolate parallel file edits in a temporary checkout, then inspect or land changes with herald_manage (diff, apply, discard, or save, compose, check and preview revisions).',
 		'- Reserve purpose: "review" for risky changes that benefit from a fresh read-only check. Read scope and review disable shell and write tools even for named profiles.',
 		"- If a worker fails twice on the same approach, stop repeating it: adjust the plan or finish the change directly.",
@@ -263,7 +263,18 @@ function formatReportBody(entry: BatchEntry): string {
 				: entry.revision
 					? `Isolated revision: ${entry.revision}${entry.revision === entry.base ? " (unchanged)" : ` from ${entry.base}`}. This run did not write to Main.`
 					: `Base: ${entry.base}. No confirmed revision.${entry.details?.cwd ? ` Inspect: ${sanitizeInline(entry.details.cwd)}` : ""}`);
-	const metaLines = [baseLine, worktreeLine, postEditLine].filter((line): line is string => Boolean(line));
+	const ctxTokens = entry.details?.metrics?.contextTokens;
+	const highContextLine =
+		entry.status === "completed" && ctxTokens !== undefined && ctxTokens >= 320_000
+			? entry.workspaceMode === "worktree" &&
+				entry.details?.worktree?.state === "ready" &&
+				(entry.name ?? entry.agentId)
+				? `Context advisory: child context reached ${ctxTokens.toLocaleString("en-US")} tokens. For follow-up fixes, spawn a fresh worktree agent with fromWorktree: "${sanitizeInline(entry.name ?? entry.agentId ?? "")}" instead of resume.`
+				: `Context advisory: child context reached ${ctxTokens.toLocaleString("en-US")} tokens. Prefer a fresh worker with a focused summary over resume.`
+			: undefined;
+	const metaLines = [baseLine, worktreeLine, postEditLine, highContextLine].filter((line): line is string =>
+		Boolean(line),
+	);
 
 	const parts = entry.error ? [`Error: ${entry.error}`] : [];
 	if (entry.status !== "completed") {
@@ -445,6 +456,11 @@ function buildTaskSchema(descriptions: string, resumeRule: string, modelPresets?
 				name: stringSchema("Saved checkpoint for a new worktree task or competition"),
 			}),
 		),
+		fromWorktree: optional(
+			stringSchema(
+				'Source settled worktree agent name or ID to seed a fresh low-context worktree agent without checkpoint setup (requires workspace: "worktree").',
+			),
+		),
 		after: optional(
 			Type.Array(nonBlankString, {
 				uniqueItems: true,
@@ -567,10 +583,13 @@ export async function registerParent(
 		return activeManager;
 	};
 
-	const formatBranchList = (): string => {
+	const formatBranchList = (workId?: string): string => {
 		const manager = requireManager();
-		const jobs = manager.jobs().reverse();
-		const list = summary(jobs.map((j) => j.entry)) || "No Herald runs on this branch.";
+		const allJobs = manager.jobs().reverse();
+		const jobs = workId !== undefined ? allJobs.filter((j) => j.entry.workId === workId) : allJobs;
+		const emptyMessage =
+			workId !== undefined ? `No Herald runs for work ${workId} on this branch.` : "No Herald runs on this branch.";
+		const list = summary(jobs.map((j) => j.entry)) || emptyMessage;
 		const waiting = jobs.flatMap((j) => {
 			const reason = manager.queueReason(j);
 			return reason ? [`${j.entry.name ?? j.id}: ${reason}`] : [];
@@ -878,9 +897,12 @@ export async function registerParent(
 			}
 			const selection = params.action === "apply" || params.action === "preview";
 			const workQuery = params.action === "work" || params.action === "verify" || params.action === "report";
-			if (params.workId !== undefined && !workQuery) throw new Error("workId requires work, verify or report.");
 			if (params.agent !== undefined && workQuery)
 				throw new Error("Use workId instead of agent for work, verify or report.");
+			if (params.workId !== undefined && params.agent !== undefined)
+				throw new Error("Specify either workId or agent, not both.");
+			if (params.workId !== undefined && !workQuery && params.action !== "list" && params.action !== "status")
+				throw new Error("workId requires work, verify, report, list or status.");
 			if (params.paths !== undefined && !selection && params.action !== "diff" && params.action !== "verify")
 				throw new Error("paths requires diff, preview, apply or verify.");
 			if (params.hunks && (!selection || params.paths?.length !== 1))
@@ -912,7 +934,9 @@ export async function registerParent(
 				if (!params.workId) throw new Error("Specify a workId for the report.");
 				return textResponse(await requireManager().report(params.workId));
 			}
-			if (params.action === "list") return textResponse(formatBranchList());
+			if (params.action === "list") return textResponse(formatBranchList(params.workId));
+			if (params.action === "status" && params.workId !== undefined)
+				return textResponse(await requireManager().work(params.workId));
 			if (!params.agent) throw new Error("Specify an agent name or ID.");
 
 			const manager = requireManager();
@@ -946,25 +970,62 @@ export async function registerParent(
 		},
 	});
 
+	const SHORT_WAIT_POLL_CAP_SECONDS = 300;
+	const AUTO_COALESCED_WAIT_SECONDS = 1800;
+	let lastTimedOutWaitKey = "";
+
 	pi.registerTool({
 		name: "herald_wait",
 		label: "Herald wait",
-		description: "Wait for compact reports (up to 4 KiB each). Lead also returns on a live terminal prompt.",
+		description:
+			"Wait for compact reports (up to 4 KiB each). Omit timeout to block until completion with zero polling turns (repeated short-timeout polls on the same target coalesce up to 1800s); completed background tasks also auto-notify idle Main.",
 		parameters: strictObject({
 			agents: Type.Array(agentSelectorSchema, { minItems: 1, uniqueItems: true }),
 			until: optional(Type.Unsafe<"any" | "all">(StringEnum(["any", "all"] as const))),
-			timeout: optional(Type.Number({ minimum: 0, maximum: 86400 })),
+			timeout: optional(
+				Type.Number({
+					minimum: 0,
+					maximum: 86400,
+					description:
+						"Max wait in seconds. Omit to wait until settled without polling. Repeated short timeouts (<=300s) on the same target coalesce to 1800s.",
+				}),
+			),
 		}),
 		async execute(_id, params, signal) {
 			const manager = requireManager();
 			const jobs = [...new Set(params.agents.map((selector) => manager.lookup(selector)))];
-			const ready = await manager.wait(jobs, params.until ?? "all", signal, params.timeout, policy.mode() === "lead");
-
-			if (ready.length === 0) {
-				const names = jobs.map((job) => job.entry.name ?? job.id).join(", ");
-				return textResponse(`Timed out waiting for: ${names}.\n${summary(jobs.map((job) => job.entry))}`);
+			const mode = params.until ?? "all";
+			const waitKey = `${mode}:${jobs
+				.map((job) => job.id)
+				.sort()
+				.join(",")}`;
+			const requestedTimeout = params.timeout;
+			const repeatedShortPoll =
+				requestedTimeout !== undefined &&
+				requestedTimeout > 0 &&
+				requestedTimeout <= SHORT_WAIT_POLL_CAP_SECONDS &&
+				lastTimedOutWaitKey === waitKey;
+			const effectiveTimeout =
+				repeatedShortPoll && requestedTimeout !== undefined
+					? Math.max(requestedTimeout, AUTO_COALESCED_WAIT_SECONDS)
+					: requestedTimeout;
+			let ready: Job[];
+			try {
+				ready = await manager.wait(jobs, mode, signal, effectiveTimeout, policy.mode() === "lead");
+			} catch (error) {
+				lastTimedOutWaitKey = "";
+				throw error;
 			}
 
+			if (ready.length === 0) {
+				lastTimedOutWaitKey = waitKey;
+				const names = jobs.map((job) => job.entry.name ?? job.id).join(", ");
+				return textResponse(
+					`Timed out waiting for: ${names}. Omit timeout on herald_wait to wait until completion without polling (a repeated <=300s timeout on the same target coalesces to 1800s).\n${summary(jobs.map((job) => job.entry))}`,
+				);
+			}
+
+			lastTimedOutWaitKey = "";
 			const livePromptJobs = ready.filter((job) => !job.ready);
 			if (livePromptJobs.length > 0) return textResponse(delivery.livePrompt(livePromptJobs));
 			return buildResultsToolResponse(ready, "wait");

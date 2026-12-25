@@ -17,6 +17,8 @@ const MAX_LISTING = 16 * MiB;
 const MAX_REPOS = 32;
 const IO_BATCH = 32;
 const EXCLUDED_UMBRELLA_DIRS = new Set([".jj", ".cache", "node_modules", "dist", "target", "coverage"]);
+const SHELL_STATE_BUILTIN_RE =
+	/^(?:exit|return|logout|cd|pushd|popd|export|unset|declare|typeset|readonly|local|source|\.|eval|exec|umask|alias|unalias|shopt|set|trap|builtin|command|enable)(?:\s|$)/;
 
 interface Entry {
 	name: string;
@@ -321,6 +323,16 @@ export async function sourceRevision(cwd: string): Promise<string | undefined> {
 	return (await inspectRevision(cwd)).revision;
 }
 
+export async function gitHeadIdentity(cwd: string): Promise<string | undefined> {
+	if (!(await gitRoot(cwd))) return undefined;
+	const inside = await git(cwd, "rev-parse", "--is-inside-work-tree").catch(() => "");
+	if (inside.trim() !== "true") return undefined;
+	const head = await git(cwd, "rev-parse", "--verify", "HEAD").catch(() => undefined);
+	if (head) return head.trim();
+	const sym = await git(cwd, "symbolic-ref", "-q", "HEAD").catch(() => undefined);
+	return sym ? `unborn:${sym.trim()}` : undefined;
+}
+
 function observedExit(result: unknown, isError: boolean): number | undefined {
 	if (!isPlainRecord(result)) return undefined;
 	const details = isPlainRecord(result.details) ? result.details : undefined;
@@ -331,9 +343,72 @@ function observedExit(result: unknown, isError: boolean): number | undefined {
 	return undefined;
 }
 
+export function splitSafeAndClauses(command: string): string[] | undefined {
+	const clauses: string[] = [];
+	let quote: "'" | '"' | undefined;
+	let start = 0;
+
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === "'") {
+			if (ch === "'") quote = undefined;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === "\\") {
+				if (i + 1 >= command.length) return undefined;
+				i++;
+				continue;
+			}
+			if (ch === '"') quote = undefined;
+			continue;
+		}
+		if (ch === "\\") {
+			if (i + 1 >= command.length) return undefined;
+			i++;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (
+			ch === ";" ||
+			ch === "|" ||
+			ch === "\n" ||
+			ch === "\r" ||
+			ch === "(" ||
+			ch === ")" ||
+			ch === "{" ||
+			ch === "}" ||
+			ch === "#" ||
+			ch === "`" ||
+			ch === "<" ||
+			ch === ">" ||
+			(ch === "$" && command[i + 1] === "(")
+		) {
+			return undefined;
+		}
+		if (ch === "&") {
+			if (command[i + 1] !== "&") return undefined;
+			const clause = command.slice(start, i).trim();
+			if (!clause) return undefined;
+			clauses.push(clause);
+			i++;
+			start = i + 1;
+		}
+	}
+
+	if (quote) return undefined;
+	const tail = command.slice(start).trim();
+	if (!tail) return undefined;
+	clauses.push(tail);
+	return clauses;
+}
+
 export class CheckTracker {
 	private edited = false;
-	private readonly pending = new Map<string, CheckResult>();
+	private readonly pending = new Map<string, { items: CheckResult[]; chained: boolean }>();
 	private readonly results: CheckResult[];
 
 	constructor(checks: readonly string[] = []) {
@@ -344,13 +419,46 @@ export class CheckTracker {
 		if (!isPlainRecord(args) || args.run_in_background || args.ready) return;
 		const { command } = args;
 		if (typeof command !== "string") return;
-		const index = this.results.findIndex((r) => r.command === command);
-		if (index < 0) return;
-		const item: CheckResult = { command };
-		this.results[index] = item;
-		this.pending.set(id, item);
+
+		const exactIndex = this.results.findIndex((r) => r.command === command);
+		let matchedIndices: number[];
+		if (exactIndex >= 0) {
+			matchedIndices = [exactIndex];
+		} else {
+			const clauses = splitSafeAndClauses(command);
+			if (!clauses || clauses.length < 2) return;
+			const declaredByCommand = new Map<string, number>();
+			for (let i = 0; i < this.results.length; i++) {
+				const candidate = this.results[i];
+				if (candidate && !declaredByCommand.has(candidate.command)) {
+					declaredByCommand.set(candidate.command, i);
+				}
+			}
+			if (clauses.some((clause) => !declaredByCommand.has(clause) || SHELL_STATE_BUILTIN_RE.test(clause))) {
+				return;
+			}
+			const matched = new Set<number>();
+			for (const clause of clauses) {
+				const index = declaredByCommand.get(clause);
+				if (index !== undefined) matched.add(index);
+			}
+			matchedIndices = [...matched].sort((a, b) => a - b);
+		}
+		if (matchedIndices.length === 0) return;
+
+		const items: CheckResult[] = [];
+		for (const index of matchedIndices) {
+			const existing = this.results[index];
+			if (!existing) continue;
+			const item: CheckResult = { command: existing.command };
+			this.results[index] = item;
+			items.push(item);
+		}
+		this.pending.set(id, { items, chained: exactIndex < 0 });
 		const revision = await sourceRevision(cwd);
-		if (this.pending.has(id)) item.revision = revision;
+		if (this.pending.has(id)) {
+			for (const item of items) item.revision = revision;
+		}
 	}
 
 	end(id: string, tool: string, result: unknown, isError: boolean): void {
@@ -363,17 +471,35 @@ export class CheckTracker {
 			}
 			return;
 		}
-		const item = this.pending.get(id);
-		if (!item) return;
+		const entry = this.pending.get(id);
+		if (!entry?.items.length) return;
 		this.pending.delete(id);
-		item.exitCode = observedExit(result, isError);
+		const code = observedExit(result, isError);
+		if (code === 0) {
+			for (const item of entry.items) item.exitCode = 0;
+			return;
+		}
+		if (!entry.chained && entry.items.length === 1) {
+			const first = entry.items[0];
+			if (first) first.exitCode = code;
+			return;
+		}
+		for (const item of entry.items) {
+			item.exitCode = undefined;
+			item.revision = undefined;
+		}
 	}
 
-	async finish(cwd: string): Promise<PostEditCheck | undefined> {
+	async inspect(cwd: string): Promise<PostEditCheck | undefined> {
 		if (!this.results.length) return this.edited ? { edited: true, verified: false } : undefined;
 		const revision = await sourceRevision(cwd);
-		const check: PostEditCheck = { edited: this.edited, verified: false, results: this.results, revision };
+		const results = this.results.map((r) => ({ ...r }));
+		const check: PostEditCheck = { edited: this.edited, verified: false, results, revision };
 		check.verified = checkStatus(check) === "passed";
 		return check;
+	}
+
+	finish(cwd: string): Promise<PostEditCheck | undefined> {
+		return this.inspect(cwd);
 	}
 }

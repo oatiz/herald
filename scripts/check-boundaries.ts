@@ -26,6 +26,8 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 	"src/git-cas.ts": new Set(["src/safe-path.ts"]),
 	"src/sqlite-ledger.ts": new Set(["src/io.ts"]),
 	"src/context.ts": new Set(),
+	"src/child-context.ts": new Set(),
+	"src/outline.ts": new Set(["src/io.ts"]),
 	"src/verification.ts": new Set(["src/checks.ts", "src/io.ts", "src/types.ts"]),
 	"src/watch.ts": new Set(["src/types.ts"]),
 	"src/compare.ts": new Set(["src/types.ts"]),
@@ -57,6 +59,8 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 		"src/worktree.ts",
 	]),
 	"src/core.ts": new Set([
+		"src/outline.ts",
+		"src/checks.ts",
 		"src/detached.ts",
 		"src/repair.ts",
 		"src/peer.ts",
@@ -156,6 +160,7 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 		"src/types.ts",
 	]),
 	"src/child.ts": new Set([
+		"src/child-context.ts",
 		"src/repair.ts",
 		"src/peer.ts",
 		"src/checks.ts",

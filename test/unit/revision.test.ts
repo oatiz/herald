@@ -4,8 +4,11 @@ import { execFileSync } from "node:child_process";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { buildHeraldCompletions } from "../../src/command-spec.ts";
 import type { HeraldManager } from "../../src/manager.ts";
 import { BranchWatch, workCommand } from "../../src/operations.ts";
+import type { BatchEntry, Review, RunDetails } from "../../src/types.ts";
+import { projectWork } from "../../src/work.ts";
 import { WriteJournal } from "../../src/writeback-store.ts";
 import { details, fixture, writeSession } from "../fixtures/manager.ts";
 
@@ -449,3 +452,303 @@ test("reconcile an uncertain write from actual files without retry or claiming i
 		await f.cleanup();
 	}
 }, 25000);
+
+test("colocated jj worktrees support revision save, diff, export, and compose including jj commit", async () => {
+	const jj = (cwd: string, ...args: string[]) => execFileSync("jj", args, { cwd, encoding: "utf8" }).trim();
+	const f = await fixture(
+		async (launch, signal, update) => {
+			const root = launch.agent.cwd;
+			if (launch.task === "ordinary") {
+				await writeFile(join(root, "api"), "ordinary-v1");
+				await writeFile(join(root, "bin"), new Uint8Array([255, 0, 1]), { mode: 0o755 });
+				await rm(join(root, "old"), { force: true });
+			} else if (launch.task === "committed") {
+				await writeFile(join(root, "other"), "step-1");
+				jj(root, "commit", "-m", "step 1");
+				await writeFile(join(root, "other"), "step-2");
+				await writeFile(join(root, "extra"), "after-commit");
+			}
+			return writeSession(launch, signal, update);
+		},
+		2,
+		{},
+		{},
+		true,
+	);
+	const repo = join(f.cwd, "jj-project");
+	const watch = new BranchWatch();
+	const run = (args: string) => {
+		const ctx: ExtensionContext = {
+			...f.ctx,
+			mode: "tui",
+			ui: { ...f.ctx.ui, confirm: async () => true },
+		};
+		return workCommand("revision", args, ctx, f.pi, f.manager, f.cwd, watch);
+	};
+	try {
+		await mkdir(repo);
+		f.ctx.cwd = repo;
+		f.config.worktree = { backend: "jj" };
+		git(repo, "init", "-q");
+		git(repo, "config", "user.name", "Revision test");
+		git(repo, "config", "user.email", "fixture@example.invalid");
+		git(repo, "config", "core.autocrlf", "false");
+		await writeFile(join(repo, "api"), "HEAD");
+		await writeFile(join(repo, "other"), "HEAD-other");
+		await writeFile(join(repo, "old"), "delete this");
+		await writeFile(join(repo, ".gitignore"), ".env\n");
+		git(repo, "add", "-A");
+		git(repo, "commit", "-qm", "initial");
+		jj(repo, "git", "init", "--colocate");
+		jj(repo, "config", "set", "--repo", "user.name", "Revision test");
+		jj(repo, "config", "set", "--repo", "user.email", "fixture@example.invalid");
+		await writeFile(join(repo, "api"), "unstaged");
+		await writeFile(join(repo, "other"), "base-other");
+		await writeFile(join(repo, "note"), "keep me");
+		await writeFile(join(repo, ".env"), "excluded");
+
+		const batch = await f.manager.dispatch(
+			[
+				{ name: "left", workId: "jj-work", task: "ordinary", workspace: "worktree" },
+				{ name: "right", workId: "jj-work", task: "committed", workspace: "worktree" },
+			],
+			false,
+			f.ctx,
+		);
+		assert.equal(batch.tasks[0].status, "completed", batch.tasks[0].error ?? "left");
+		assert.equal(batch.tasks[1].status, "completed", batch.tasks[1].error ?? "right");
+
+		const leftJob = f.manager.lookup("left");
+		const rightJob = f.manager.lookup("right");
+		assert.equal(leftJob.entry.details?.worktree?.backend, "jj");
+		assert.equal(rightJob.entry.details?.worktree?.backend, "jj");
+
+		const completions = buildHeraldCompletions("revision save ", {
+			mode: "auto",
+			config: { profiles: {} },
+			jobs: [
+				{ id: leftJob.id, ready: true, entry: leftJob.entry, resumable: true },
+				{ id: rightJob.id, ready: true, entry: rightJob.entry, resumable: true },
+			],
+			models: [],
+		});
+		assert.deepEqual(completions?.map((item) => item.label).sort(), ["left", "right"]);
+
+		const pairGroup = projectWork([leftJob.entry, rightJob.entry])[0];
+		assert.equal(pairGroup.state, "worktree ready");
+		assert.match(pairGroup.next, /revision compose/i);
+
+		const leftRef = refOf(await run("save left"));
+		const rightRef = refOf(await run("save right"));
+		assert.notEqual(leftRef, rightRef);
+
+		const leftDiff = await run(`diff ${leftRef}`);
+		assert.match(leftDiff, /-unstaged/);
+		assert.match(leftDiff, /\+ordinary-v1/);
+		assert.doesNotMatch(leftDiff, /keep me|excluded|-HEAD/);
+
+		const rightDiff = await run(`diff ${rightRef}`);
+		assert.match(rightDiff, /-base-other/);
+		assert.match(rightDiff, /\+step-2/);
+		assert.match(rightDiff, /\+after-commit/);
+
+		const leftBase = (await run(`export ${leftRef} base`)).split("\n").at(-1)!;
+		const leftResult = (await run(`export ${leftRef}`)).split("\n").at(-1)!;
+		const rightBase = (await run(`export ${rightRef} base`)).split("\n").at(-1)!;
+		const rightResult = (await run(`export ${rightRef}`)).split("\n").at(-1)!;
+
+		assert.equal(await readFile(join(leftBase, "api"), "utf8"), "unstaged");
+		assert.equal(await readFile(join(leftBase, "other"), "utf8"), "base-other");
+		assert.equal(await readFile(join(leftBase, "old"), "utf8"), "delete this");
+		assert.equal(await readFile(join(leftBase, "note"), "utf8"), "keep me");
+		assert.equal(await readFile(join(rightBase, "other"), "utf8"), "base-other");
+		assert.equal(await readFile(join(leftResult, "api"), "utf8"), "ordinary-v1");
+		assert.deepEqual([...(await readFile(join(leftResult, "bin")))], [255, 0, 1]);
+		assert.ok((await lstat(join(leftResult, "bin"))).mode & 0o100);
+		assert.equal(await readFile(join(rightResult, "other"), "utf8"), "step-2");
+		assert.equal(await readFile(join(rightResult, "extra"), "utf8"), "after-commit");
+
+		const composedRef = refOf(await run(`compose ${leftRef} ${rightRef}`));
+		const composedBase = (await run(`export ${composedRef} base`)).split("\n").at(-1)!;
+		const composedResult = (await run(`export ${composedRef}`)).split("\n").at(-1)!;
+		assert.equal(await readFile(join(composedBase, "api"), "utf8"), "unstaged");
+		assert.equal(await readFile(join(composedBase, "other"), "utf8"), "base-other");
+		assert.equal(await readFile(join(composedBase, "old"), "utf8"), "delete this");
+		assert.equal(await readFile(join(composedResult, "api"), "utf8"), "ordinary-v1");
+		assert.equal(await readFile(join(composedResult, "other"), "utf8"), "step-2");
+		assert.equal(await readFile(join(composedResult, "extra"), "utf8"), "after-commit");
+		assert.equal(await readFile(join(composedResult, "note"), "utf8"), "keep me");
+		assert.deepEqual([...(await readFile(join(composedResult, "bin")))], [255, 0, 1]);
+		assert.ok((await lstat(join(composedResult, "bin"))).mode & 0o100);
+		assert.deepEqual((await readdir(composedResult)).sort(), [".gitignore", "api", "bin", "extra", "note", "other"]);
+	} finally {
+		await f.cleanup();
+	}
+}, 30000);
+
+test("multi-reviewer panels do not mask an inconclusive, failed, or non-independent review behind a later pass", () => {
+	const makeRun = (id: string, overrides: Partial<RunDetails> = {}): BatchEntry => ({
+		workId: "panel",
+		task: "task",
+		status: "completed",
+		name: id,
+		runId: id,
+		agentId: id,
+		details: {
+			task: "task",
+			status: "completed",
+			runId: id,
+			cwd: "/repo",
+			socket: "",
+			attachCommand: "",
+			provider: "",
+			model: "",
+			thinking: "",
+			outcome: "done",
+			...overrides,
+		},
+	});
+	const writer: BatchEntry = {
+		...makeRun("writer", {
+			postEditCheck: {
+				edited: true,
+				verified: true,
+				revision: "r1",
+				results: [{ command: "test", exitCode: 0, revision: "r1" }],
+			},
+		}),
+		checks: ["test"],
+	};
+	const makeReview = (
+		id: string,
+		verdict: Review["verdict"],
+		reviewRevision = "r1",
+		entryOverrides: Partial<BatchEntry> = {},
+	): BatchEntry => ({
+		...makeRun(id, {
+			reviewRevision,
+			handback: { outcome: "done", summary: "review", review: { verdict, reviewedRevision: reviewRevision } },
+		}),
+		purpose: "review",
+		scope: { access: "read" },
+		...entryOverrides,
+	});
+
+	const inconclusive = makeReview("rev-1", "inconclusive");
+	const passLater = makeReview("rev-2", "pass");
+	const maskedInconclusive = projectWork([writer, inconclusive, passLater])[0];
+	assert.equal(maskedInconclusive.state, "review inconclusive");
+	assert.equal(maskedInconclusive.focus, inconclusive);
+
+	const failed = makeReview("rev-fail", "pass", "r1", { status: "failed" });
+	const maskedFailure = projectWork([writer, failed, passLater])[0];
+	assert.equal(maskedFailure.state, "failed");
+	assert.equal(maskedFailure.focus, failed);
+
+	const stale = makeReview("rev-stale", "pass", "old");
+	assert.equal(projectWork([writer, stale, passLater])[0].state, "needs review");
+
+	const selfReview = makeReview("rev-self", "pass", "r1", { agentId: "writer" });
+	assert.equal(projectWork([writer, selfReview, passLater])[0].state, "needs review");
+
+	const passFirst = makeReview("rev-1-pass", "pass");
+	const unanimous = projectWork([writer, passFirst, passLater])[0];
+	assert.equal(unanimous.state, "review passed");
+	assert.equal(unanimous.focus, passLater);
+
+	const quotaFailedEarlier: BatchEntry = {
+		...makeReview("rev-quota", "inconclusive", "r1", { status: "failed", failureKind: "quota" }),
+		details: { ...makeRun("rev-quota", { status: "failed", failureKind: "quota", finishedAt: 100 }).details! },
+	};
+	const sequentialRetryPass: BatchEntry = {
+		...passLater,
+		details: { ...passLater.details!, startedAt: 105, finishedAt: 200 },
+	};
+	const retried = projectWork([writer, quotaFailedEarlier, sequentialRetryPass])[0];
+	assert.equal(retried.state, "review passed");
+	assert.equal(retried.focus, sequentialRetryPass);
+});
+
+test("target-overlap scoping keeps disjoint blocking reviews visible and refuses to certify unreviewed disjoint writers", () => {
+	const makeRun = (id: string, overrides: Partial<RunDetails> = {}): BatchEntry => ({
+		workId: "scoped-work",
+		task: "task",
+		status: "completed",
+		name: id,
+		runId: id,
+		agentId: id,
+		details: {
+			task: "task",
+			status: "completed",
+			runId: id,
+			cwd: "/repo",
+			socket: "",
+			attachCommand: "",
+			provider: "",
+			model: "",
+			thinking: "",
+			outcome: "done",
+			...overrides,
+		},
+	});
+	const makeWriter = (
+		id: string,
+		paths?: string[],
+		timing: { startedAt?: number; finishedAt?: number } = {},
+	): BatchEntry => ({
+		...makeRun(id, {
+			...timing,
+			postEditCheck: {
+				edited: true,
+				verified: true,
+				revision: "r1",
+				results: [{ command: "test", exitCode: 0, revision: "r1" }],
+			},
+		}),
+		checks: ["test"],
+		...(paths ? { scope: { access: "write" as const, paths } } : {}),
+	});
+	const makeReview = (
+		id: string,
+		verdict: Review["verdict"],
+		paths?: string[],
+		timing: { startedAt?: number; finishedAt?: number } = {},
+	): BatchEntry => ({
+		...makeRun(id, {
+			...timing,
+			reviewRevision: "r1",
+			handback: {
+				outcome: "done",
+				summary: "review",
+				review: {
+					verdict,
+					reviewedRevision: "r1",
+					...(verdict === "changes-requested"
+						? { findings: [{ blocking: true, description: "broken invariant" }] }
+						: {}),
+				},
+			},
+		}),
+		purpose: "review",
+		scope: paths ? { access: "read", paths } : { access: "read" },
+	});
+
+	const writerA = makeWriter("writer-a", ["pkg-a"], { startedAt: 10, finishedAt: 20 });
+	const blockA = makeReview("rev-a-block", "changes-requested", ["pkg-a"], { startedAt: 25, finishedAt: 30 });
+	const writerB = makeWriter("writer-b", ["pkg-b"], { startedAt: 35, finishedAt: 40 });
+	const keptBlocking = projectWork([writerA, blockA, writerB])[0];
+	assert.equal(keptBlocking.state, "changes requested");
+	assert.equal(keptBlocking.focus, blockA);
+
+	const passA = makeReview("rev-a-pass", "pass", ["pkg-a"], { startedAt: 25, finishedAt: 30 });
+	const unreviewedB = projectWork([writerA, passA, writerB])[0];
+	assert.equal(unreviewedB.state, "needs review");
+
+	const passB = makeReview("rev-b-pass", "pass", ["pkg-b"], { startedAt: 45, finishedAt: 50 });
+	const bothReviewed = projectWork([writerA, passA, writerB, passB])[0];
+	assert.equal(bothReviewed.state, "review passed");
+
+	const unscopedBlock = makeReview("rev-all-block", "changes-requested", undefined, { startedAt: 25, finishedAt: 30 });
+	const retiredByOverlappingWrite = projectWork([writerA, unscopedBlock, writerB])[0];
+	assert.equal(retiredByOverlappingWrite.state, "needs review");
+});

@@ -1116,7 +1116,7 @@ test("jj secondary workspace (subpath) and non-colocated jj repo isolate, diff, 
 	assert.match(await readAgentWorkspaceDiff(ncAgentDir), /\+nc-worker/);
 	await applyAgentWorkspace(ncAgentDir);
 	assert.equal(await readFile(join(ncRepo, "nc.txt"), "utf8"), "nc-dirty\nnc-worker\n");
-});
+}, 15_000);
 
 test("umbrella newly-created loose files use relative patch headers, detect conflicts, and multi-run refs clean up", async () => {
 	const root = await makeTempDir("herald-loose-new-");

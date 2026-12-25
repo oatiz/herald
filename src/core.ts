@@ -1,8 +1,11 @@
+import { execFile } from "node:child_process";
 import { existsSync, type FSWatcher, watch } from "node:fs";
 import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { allowsMcpTools, CHILD_EXCLUDED_TOOLS, modelChoice } from "./config.ts";
+import { gitHeadIdentity, sourceRevision } from "./checks.ts";
+import { allowsMcpTools, allowsSkillTool, CHILD_EXCLUDED_TOOLS, type CodemodeOnlyMode, modelChoice } from "./config.ts";
 import {
 	type CoreClient,
 	CoreError,
@@ -15,6 +18,7 @@ import {
 import { DETACHED_REF, type DetachedWorkRecord } from "./detached.ts";
 import { type EmacsExecRunner, splitHandoffTerminalInEmacs } from "./emacs.ts";
 import { errorMessage, readJson, readOptional, WakeSignal, writeJsonAtomic } from "./io.ts";
+import { buildTargetFilesOutline } from "./outline.ts";
 import type { PeerChildConfig } from "./peer.ts";
 import {
 	applyReport,
@@ -25,10 +29,11 @@ import {
 	readChildResult,
 } from "./protocol.ts";
 import { validateRepairPath } from "./repair.ts";
-import { scopeBrief } from "./scope.ts";
+import { resolveScope, scopeBrief } from "./scope.ts";
 import {
 	type HeraldLaunchConfig,
 	type ModelChoice,
+	measurePrefix,
 	type RunDetails,
 	sanitizeInline,
 	type TaskPurpose,
@@ -98,11 +103,17 @@ export interface CoreLaunch {
 	workspace?: Workspace;
 	isolated?: boolean;
 	reviewTarget?: string;
+	previousReviewHead?: string;
+	contextFiles?: string[];
 	exclusiveGroup?: string;
 	repairPath?: string;
 	peerConfig?: PeerChildConfig;
 	selection: ModelChoice & {
 		allowedTools?: string[];
+		excludedTools?: string[];
+		disableSkills?: boolean;
+		codemodeOnly?: CodemodeOnlyMode;
+		preflightChecks?: string[];
 		systemPrompt?: string;
 		sources: HeraldLaunchConfig["sources"];
 	};
@@ -380,6 +391,7 @@ function buildChildEnvironment(
 	launch: CoreLaunch,
 	systemPromptFile: string | undefined,
 	host: HostEnvironment,
+	reviewSnapshot?: { snapshotRevision: string; snapshotHead?: string },
 ): Record<string, string> {
 	if (launch.handoff) {
 		const env: Record<string, string> = {
@@ -396,7 +408,10 @@ function buildChildEnvironment(
 	}
 
 	const { runDir, sessionFile, selection } = launch;
-	const childChecks = launch.repairPath !== undefined ? [] : (launch.checks ?? []);
+	const childChecks =
+		launch.repairPath !== undefined
+			? []
+			: [...new Set([...(selection.preflightChecks ?? []), ...(launch.checks ?? [])])];
 	const env: Record<string, string> = {
 		PI_HERALD_CHILD: "1",
 		PI_HERALD_PURPOSE: launch.purpose ?? "execute",
@@ -412,6 +427,12 @@ function buildChildEnvironment(
 	}
 	if (launch.peerConfig && launch.repairPath === undefined) {
 		env.PI_HERALD_PEERS = JSON.stringify(launch.peerConfig);
+	}
+	if (reviewSnapshot !== undefined) {
+		env.PI_HERALD_REVIEW_SNAPSHOT_REVISION = reviewSnapshot.snapshotRevision;
+		if (reviewSnapshot.snapshotHead !== undefined) {
+			env.PI_HERALD_REVIEW_SNAPSHOT_HEAD = reviewSnapshot.snapshotHead;
+		}
 	}
 
 	const requiresStrictModelCheck =
@@ -435,6 +456,9 @@ function buildChildEnvironment(
 	if (launch.forked) {
 		env.PI_HERALD_FORKED = "1";
 	}
+	if (selection.codemodeOnly) {
+		env.PI_HERALD_CODEMODE_ONLY = selection.codemodeOnly === "lookup" ? "lookup" : "1";
+	}
 	return env;
 }
 
@@ -444,6 +468,7 @@ function buildTerminalRunParams(
 	extensionPath: string,
 	systemPromptFile: string | undefined,
 	host: HostEnvironment,
+	reviewSnapshot?: { snapshotRevision: string; snapshotHead?: string },
 ): Record<string, unknown> {
 	const { agent, runDir, sessionDir, sessionFile, selection } = launch;
 	const slug =
@@ -463,7 +488,20 @@ function buildTerminalRunParams(
 	if (launch.handoff) {
 		if (systemPromptFile) cliFlags.push(["--append-system-prompt", systemPromptFile]);
 	} else {
-		cliFlags.push(["--exclude-tools", CHILD_EXCLUDED_TOOLS], ["--extension", extensionPath]);
+		const excludeList = selection.excludedTools?.length ? selection.excludedTools.join(",") : CHILD_EXCLUDED_TOOLS;
+		cliFlags.push(
+			["--exclude-tools", excludeList],
+			["--no-themes"],
+			["--no-prompt-templates"],
+			["--extension", extensionPath],
+		);
+		if (
+			launch.repairPath !== undefined ||
+			selection.disableSkills === true ||
+			(selection.disableSkills === undefined && !allowsSkillTool(selection.allowedTools))
+		) {
+			cliFlags.push(["--no-skills"]);
+		}
 	}
 	if (launch.repairPath !== undefined || !allowsMcpTools(selection.allowedTools)) {
 		cliFlags.push(["--no-mcp"]);
@@ -477,7 +515,7 @@ function buildTerminalRunParams(
 			`@${path.join(runDir, "task.md")}`,
 		],
 		cwd: agent.cwd,
-		env: buildChildEnvironment(launch, systemPromptFile, host),
+		env: buildChildEnvironment(launch, systemPromptFile, host, reviewSnapshot),
 		name: `h-${slug}-${intent.runId.slice(0, 8)}`,
 		parent: intent.parentTerminalId,
 		no_parent: !intent.parentTerminalId || launch.outliveParent === true,
@@ -684,6 +722,279 @@ async function terminateAndConfirmExit(
 	}
 }
 
+const execFileAsync = promisify(execFile);
+const REVIEW_GIT_TIMEOUT_MS = 10_000;
+const REVIEW_GIT_MAX_BUFFER = 4 * 1024 * 1024;
+const REVIEW_SNAPSHOT_MAX_BYTES = 1024 * 1024;
+const REVIEW_INLINE_DIFF_MAX_BYTES = 32 * 1024;
+const REVIEW_SNAPSHOT_TRUNCATED_SUFFIX = "\n[Diff snapshot truncated at 1 MiB; use read on individual files.]\n";
+const REVIEW_GIT_PREFIX = [
+	"--no-optional-locks",
+	"--no-replace-objects",
+	"--literal-pathspecs",
+	"-c",
+	"core.fsmonitor=false",
+	"-c",
+	"core.hooksPath=/dev/null",
+] as const;
+const REVIEW_BASE_REFS = ["origin/HEAD", "refs/heads/main", "refs/heads/master"] as const;
+
+async function runReviewGit(
+	cwd: string,
+	args: readonly string[],
+	signal?: AbortSignal,
+): Promise<{ ok: boolean; stdout: string; truncated?: boolean }> {
+	signal?.throwIfAborted();
+	try {
+		const { stdout } = await execFileAsync("git", [...REVIEW_GIT_PREFIX, ...args], {
+			cwd,
+			env: {
+				PATH: process.env.PATH,
+				LC_ALL: "C",
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_ATTR_NOSYSTEM: "1",
+				GIT_ALLOW_PROTOCOL: "",
+				GIT_NO_LAZY_FETCH: "1",
+			},
+			encoding: "utf8",
+			timeout: REVIEW_GIT_TIMEOUT_MS,
+			maxBuffer: REVIEW_GIT_MAX_BUFFER,
+			signal,
+		});
+		return { ok: true, stdout };
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		const partial =
+			error && typeof error === "object" && "stdout" in error && typeof error.stdout === "string" ? error.stdout : "";
+		const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+		if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && partial) {
+			return { ok: true, stdout: partial, truncated: true };
+		}
+		return { ok: false, stdout: "" };
+	}
+}
+
+function snapshotCandidate(diffHeading: string, diffText: string): string | undefined {
+	const trimmed = diffText.trim();
+	if (!trimmed || trimmed === "(no diff)" || trimmed.startsWith("(unavailable:")) return undefined;
+	return `Diff (${diffHeading}):\n\`\`\`diff\n${trimmed}\n\`\`\``;
+}
+
+export async function captureReviewSnapshotInfo(
+	cwd: string,
+	runDir: string,
+	scopePaths?: readonly string[],
+	signal?: AbortSignal,
+	previousReviewHead?: string,
+): Promise<{ diffPath: string; snapshotRevision: string; snapshotHead?: string; inlineDiff?: string } | undefined> {
+	const inside = await runReviewGit(cwd, ["rev-parse", "--is-inside-work-tree"], signal);
+	if (!inside.ok || inside.stdout.trim() !== "true") return undefined;
+
+	const realCwd = await realpath(cwd).catch(() => cwd);
+	let effectivePaths: string[] = ["."];
+	let scopeFailed = false;
+	if (scopePaths?.length) {
+		const resolved = await resolveScope(realCwd, { access: "read", paths: [...scopePaths] }).catch(() => undefined);
+		if (resolved) {
+			effectivePaths = resolved.roots.map((root) => path.relative(realCwd, root) || ".");
+		} else {
+			effectivePaths = [...scopePaths];
+			scopeFailed = true;
+		}
+	}
+
+	const [revBefore, headBefore] = await Promise.all([sourceRevision(realCwd), gitHeadIdentity(realCwd)]);
+	signal?.throwIfAborted();
+
+	const pathArgs = ["--", ...effectivePaths];
+	const headRes = await runReviewGit(cwd, ["rev-parse", "--verify", "HEAD"], signal);
+	const headOid = headRes.ok ? headRes.stdout.trim() : "";
+	const headRef = headOid ? (await runReviewGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], signal)).stdout.trim() : "";
+
+	const statusRes = await runReviewGit(cwd, ["status", "--short", "--untracked-files=all", ...pathArgs], signal);
+	let statusText: string;
+	if (!statusRes.ok) {
+		statusText = "(unavailable: git status failed)";
+	} else if (statusRes.truncated) {
+		const trimmed = statusRes.stdout.trimEnd();
+		statusText = trimmed ? `${trimmed}\n[status output truncated]` : "[status output truncated]";
+	} else {
+		statusText = statusRes.stdout.trimEnd() || "(clean)";
+	}
+
+	let logText = "(no commits)";
+	if (headOid) {
+		const logRes = await runReviewGit(cwd, ["log", "-n", "10", "--oneline", "--no-decorate", ...pathArgs], signal);
+		if (!logRes.ok) {
+			logText = "(unavailable: git log failed)";
+		} else if (logRes.truncated) {
+			const trimmed = logRes.stdout.trimEnd();
+			logText = trimmed ? `${trimmed}\n[log output truncated]` : "[log output truncated]";
+		} else {
+			logText = logRes.stdout.trimEnd() || "(no commits)";
+		}
+	}
+
+	let diffHeading = "working tree";
+	let diffText = "";
+	if (headOid) {
+		const working = await runReviewGit(
+			cwd,
+			["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", ...pathArgs],
+			signal,
+		);
+		if (!working.ok) {
+			diffText = "(unavailable: git diff failed)";
+		} else if (working.truncated) {
+			diffText = `${working.stdout.trimEnd()}\n[working diff truncated]`;
+		} else if (working.stdout.trim()) {
+			diffText = working.stdout.trimEnd();
+		} else {
+			let capturedBranchDiff = false;
+			for (const baseRef of REVIEW_BASE_REFS) {
+				const resolved = await runReviewGit(cwd, ["rev-parse", "--verify", `${baseRef}^{commit}`], signal);
+				if (!resolved.ok) continue;
+				const mergeBaseRes = await runReviewGit(cwd, ["merge-base", resolved.stdout.trim(), "HEAD"], signal);
+				const mergeBase = mergeBaseRes.ok ? mergeBaseRes.stdout.trim() : "";
+				if (mergeBase && mergeBase !== headOid) {
+					diffHeading = `${mergeBase}..HEAD`;
+					const branchDiff = await runReviewGit(
+						cwd,
+						["diff", "--no-ext-diff", "--no-textconv", "--no-color", `${mergeBase}..HEAD`, ...pathArgs],
+						signal,
+					);
+					if (!branchDiff.ok) {
+						diffText = "(unavailable: git diff failed)";
+					} else if (branchDiff.truncated) {
+						diffText = `${branchDiff.stdout.trimEnd()}\n[diff output truncated]`;
+					} else {
+						diffText = branchDiff.stdout.trimEnd();
+					}
+					capturedBranchDiff = true;
+					break;
+				}
+			}
+			if (!capturedBranchDiff) {
+				diffHeading = "HEAD";
+				const showHead = await runReviewGit(
+					cwd,
+					["show", "--stat", "--patch", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", ...pathArgs],
+					signal,
+				);
+				if (!showHead.ok) {
+					diffText = "(unavailable: git diff failed)";
+				} else if (showHead.truncated) {
+					diffText = `${showHead.stdout.trimEnd()}\n[diff output truncated]`;
+				} else {
+					diffText = showHead.stdout.trimEnd();
+				}
+			}
+		}
+	} else {
+		diffHeading = "staged + unstaged";
+		const staged = await runReviewGit(
+			cwd,
+			["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", ...pathArgs],
+			signal,
+		);
+		const unstaged = await runReviewGit(
+			cwd,
+			["diff", "--no-ext-diff", "--no-textconv", "--no-color", ...pathArgs],
+			signal,
+		);
+		if (!staged.ok || !unstaged.ok) {
+			diffText = "(unavailable: git diff failed)";
+		} else {
+			diffText = [
+				staged.truncated ? `${staged.stdout.trimEnd()}\n[diff output truncated]` : staged.stdout.trimEnd(),
+				unstaged.truncated ? `${unstaged.stdout.trimEnd()}\n[diff output truncated]` : unstaged.stdout.trimEnd(),
+			]
+				.filter(Boolean)
+				.join("\n");
+		}
+	}
+
+	let incrementalSection: string[] = [];
+	let inlineSource = snapshotCandidate(diffHeading, diffText);
+	if (
+		headOid &&
+		previousReviewHead &&
+		/^[0-9a-f]{40,64}$/i.test(previousReviewHead) &&
+		previousReviewHead !== headOid
+	) {
+		const validPrev = await runReviewGit(cwd, ["rev-parse", "--verify", `${previousReviewHead}^{commit}`], signal);
+		if (validPrev.ok) {
+			const inc = await runReviewGit(
+				cwd,
+				["diff", "--no-ext-diff", "--no-textconv", "--no-color", previousReviewHead, ...pathArgs],
+				signal,
+			);
+			if (inc.ok && !inc.truncated && inc.stdout.trim()) {
+				const incTrimmed = inc.stdout.trimEnd();
+				incrementalSection = [
+					"",
+					`## Incremental Diff Since Last Review (${previousReviewHead.slice(0, 12)})`,
+					incTrimmed,
+				];
+				inlineSource = `Incremental diff since last reviewed commit ${previousReviewHead.slice(0, 12)}:\n\`\`\`diff\n${incTrimmed}\n\`\`\``;
+			}
+		}
+	}
+
+	const sections = [
+		"# Git Review Snapshot",
+		headOid ? `HEAD: ${headOid}${headRef ? ` (${headRef})` : ""}` : "HEAD: (unborn)",
+		...(scopePaths?.length ? [`Scope: ${scopePaths.join(", ")}`] : []),
+		"",
+		"## Status",
+		statusText,
+		"",
+		"## Recent Commits",
+		logText,
+		...incrementalSection,
+		"",
+		`## Diff (${diffHeading})`,
+		diffText || "(no diff)",
+		"",
+	];
+
+	let snapshot = sections.join("\n");
+	if (Buffer.byteLength(snapshot, "utf8") > REVIEW_SNAPSHOT_MAX_BYTES) {
+		const suffixBytes = Buffer.byteLength(REVIEW_SNAPSHOT_TRUNCATED_SUFFIX, "utf8");
+		const prefix = measurePrefix(snapshot, REVIEW_SNAPSHOT_MAX_BYTES - suffixBytes, Number.MAX_SAFE_INTEGER).text;
+		snapshot = prefix + REVIEW_SNAPSHOT_TRUNCATED_SUFFIX;
+	}
+
+	const diffPath = path.resolve(runDir, "changes.diff");
+	await writeFile(diffPath, snapshot, { mode: 0o600 });
+	const [revAfter, headAfter] = await Promise.all([sourceRevision(realCwd), gitHeadIdentity(realCwd)]);
+	const stable =
+		!scopeFailed &&
+		revBefore !== undefined &&
+		headBefore !== undefined &&
+		revBefore === revAfter &&
+		headBefore === headAfter;
+	const snapshotRevision = stable ? revBefore : "drifted";
+	const inlineDiff =
+		inlineSource && Buffer.byteLength(inlineSource, "utf8") <= REVIEW_INLINE_DIFF_MAX_BYTES ? inlineSource : undefined;
+	return {
+		diffPath,
+		snapshotRevision,
+		...(stable && { snapshotHead: headBefore }),
+		...(inlineDiff && { inlineDiff }),
+	};
+}
+
+export async function captureReviewGitSnapshot(
+	cwd: string,
+	runDir: string,
+	scopePaths?: readonly string[],
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	return (await captureReviewSnapshotInfo(cwd, runDir, scopePaths, signal))?.diffPath;
+}
+
 export function coreExecutor(
 	extensionPath: string,
 	configPath: string,
@@ -701,11 +1012,29 @@ export function coreExecutor(
 
 		const systemPromptFile = systemPrompt !== undefined ? path.join(runDir, "system-prompt.md") : undefined;
 		const header = launch.handoff ? "# Handed-off task" : "# Delegated task";
-		const checks =
-			launch.repairPath === undefined && launch.checks?.length
-				? `\n## Declared checks\n\nAfter edits, run each exact command separately with foreground bash. Report any missing evidence.\n${JSON.stringify(launch.checks)}\n`
-				: "";
-		const taskDocument = `${header}\n\n${task}\n${scopeBrief(launch.scope, launch.isolated === true, launch.reviewTarget)}${checks}`;
+		const effectiveChecks =
+			launch.repairPath === undefined
+				? [...new Set([...(selection.preflightChecks ?? []), ...(launch.checks ?? [])])]
+				: [];
+		const checks = effectiveChecks.length
+			? `\n## Declared checks\n\nAfter edits, run declared checks verbatim with foreground bash (individually or chained with &&). Report any missing evidence.\n${JSON.stringify(effectiveChecks)}\n`
+			: "";
+		const reviewSnapshot =
+			launch.purpose === "review" && !launch.reviewTarget
+				? await captureReviewSnapshotInfo(agent.cwd, runDir, launch.scope?.paths, signal, launch.previousReviewHead)
+				: undefined;
+		const reviewDiffPath = reviewSnapshot?.diffPath;
+		const inlineReviewBlock = reviewSnapshot?.inlineDiff
+			? `\n## Pre-captured review diff (full snapshot also at ${reviewDiffPath})\n\n${reviewSnapshot.inlineDiff}\n`
+			: "";
+		const outlineTargets =
+			!launch.handoff && launch.purpose !== "review" && launch.repairPath === undefined
+				? [...(launch.contextFiles ?? []), ...(launch.scope?.paths ?? [])]
+				: undefined;
+		const outlineBlock = outlineTargets?.length
+			? ((await buildTargetFilesOutline(agent.cwd, outlineTargets)) ?? "")
+			: "";
+		const taskDocument = `${header}\n\n${task}\n${scopeBrief(launch.scope, launch.isolated === true, launch.reviewTarget, reviewDiffPath)}${inlineReviewBlock}${outlineBlock}${checks}`;
 
 		const taskWrite = writeFile(path.join(runDir, "task.md"), taskDocument, { mode: 0o600 });
 		const promptWrite =
@@ -762,7 +1091,7 @@ export function coreExecutor(
 			publish(details);
 		};
 
-		const runParams = buildTerminalRunParams(launch, intent, extensionPath, systemPromptFile, host);
+		const runParams = buildTerminalRunParams(launch, intent, extensionPath, systemPromptFile, host, reviewSnapshot);
 		const target = await launchOrReconcileTerminal(client, intent, runParams, runDir, signal);
 
 		const resultPath = path.join(runDir, "result.json");

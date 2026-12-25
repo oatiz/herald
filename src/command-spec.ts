@@ -348,7 +348,12 @@ const completeRevision: CommandCompleter = ({ argPrefix, priorArgs, currentToken
 			currentToken,
 			agents.filter(({ entry, ready }) => {
 				const tree = entry.details?.worktree;
-				return ready && tree?.state === "ready" && tree.backend === "git" && tree.kind === "single-repo";
+				return (
+					ready &&
+					tree?.state === "ready" &&
+					(tree.backend === "git" || tree.backend === "jj") &&
+					tree.kind === "single-repo"
+				);
 			}),
 			false,
 		);

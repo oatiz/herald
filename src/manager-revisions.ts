@@ -895,7 +895,7 @@ export class RevisionService {
 			const job = this.host.lookup(request.agent);
 			const { agentId } = this.host.requireWorktreeAgent(job);
 			if (!this.host.savableTree(job, origin)) {
-				throw new Error("Save a finished, successful Git worktree from the current repository root.");
+				throw new Error("Save a finished, successful Git or colocated jj worktree from the current repository root.");
 			}
 			return this.host.withRevisionLeases(
 				[job],

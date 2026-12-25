@@ -493,7 +493,7 @@ export async function recover(entry: BatchEntry, runDir: string): Promise<boolea
 		entry.status = entry.details.status;
 		if (entry.status === "failed") {
 			entry.error = report.error ?? `Child exited (${exitCode?.trim()}).`;
-			entry.failureKind = "runtime";
+			entry.failureKind = report.failureKind ?? "runtime";
 		}
 		return true;
 	}
@@ -617,6 +617,10 @@ async function restoreRun(baseDir: string, runId: string, background: boolean, w
 		warn(message);
 	}
 
+	if (isTerminal(entry.status) && entry.settledAt === undefined && entry.details?.finishedAt === undefined) {
+		const stateStat = await ignoreNotFound(stat(path.join(dir, "state.json")), undefined);
+		if (stateStat?.mtimeMs !== undefined) entry.settledAt = stateStat.mtimeMs;
+	}
 	return { id: runId, dir, entry, background, ready: true, consumed: false };
 }
 
@@ -634,8 +638,21 @@ export async function restoreBatch(
 		throw new Error("Invalid batch manifest");
 	}
 
+	const manifestPath = path.join(baseDir, "batches", `${batchId}.json`);
+	const manifestStat = await ignoreNotFound(stat(manifestPath), undefined);
 	const background = manifest.background === true;
 	const jobs = await Promise.all(manifest.runIds.map((runId) => restoreRun(baseDir, runId, background, warn)));
+	for (const job of jobs) {
+		job.entry.batchId ??= batchId;
+		if (
+			isTerminal(job.entry.status) &&
+			job.entry.settledAt === undefined &&
+			job.entry.details?.finishedAt === undefined &&
+			manifestStat?.mtimeMs !== undefined
+		) {
+			job.entry.settledAt = manifestStat.mtimeMs;
+		}
+	}
 	return { id: batchId, background, jobs };
 }
 

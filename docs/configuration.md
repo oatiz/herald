@@ -116,6 +116,9 @@ Each profile can define:
 - `systemPrompt` or `systemPromptFile`: inline role prompt or Markdown file resolved relative to `config.json`'s real directory
 - `tools.allow`: allowlist enforced on declarations, direct calls, and `codemode` calls
 - `allowResume`: set `false` to require a fresh session for each task
+- `skills`: optional boolean override to enable (`true`) or disable (`false`, passing `--no-skills`) skill loading regardless of tool allowlist
+- `codemodeOnly`: when `true` and `codemode` is permitted, hides all allowed data-plane tools from direct declarations and lists their TypeScript declarations and guidelines in `<codemode>`; when `"lookup"` and `codemode` is permitted, hides search/discovery tools (`fffind`, `ffgrep`, `fff-multi-grep`, `grep`, `find`, `ls`) into `<codemode>` so searches batch in `codemode` while `read`, `edit`, `write`, and `bash` remain direct
+- `preflightChecks`: exact foreground Bash commands prepended to `checks` on writable tasks for this profile
 - `exclusiveGroup`: profiles naming the same resource cannot run at the same time under one parent. Use 1–64 letters, digits, underscores, periods or hyphens, starting with a letter or digit. Set `false` for no group.
 
 All profiles allow resume and have no exclusive group by default. Names such as `reviewer` and `operator` have no special behavior. Use the same group for differently named roles that operate the same resource. This coordinates workers within a parent, not across Pi processes.
@@ -160,5 +163,7 @@ Herald children cannot invoke `subagent`, `subagent_herdr`, `herald`, `herald_ma
 For `purpose: "review"` or `scope: { access: "read" }`, Herald intersects the profile with its read tools. Without a profile allowlist, the worker gets `group:read` and installed helpers such as `fffind`, `ffgrep`, and `load_skill`. An empty allowlist still permits only `herald_report`. Even a `coder` profile cannot enable shell, editing, Codemode, or MCP in these tasks. Run checks that require a shell separately in Main or in a write task. Scope paths do not restrict which files a read tool can see.
 
 When no MCP tools are permitted, Herald passes `--no-mcp` to skip MCP startup.
+When skills are disabled for a task (via `skills: false`, or when `load_skill` is in the host catalog and not permitted by `tools.allow`), Herald also passes `--no-skills`. Headless workers always pass `--no-themes`, `--no-prompt-templates`, and pre-computed `--exclude-tools`.
+If you install `npm:pi-smart-compact` for automatic worker context cleanup and compaction, include `"package:pi-smart-compact"` in restrictive profile `tools.allow` lists so those workers can access its tools.
 
 Tool policy limits calls, not operating system access. A role with `bash` can modify files even without `edit` or `write`. See [delegation](delegation.md) for scheduling and review rules.

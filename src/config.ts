@@ -39,6 +39,7 @@ const THINKING_LEVEL_SET = new Set<string>(THINKING_LEVELS);
 
 export const TASK_THINKING_LEVELS = [...THINKING_LEVELS, "inherit"] as const;
 export type TaskThinkingLevel = (typeof TASK_THINKING_LEVELS)[number];
+export type CodemodeOnlyMode = true | "lookup";
 
 const optional = Type.Optional;
 const nonBlankString = Type.String({ pattern: "\\S" });
@@ -260,6 +261,69 @@ export function allowsMcpTools(allowedTools?: readonly string[]): boolean {
 	return false;
 }
 
+export function allowsSkillTool(allowedTools?: readonly string[]): boolean {
+	if (allowedTools === undefined) return true;
+	for (const entry of allowedTools) {
+		const { kind, pattern } = parseToolSelector(entry);
+		if (kind === "package" || kind === "extension") return true;
+		if (kind !== "name") continue;
+		if (!pattern.includes("*")) {
+			if (pattern === "load_skill") return true;
+			continue;
+		}
+		if (compilePatternMatcher(pattern)("load_skill")) return true;
+	}
+	return false;
+}
+
+export function allowsSkillsForTask(
+	allowedTools: readonly string[] | undefined,
+	tools: readonly PolicyTool[],
+	profileSkills?: boolean,
+): boolean {
+	if (profileSkills !== undefined) return profileSkills;
+	if (allowedTools === undefined) return true;
+	const rules = toolRules(allowedTools);
+	if (tools.some((tool) => tool.name === "load_skill")) {
+		return tools.some((tool) => tool.name === "load_skill" && rules.some((rule) => rule.matches(tool)));
+	}
+	if (tools.some((tool) => tool.name === "read")) {
+		return tools.some((tool) => tool.name === "read" && rules.some((rule) => rule.matches(tool)));
+	}
+	return allowsSkillTool(allowedTools);
+}
+
+const CORE_BUILTIN_TOOLS = new Set([
+	"read",
+	"bash",
+	"edit",
+	"write",
+	"grep",
+	"find",
+	"ls",
+	"powershell",
+	"codemode",
+	"tool_search",
+]);
+
+export function computeChildExcludedTools(
+	allowedTools: readonly string[] | undefined,
+	tools: readonly PolicyTool[],
+): string[] {
+	const excluded = new Set<string>(NESTED_DELEGATION_TOOLS);
+	if (allowedTools === undefined) return [...excluded];
+	const rules = toolRules(allowedTools);
+	for (const tool of tools) {
+		if (!tool.name || excluded.has(tool.name) || !CORE_BUILTIN_TOOLS.has(tool.name)) {
+			continue;
+		}
+		if (!rules.some((rule) => rule.matches(tool))) {
+			excluded.add(tool.name);
+		}
+	}
+	return [...excluded];
+}
+
 // ---------------------------------------------------------------------------
 // Configuration schema & file loading
 // ---------------------------------------------------------------------------
@@ -287,6 +351,9 @@ const profilesSchema = Type.Record(
 	strictObject({
 		description: nonBlankString,
 		allowResume: optional(Type.Boolean()),
+		skills: optional(Type.Boolean()),
+		codemodeOnly: optional(Type.Union([Type.Boolean(), Type.Literal("lookup")])),
+		preflightChecks: optional(Type.Array(nonBlankString, { minItems: 1, maxItems: 8 })),
 		exclusiveGroup: optional(
 			Type.Union([Type.Literal(false), Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$" })]),
 		),
@@ -1121,13 +1188,28 @@ export function resolveHeraldTask(
 	}
 
 	const isReadOnly = params.purpose === "review" || params.scope?.access === "read";
+	const allowedTools = resolveAllowedTools(profile?.tools?.allow, tools, isReadOnly);
+	const excludedTools = computeChildExcludedTools(allowedTools, tools);
+	const extraExcluded = excludedTools.length > NESTED_DELEGATION_TOOLS.size;
+	const disableSkills = !allowsSkillsForTask(allowedTools, tools, profile?.skills);
+	const hasCodemode =
+		allowedTools === undefined ||
+		toolRules(allowedTools).some((rule) => tools.some((tool) => tool.name === "codemode" && rule.matches(tool)));
+	const codemodeOnly: CodemodeOnlyMode | undefined =
+		hasCodemode && (profile?.codemodeOnly === true || profile?.codemodeOnly === "lookup")
+			? profile.codemodeOnly
+			: undefined;
 
 	return {
 		provider,
 		model,
 		thinking,
 		sources,
-		allowedTools: resolveAllowedTools(profile?.tools?.allow, tools, isReadOnly),
+		allowedTools,
+		...(extraExcluded && { excludedTools }),
+		disableSkills,
+		...(codemodeOnly && { codemodeOnly }),
+		...(!isReadOnly && profile?.preflightChecks?.length && { preflightChecks: [...profile.preflightChecks] }),
 		systemPrompt: profile?.systemPrompt,
 	};
 }

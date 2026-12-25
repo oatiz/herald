@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { registerChildReporter } from "../../src/child.ts";
+import { sourceRevision } from "../../src/checks.ts";
+import { registerChild, registerChildReporter } from "../../src/child.ts";
 import { observedChoice } from "../../src/config.ts";
 import {
 	formatHandbackMarkdown,
@@ -15,7 +16,8 @@ import {
 	readSteerAck,
 	requestSteer,
 } from "../../src/protocol.ts";
-import { readSessionMetrics } from "../../src/storage.ts";
+import { readSessionMetrics, recover } from "../../src/storage.ts";
+import type { BatchEntry } from "../../src/types.ts";
 
 const parseStatusOutcome = (text: string) => parsePlainHandback(text).outcome;
 const sendSteer = async (dir: string, message: string, signal?: AbortSignal, timeoutMs?: number) => {
@@ -1061,6 +1063,440 @@ test("a changed checkout during review cannot retain a passing verdict", async (
 		assert.equal(result?.handback?.review?.verdict, "inconclusive");
 		assert.equal(result?.reviewRevision, undefined);
 		assert.doesNotMatch(result?.output ?? "", /review: pass/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("registerChildReporter classifies zero-token gateway quota banners and quota errors as failureKind quota", async () => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), "herald-quota-"));
+	try {
+		const banner =
+			"⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 9h31m23s.";
+
+		const runQuotaCase = async (name: string, entries: SessionEntry[]) => {
+			const file = path.join(dir, `${name}.json`);
+			const h = createFakeHarness(dir);
+			registerChildReporter(h.pi, file);
+			await h.emit("session_start");
+			h.setEntries(entries);
+			await h.emit("agent_settled", { aborted: false });
+			return readChildResult(file);
+		};
+
+		const turn1 = await runQuotaCase("turn1", [
+			makeAssistantEntry("q1", banner, { stopReason: "stop", usage: makeUsage(0, 0, 0) }),
+		]);
+		assert.equal(turn1?.status, "failed");
+		assert.equal(turn1?.failureKind, "quota");
+		assert.match(turn1?.error ?? "", /Third-party quota reached/);
+		assert.equal(turn1?.outcome, undefined);
+		assert.equal(turn1?.handback, undefined);
+
+		const turnN = await runQuotaCase("turnN", [
+			makeAssistantEntry("a1", "Working on task.", { usage: makeUsage(400, 100, 0.02) }),
+			makeAssistantEntry("q2", banner, { stopReason: "stop", usage: makeUsage(0, 0, 0) }),
+		]);
+		assert.equal(turnN?.status, "failed");
+		assert.equal(turnN?.failureKind, "quota");
+		assert.equal(turnN?.usage?.input, 400);
+
+		const errQuota = await runQuotaCase("err-quota", [
+			makeAssistantEntry("e1", "", {
+				stopReason: "error",
+				errorMessage: "RESOURCE_EXHAUSTED: quota exceeded",
+			}),
+		]);
+		assert.equal(errQuota?.status, "failed");
+		assert.equal(errQuota?.failureKind, "quota");
+		assert.equal(errQuota?.error, "RESOURCE_EXHAUSTED: quota exceeded");
+
+		const errRuntime = await runQuotaCase("err-runtime", [
+			makeAssistantEntry("e2", "", { stopReason: "error", errorMessage: "Internal server error" }),
+		]);
+		assert.equal(errRuntime?.status, "failed");
+		assert.equal(errRuntime?.failureKind, undefined);
+		assert.equal(errRuntime?.error, "Internal server error");
+
+		const syntheticNoUsage = await runQuotaCase("no-usage", [
+			makeAssistantEntry("s1", "Status: done\nDocumented quota exceeded handling."),
+		]);
+		assert.equal(syntheticNoUsage?.status, "completed");
+		assert.equal(syntheticNoUsage?.failureKind, undefined);
+		assert.equal(syntheticNoUsage?.outcome, "done");
+
+		const nonZeroUsage = await runQuotaCase("nonzero-usage", [
+			makeAssistantEntry("s2", "Status: done\nAdded rate limit exceeded test.", {
+				usage: makeUsage(120, 40, 0.005),
+			}),
+		]);
+		assert.equal(nonZeroUsage?.status, "completed");
+		assert.equal(nonZeroUsage?.failureKind, undefined);
+
+		const runDir = path.join(dir, "recover-quota");
+		await mkdir(runDir);
+		await writeFile(path.join(runDir, "exit-code"), "0\n");
+		await writeFile(path.join(runDir, "result.json"), await readFile(path.join(dir, "turn1.json"), "utf8"));
+		const quotaEntry: BatchEntry = {
+			task: "quota task",
+			status: "running",
+			details: {
+				status: "running",
+				task: "quota task",
+				cwd: dir,
+				runId: "run-1",
+				socket: "sock",
+				attachCommand: "attach",
+				provider: "p",
+				model: "m",
+				thinking: "medium",
+			},
+		};
+		assert.equal(await recover(quotaEntry, runDir), true);
+		assert.equal(quotaEntry.status, "failed");
+		assert.equal(quotaEntry.failureKind, "quota");
+		assert.equal(quotaEntry.details?.failureKind, "quota");
+
+		const runtimeRunDir = path.join(dir, "recover-runtime");
+		await mkdir(runtimeRunDir);
+		await writeFile(path.join(runtimeRunDir, "exit-code"), "0\n");
+		await writeFile(
+			path.join(runtimeRunDir, "result.json"),
+			await readFile(path.join(dir, "err-runtime.json"), "utf8"),
+		);
+		const runtimeEntry: BatchEntry = {
+			...quotaEntry,
+			status: "running",
+			failureKind: undefined,
+			error: undefined,
+			details: { ...quotaEntry.details!, status: "running", failureKind: undefined },
+		};
+		assert.equal(await recover(runtimeEntry, runtimeRunDir), true);
+		assert.equal(runtimeEntry.status, "failed");
+		assert.equal(runtimeEntry.failureKind, "runtime");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("registerChildReporter passes launch.purpose into parsePlainHandback for JSON fallback", async () => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), "herald-json-purpose-"));
+	try {
+		const execFile = path.join(dir, "exec.json");
+		const execHarness = createFakeHarness(dir);
+		registerChildReporter(execHarness.pi, execFile, { purpose: "execute" });
+		await execHarness.emit("session_start");
+		execHarness.setEntries([
+			makeAssistantEntry("a1", JSON.stringify({ outcome: "done", summary: "done", review: { verdict: "pass" } })),
+		]);
+		await execHarness.emit("agent_settled", { aborted: false });
+		const execResult = await readChildResult(execFile);
+		assert.equal(execResult?.status, "completed");
+		assert.equal(execResult?.outcome, "unknown");
+
+		const reviewFile = path.join(dir, "review.json");
+		const reviewHarness = createFakeHarness(dir);
+		registerChildReporter(reviewHarness.pi, reviewFile, { purpose: "review" });
+		await reviewHarness.emit("session_start");
+		reviewHarness.setEntries([
+			makeAssistantEntry("a2", JSON.stringify({ outcome: "done", summary: "looks good", review: { verdict: "pass" } })),
+		]);
+		await reviewHarness.emit("agent_settled", { aborted: false });
+		const reviewResult = await readChildResult(reviewFile);
+		assert.equal(reviewResult?.status, "completed");
+		assert.equal(reviewResult?.outcome, "done");
+		assert.equal(reviewResult?.handback?.review?.verdict, "pass");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("herald_report gates done once per unverified post-edit check state and allows verified && chains or partial", async () => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), "herald-report-gate-"));
+	const cwd = path.join(dir, "repo");
+	await mkdir(cwd);
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", ...args], { cwd });
+		assert.equal(result.exitCode, 0, result.stderr.toString());
+	};
+	try {
+		git("init", "-q");
+		git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-q", "--allow-empty", "-m", "init");
+
+		const checks = ["bun test", "bun run check"];
+		const file = path.join(dir, "result.json");
+		const h = createFakeHarness(cwd);
+		registerChildReporter(h.pi, file, { purpose: "execute", checks });
+		await h.emit("session_start");
+		const tool = h.tools.get(HANDBACK_TOOL_NAME)!;
+
+		const preEdit = await tool.execute(
+			"r-pre",
+			{ outcome: "done", summary: "No edits needed." } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		assert.equal(preEdit.terminate, true);
+		assert.notEqual(preEdit.isError, true);
+		await h.emit("turn_start", {});
+
+		await h.emit("tool_execution_start", { toolCallId: "e1", toolName: "edit", args: { path: "a.ts" } });
+		await writeFile(path.join(cwd, "a.ts"), "export const x = 1;\n");
+		await h.emit("tool_execution_end", { toolCallId: "e1", toolName: "edit", isError: false, result: {} });
+
+		const firstGate = await tool.execute(
+			"r-1",
+			{ outcome: "done", summary: "Edited file." } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		assert.equal(firstGate.isError, true);
+		assert.equal(firstGate.terminate, undefined);
+		assert.match((firstGate.content[0] as { text: string }).text, /Declared post-edit checks are not yet confirmed/);
+
+		const secondSameState = await tool.execute(
+			"r-2",
+			{ outcome: "done", summary: "Edited file anyway." } as never,
+			undefined,
+			undefined,
+			h.ctx as never,
+		);
+		assert.equal(secondSameState.terminate, true);
+		assert.notEqual(secondSameState.isError, true);
+		await h.emit("turn_start", {});
+
+		await h.emit("tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "bun test" } });
+		await h.emit("tool_execution_end", {
+			toolCallId: "b1",
+			toolName: "bash",
+			isError: false,
+			result: { structuredContent: { exit_code: 0 } },
+		});
+		const partialGate = await tool.execute(
+			"r-3",
+			{ outcome: "done", summary: "Ran one check." } as never,
+			undefined,
+			undefined,
+			h.ctx as never,
+		);
+		assert.equal(partialGate.isError, true);
+		assert.equal(partialGate.terminate, undefined);
+
+		const partialOk = await tool.execute(
+			"r-partial",
+			{ outcome: "partial", summary: "Second check pending." } as never,
+			undefined,
+			undefined,
+			h.ctx as never,
+		);
+		assert.equal(partialOk.terminate, true);
+		assert.notEqual(partialOk.isError, true);
+		await h.emit("turn_start", {});
+
+		await h.emit("tool_execution_start", {
+			toolCallId: "b2",
+			toolName: "bash",
+			args: { command: "bun test && bun run check" },
+		});
+		await h.emit("tool_execution_end", {
+			toolCallId: "b2",
+			toolName: "bash",
+			isError: false,
+			result: { structuredContent: { exit_code: 0 } },
+		});
+		const verifiedDone = await tool.execute(
+			"r-done",
+			{ outcome: "done", summary: "All checks verified." } as never,
+			undefined,
+			undefined,
+			h.ctx as never,
+		);
+		assert.equal(verifiedDone.terminate, true);
+		assert.notEqual(verifiedDone.isError, true);
+		h.setEntries([makeAssistantEntry("a-end", null, { stopReason: "toolUse" })]);
+		await h.emit("agent_settled", { aborted: false });
+		const finalResult = await readChildResult(file);
+		assert.equal(finalResult?.postEditCheck?.verified, true);
+
+		const nonGitDir = await mkdtemp(path.join(os.tmpdir(), "herald-nongit-gate-"));
+		try {
+			const nonGitFile = path.join(nonGitDir, "result.json");
+			const nh = createFakeHarness(nonGitDir);
+			registerChildReporter(nh.pi, nonGitFile, { purpose: "execute", checks: ["bun test"] });
+			await nh.emit("session_start");
+			await nh.emit("tool_execution_start", { toolCallId: "e1", toolName: "edit", args: { path: "x.ts" } });
+			await nh.emit("tool_execution_end", { toolCallId: "e1", toolName: "edit", isError: false, result: {} });
+			await nh.emit("tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "bun test" } });
+			await nh.emit("tool_execution_end", {
+				toolCallId: "b1",
+				toolName: "bash",
+				isError: false,
+				result: { structuredContent: { exit_code: 0 } },
+			});
+			const nonGitTool = nh.tools.get(HANDBACK_TOOL_NAME)!;
+			const nonGitRes = await nonGitTool.execute(
+				"r-ng",
+				{ outcome: "done", summary: "Passed in non-git." } as never,
+				undefined,
+				undefined,
+				nh.ctx as never,
+			);
+			assert.equal(nonGitRes.terminate, true);
+			assert.notEqual(nonGitRes.isError, true);
+		} finally {
+			await rm(nonGitDir, { recursive: true, force: true });
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("reviewSnapshotRevision binds snapshot capture to child startup and downgrades pass on mismatch or drift", async () => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), "herald-review-snap-rev-"));
+	try {
+		const cwd = path.join(dir, "repo");
+		await mkdir(cwd);
+		for (const argv of [
+			["init", "-q"],
+			["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "initial"],
+		]) {
+			assert.equal(Bun.spawnSync(["git", ...argv], { cwd }).exitCode, 0);
+		}
+		const initialRev = await sourceRevision(cwd);
+		assert.ok(initialRev);
+
+		const matchedFile = path.join(dir, "matched-result.json");
+		const matchedHarness = createFakeHarness(cwd);
+		registerChildReporter(matchedHarness.pi, matchedFile, {
+			purpose: "review",
+			reviewSnapshotRevision: initialRev,
+		});
+		await matchedHarness.emit("session_start");
+		await matchedHarness.tools
+			.get(HANDBACK_TOOL_NAME)!
+			.execute(
+				"r-match",
+				{ outcome: "done", summary: "checked", review: { verdict: "pass" } } as never,
+				undefined,
+				undefined,
+				matchedHarness.ctx as never,
+			);
+		await matchedHarness.emit("agent_settled", { aborted: false });
+		const matchedResult = await readChildResult(matchedFile);
+		assert.equal(matchedResult?.handback?.review?.verdict, "pass");
+		assert.equal(matchedResult?.reviewRevision, initialRev);
+
+		await writeFile(path.join(cwd, "changed.ts"), "export const v = 1;\n");
+
+		const mismatchFile = path.join(dir, "mismatch-result.json");
+		const mismatchHarness = createFakeHarness(cwd);
+		const prevEnv = {
+			PI_HERALD_RESULT: process.env.PI_HERALD_RESULT,
+			PI_HERALD_PURPOSE: process.env.PI_HERALD_PURPOSE,
+			PI_HERALD_CHECKS: process.env.PI_HERALD_CHECKS,
+			PI_HERALD_REVIEW_SNAPSHOT_REVISION: process.env.PI_HERALD_REVIEW_SNAPSHOT_REVISION,
+			PI_HERALD_SYSTEM_PROMPT_FILE: process.env.PI_HERALD_SYSTEM_PROMPT_FILE,
+			PI_HERALD_OWNER_PID: process.env.PI_HERALD_OWNER_PID,
+			PI_HERALD_REPAIR_PATH: process.env.PI_HERALD_REPAIR_PATH,
+			PI_HERALD_ALLOWED_TOOLS: process.env.PI_HERALD_ALLOWED_TOOLS,
+			PI_HERALD_PEERS: process.env.PI_HERALD_PEERS,
+		};
+		try {
+			process.env.PI_HERALD_RESULT = mismatchFile;
+			process.env.PI_HERALD_PURPOSE = "review";
+			process.env.PI_HERALD_CHECKS = "[]";
+			process.env.PI_HERALD_REVIEW_SNAPSHOT_REVISION = initialRev;
+			delete process.env.PI_HERALD_SYSTEM_PROMPT_FILE;
+			delete process.env.PI_HERALD_OWNER_PID;
+			delete process.env.PI_HERALD_REPAIR_PATH;
+			delete process.env.PI_HERALD_ALLOWED_TOOLS;
+			delete process.env.PI_HERALD_PEERS;
+			await registerChild(mismatchHarness.pi);
+		} finally {
+			for (const [k, v] of Object.entries(prevEnv)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+		await mismatchHarness.emit("session_start");
+		await mismatchHarness.tools
+			.get(HANDBACK_TOOL_NAME)!
+			.execute(
+				"r-mismatch",
+				{ outcome: "done", summary: "checked", review: { verdict: "pass" } } as never,
+				undefined,
+				undefined,
+				mismatchHarness.ctx as never,
+			);
+		await mismatchHarness.emit("agent_settled", { aborted: false });
+		const mismatchResult = await readChildResult(mismatchFile);
+		assert.equal(mismatchResult?.handback?.review?.verdict, "inconclusive");
+		assert.equal(
+			mismatchResult?.handback?.review?.missingEvidence,
+			"Checkout changed or became unavailable during review. Review again.",
+		);
+		assert.equal(mismatchResult?.reviewRevision, undefined);
+		assert.doesNotMatch(mismatchResult?.output ?? "", /review: pass/);
+
+		const driftedFile = path.join(dir, "drifted-result.json");
+		const driftedHarness = createFakeHarness(cwd);
+		registerChildReporter(driftedHarness.pi, driftedFile, {
+			purpose: "review",
+			reviewSnapshotRevision: "drifted",
+		});
+		await driftedHarness.emit("session_start");
+		await driftedHarness.tools
+			.get(HANDBACK_TOOL_NAME)!
+			.execute(
+				"r-drifted",
+				{ outcome: "done", summary: "checked", review: { verdict: "pass" } } as never,
+				undefined,
+				undefined,
+				driftedHarness.ctx as never,
+			);
+		await driftedHarness.emit("agent_settled", { aborted: false });
+		const driftedResult = await readChildResult(driftedFile);
+		assert.equal(driftedResult?.handback?.review?.verdict, "inconclusive");
+		assert.equal(driftedResult?.reviewRevision, undefined);
+
+		const headRepo = path.join(dir, "head-repo");
+		await mkdir(headRepo);
+		for (const argv of [
+			["init", "-q"],
+			["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "c1"],
+			["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "c2"],
+		]) {
+			assert.equal(Bun.spawnSync(["git", ...argv], { cwd: headRepo }).exitCode, 0);
+		}
+		const revBeforeReset = await sourceRevision(headRepo);
+		const headBeforeReset = Bun.spawnSync(["git", "rev-parse", "--verify", "HEAD"], { cwd: headRepo })
+			.stdout.toString()
+			.trim();
+		assert.equal(Bun.spawnSync(["git", "reset", "--soft", "HEAD~1"], { cwd: headRepo }).exitCode, 0);
+		assert.equal(await sourceRevision(headRepo), revBeforeReset);
+		const softResetFile = path.join(dir, "soft-reset-result.json");
+		const softResetHarness = createFakeHarness(headRepo);
+		registerChildReporter(softResetHarness.pi, softResetFile, {
+			purpose: "review",
+			reviewSnapshotRevision: revBeforeReset,
+			reviewSnapshotHead: headBeforeReset,
+		});
+		await softResetHarness.emit("session_start");
+		await softResetHarness.tools
+			.get(HANDBACK_TOOL_NAME)!
+			.execute(
+				"r-soft-reset",
+				{ outcome: "done", summary: "checked", review: { verdict: "pass" } } as never,
+				undefined,
+				undefined,
+				softResetHarness.ctx as never,
+			);
+		await softResetHarness.emit("agent_settled", { aborted: false });
+		const softResetResult = await readChildResult(softResetFile);
+		assert.equal(softResetResult?.handback?.review?.verdict, "inconclusive");
+		assert.equal(softResetResult?.reviewRevision, undefined);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

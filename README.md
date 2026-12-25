@@ -22,6 +22,8 @@ pi install "$PWD"
 
 Alternatively, add the absolute path to this checkout to the `packages` array in Pi's settings. Reload Pi after installation. Configure a working model in Pi and start Core with `hc server start` if needed.
 
+For long-running workers, we also recommend installing [`pi-smart-compact`](https://www.npmjs.com/package/pi-smart-compact) with `pi install npm:pi-smart-compact` for automatic context cleanup and compaction. If a profile uses a restrictive `tools.allow` list, include `"package:pi-smart-compact"` so those workers can use it.
+
 ## Quick start
 
 Ask Pi to delegate a small read-only task, for example: “Use Herald to read the README in this checkout and summarize the installation steps. Do not modify any files.”

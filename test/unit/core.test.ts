@@ -187,9 +187,13 @@ test("live and recovered exits require exact zero and a completed report to publ
 test("coreExecutor passes --no-mcp when allowedTools excludes MCP and sets PI_HERALD_FORKED when forked", async () => {
 	const root = await realpath(await mkdtemp("/var/tmp/hc-launch-flags-"));
 	try {
-		const captureLaunch = async (patch: { allowedTools?: string[]; forked?: boolean }) => {
+		const captureLaunch = async (patch: { allowedTools?: string[]; disableSkills?: boolean; forked?: boolean }) => {
 			const { worker, terminal } = fixture(root);
-			worker.selection = { ...worker.selection, allowedTools: patch.allowedTools };
+			worker.selection = {
+				...worker.selection,
+				allowedTools: patch.allowedTools,
+				...(patch.disableSkills !== undefined && { disableSkills: patch.disableSkills }),
+			};
 			worker.forked = patch.forked;
 			await mkdir(worker.runDir, { recursive: true });
 			await writeFile(
@@ -225,6 +229,23 @@ test("coreExecutor passes --no-mcp when allowedTools excludes MCP and sets PI_HE
 
 		const unrestrictedRun = await captureLaunch({ allowedTools: undefined });
 		assert.equal(unrestrictedRun.argv?.includes("--no-mcp"), false);
+		assert.ok(readOnlyRun.argv?.includes("--no-skills"));
+		assert.ok(mcpRun.argv?.includes("--no-skills"));
+		assert.ok(readOnlyRun.argv?.includes("--no-themes"));
+		assert.ok(readOnlyRun.argv?.includes("--no-prompt-templates"));
+		assert.equal(unrestrictedRun.argv?.includes("--no-skills"), false);
+
+		const explicitSkillRun = await captureLaunch({ allowedTools: ["group:read", "load_skill"] });
+		assert.equal(explicitSkillRun.argv?.includes("--no-skills"), false);
+
+		const skillRun = await captureLaunch({ allowedTools: ["extension:*"] });
+		assert.equal(skillRun.argv?.includes("--no-skills"), false);
+
+		const resolvedReadSkillsRun = await captureLaunch({
+			allowedTools: ["group:read", "fffind"],
+			disableSkills: false,
+		});
+		assert.equal(resolvedReadSkillsRun.argv?.includes("--no-skills"), false);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

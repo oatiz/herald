@@ -17,7 +17,7 @@ herald({background: true, tasks: [
 ]})
 herald_manage({action: "list"})
 herald_manage({action: "steer", agent: "api", message: "Keep the previous default page size."})
-herald_wait({agents: ["api", "audit"], until: "all", timeout: 120})
+herald_wait({agents: ["api", "audit"], until: "all"})
 herald_manage({action: "result", agent: "audit"})
 // Isolated parallel edits in temporary Git/Jujutsu worktrees:
 herald({tasks: [
@@ -29,7 +29,7 @@ herald_manage({action: "apply", agent: "impl-a"})
 herald_manage({action: "discard", agent: "impl-b"})
 ```
 
-Background dispatch returns a batch ID, names and run IDs, not final answers. `status`, `result`, `stop` and `steer` accept an agent name, agent ID or a specific run ID. Names resolve to the latest run on this branch. `result` can be read again. `herald_wait` defaults to `all`; timing out or cancelling the wait leaves workers running. Timeout is in seconds.
+Background dispatch returns a batch ID, names and run IDs, not final answers. `status`, `result`, `stop` and `steer` accept an agent name, agent ID or a specific run ID. Names resolve to the latest run on this branch. `result` can be read again. `herald_wait` defaults to `all` and blocks until completion when `timeout` is omitted; timing out or cancelling the wait leaves workers running. Timeout is in seconds (repeated short-timeout polls on the same running target are coalesced automatically).
 
 Foreground dispatch and `herald_wait` return compact reports, not launch diagnostics. Each run gets up to 4 KiB and 100 lines, sharing Pi's 50 KiB / 2,000-line limit. A clipped or omitted report does not count as read by `wait`; the worker remains eligible for a completion notice. Use `herald_manage({action: "result", agent: "<run ID>"})` for one handback with Pi's full output budget and its run directory. If that reply is still clipped, inspect the saved `result.json` or `/herald details`. Launch settings, usage and session paths remain available in the inspector and batch archive.
 
@@ -103,7 +103,7 @@ herald({tasks: [
 ]})
 ```
 
-The pack contains only the strings you supply. Files are references, not automatic uploads. The serialized pack is limited to 16 KiB. Do not include secrets.
+The pack contains only the strings you supply. Supported source paths in `context.files` (and `scope.paths`) also receive a compact host-extracted line-numbered symbol map on writable tasks. The serialized pack is limited to 16 KiB. Do not include secrets.
 
 Use unique earlier names in `after`. An unambiguous earlier run on this branch also works. Forward references, handoffs and isolated dependents are not supported. A failed, incomplete or blocked result, pending patch, failed review or unverified declared check stops the dependent before launch. No job applies a patch automatically. Use `list` or `status` to inspect the queue.
 
@@ -114,6 +114,8 @@ Set `workspace: "worktree"` on write tasks to isolate edits in a temporary Git o
 When a worker settles, Herald saves net changes to `changes.patch` and disposes of empty checkouts. Inspect changes with `herald_manage({action: "diff", agent, paths?})`. Apply them with `herald_manage({action: "apply", agent, keepWorkspace?})` or discard them with `herald_manage({action: "discard", agent})`. Herald checks all members for conflicts before writing. Read-only and review tasks cannot request a new isolated checkout.
 
 After a resume, select the run that owns the current workspace. An older run or a different parent branch cannot apply or discard a newer patch. A fork also requires the selected run to own the current child history. Resuming a fork does not qualify it as an independent reviewer.
+
+When a settled worktree agent has accumulated a large context window, pass `fromWorktree: "<agent>"` with `workspace: "worktree"` on a fresh task instead of `resume` to seed a new isolated worktree from the settled files and a compact relay summary without carrying old conversation history.
 
 For an umbrella directory, keep changes inside the selected repositories or in regular files outside any repository. Herald skips symbolic links, hidden directories, build directories, and most dotfiles outside repositories. The loose-file scan supports up to 200 files, 16 directory levels, and 16 MiB per file. An incomplete scan of the original directory prevents launch. If the scan fails at settlement, Herald reports the error and keeps the checkout. Copy out any work you need before discarding it.
 

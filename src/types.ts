@@ -112,7 +112,8 @@ export interface WorkspaceReport {
 	autoInitializedJj?: string[];
 }
 
-export type FailureKind = "rejected" | "launch" | "runtime" | "exit-unconfirmed" | "recovery";
+export type ChildFailureKind = "runtime" | "quota";
+export type FailureKind = "rejected" | "launch" | ChildFailureKind | "exit-unconfirmed" | "recovery";
 export type HeraldConfigSource = "argument" | "branch" | "profile" | "parent" | "baseline" | "preset";
 
 export interface ModelChoice {
@@ -231,6 +232,7 @@ export interface RunDetails extends ModelTrace {
 	terminalId?: string;
 	prompt?: { kind?: string; message: string };
 	stopReason?: string;
+	failureKind?: ChildFailureKind;
 	outcome?: TaskOutcome;
 	handback?: Handback;
 	supersededReports?: number;
@@ -246,6 +248,7 @@ export interface RunDetails extends ModelTrace {
 	worktree?: WorkspaceReport;
 	postEditCheck?: PostEditCheck;
 	reviewRevision?: string;
+	reviewHead?: string;
 }
 
 export const REVISION_REF = /^v:[0-9a-f]{24}$/;
@@ -269,6 +272,9 @@ export interface BatchEntry {
 	workId?: string;
 	workGoal?: string;
 	candidateGroupId?: string;
+	batchId?: string;
+	admittedAt?: number;
+	settledAt?: number;
 	originCwd?: string;
 	purpose?: TaskPurpose;
 	scope?: TaskScope;
@@ -453,6 +459,7 @@ const FAILURE_LABELS: Record<FailureKind, string> = {
 	rejected: "rejected",
 	launch: "launch failed",
 	runtime: "runtime failed",
+	quota: "quota exceeded",
 	"exit-unconfirmed": "exit unconfirmed",
 	recovery: "recovery failed",
 };

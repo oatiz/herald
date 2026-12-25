@@ -66,14 +66,14 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 	"src/admission.ts": new Set([
 		"src/types.ts",
 		"src/io.ts",
+		"src/config.ts",
 		"src/artifacts.ts",
 		"src/agent-catalog.ts",
 		"src/model-router.ts",
 		"src/context.ts",
 		"src/scope.ts",
 		"src/storage.ts",
-		"src/snap-store.ts",
-		"src/ephemeral.ts",
+		"src/peer.ts",
 	]),
 	"src/projection.ts": new Set([
 		"src/types.ts",

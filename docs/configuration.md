@@ -1,169 +1,170 @@
 # Configuration
 
-Without a configuration file, the default profile list is empty. Named roles are not built in. To enable the examples below, copy [profiles.example.json](../profiles.example.json) to `herald/config.json` under Pi's agent directory, normally `~/.pi/agent`. Do not overwrite an existing file.
+Herald requires zero configuration to start. Without a `config.json` file, Herald loads 7 bundled agents, defaults to `mode: "auto"` and `maxConcurrent: 3`, and auto-symlinks gitignored `node_modules` and `.venv` directories into isolated checkouts.
 
-The supplied `coder` and `auditor` profiles need no additional extensions and inherit the active model and thinking level. Omit `model` and `thinking` in a profile to inherit. The special string `"inherit"` is a task argument, not a profile model ID.
+## Bundled agents
 
-## Edit settings
+Herald ships 7 agents under `src/bundled-agents/`:
 
-In the TUI, open `/herald config [session|global]` or press `g` / `,` inside the `Alt+H` panel, even before dispatching a task. `Tab` (or clicking the tab header) switches between **Session** and **Global**. Use ↑↓ to select a row, `Enter` to edit, `R` / `Backspace` to reset, and `Esc` to go back.
+| Agent | Authority | Tier | Diversity | Resume | `codemodeOnly` | Extra notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `coder` | `write` | `deep` | `inherit` | `true` | `lookup` | Full implementation, debugging, and verification |
+| `coder-fast` | `write` | `fast` | `inherit` | `true` | `lookup` | Scoped edits, renames, and mechanical refactors |
+| `reviewer` | `read` | `deep` | `cross-family` | `false` | `false` | Static read-only defect review with structured verdicts |
+| `verifier` | `verify` | `deep` | `cross-family` | `false` | `lookup` | Adversarial reproduction and tests in a disposable checkout |
+| `scout` | `read` | `fast` | `inherit` | `true` | `true` | Fast read-only codebase search and call-site tracing |
+| `researcher` | `read` | `balanced` | `inherit` | `true` | `lookup` | Primary-source local and web research (`package:pi-web-access`) |
+| `operator` | `write` | `deep` | `cross-family` | `true` | `false` | Native GUI automation via `mcp:cua-driver` (`exclusiveGroup: desktop`) |
 
-- **Session** manages branch-scoped overrides without touching `config.json`: switch delegation mode (`solo`, `auto`, `lead`, or `R` to reset to global default) and set temporary model/thinking overrides per profile (or `<default>` for unprofiled tasks) via the fuzzy model/preset picker (`Tab` cycles supported thinking levels inline).
-- **Global** reads and atomically writes `herald/config.json` (preserving symlinks and untouched fields) and hot-applies changes live to the running session without requiring `/reload`: edit default `mode`, `maxConcurrent` (`1–16`, `+`/`-` or `Enter`), `allowCrossProviderResume`, `worktree.backend` / `autoInitJj`, profile models/`@preset`/`allowResume` (`a`), create or delete profiles (`+ New profile` wizard with `read-only`, `read-shell`, `coder`, or `unrestricted` tool templates; `D` to delete), and create, edit, or delete unused `@modelPresets`. Press `r` to reload from disk if edited externally.
+Optional package, MCP, and extension selectors declared on bundled agents (such as `package:pi-web-access`, `package:@ff-labs/pi-fff`, `package:pi-smart-compact`, `package:realtasks`, and `mcp:cua-driver`) are skipped automatically if those extensions are not installed on your machine.
 
-For fresh tasks, explicit arguments take precedence over the branch profile default, then the loaded global profile and Main. The launch records `branch` for values from the branch default. Resumes keep their own baseline and per-agent preferences.
+## Three-layer agent catalog
 
-## Global options
+`src/agent-catalog.ts` resolves agents with strict precedence from highest to lowest:
 
-| Optional key | Default | Behavior |
-| --- | --- | --- |
-| `mode` | `"auto"` | Delegation guidance for the parent |
-| `sharedPromptFile` | none | Markdown instructions for the parent in every mode and all workers, including those without a profile. |
-| `leadPromptFile` | none | Additional parent instructions only while the current branch is in `lead` mode. |
-| `strategies` | none | Named [Lead strategies](#lead-strategies) with instructions and optional Work preferences. |
-| `strategy` | off | Name of the default strategy. Must exist in `strategies`. |
-| `maxConcurrent` | `3` | Shared foreground and background slots per parent, from 1 to 16 |
-| `allowCrossProviderResume` | `false` | Explicitly authorize sending existing child history to another provider on resume. Prefer a fresh agent when in doubt. |
-| `modelPresets` | none | Named pairs of model and thinking level. See [model presets](models.md#model-presets). |
-| `profiles` | none | Named [roles and tool policies](#profiles). |
-| `worktree` | none | Isolated Git/Jujutsu checkout settings for `workspace: "worktree"` (`backend`, `autoInitJj`, `copyFiles`, `symlinkDirs`, `setup`, `setupTimeoutSec`, `maxAutoRepos`). |
+1. Project layer: `<projectRoot>/.pi/herald/agents/` (loaded only when the project is trusted; symlinks must stay inside `<projectRoot>`).
+2. User layer: `~/.pi/agent/herald/agents/` (plus legacy `profiles` in `config.json` for transitional compatibility).
+3. Bundled layer: `src/bundled-agents/*.md`.
 
-## Worktree isolation (`worktree`)
+Run `/herald agents reload` after adding or editing agent files to reload the catalog without restarting Pi.
 
-Configure optional defaults under the top-level `worktree` object when using `workspace: "worktree"`:
+### Full `.md` definitions vs sparse `.yml` overlays
 
-- `backend`: `"auto"` (default: uses colocated `jj` when `.jj/` exists and `jj >= 0.46`, otherwise `git >= 2.42`), `"jj"`, or `"git"`
-- `autoInitJj`: when `backend: "jj"` and `.jj/` is absent, runs `jj git init --colocate` (with a `.jj/herald-auto-init` marker) unless disabled (`false`) or gated off by linked worktrees, submodules, or Git LFS (falls back to `"git"`)
-- `copyFiles`: relative file paths copied into each isolated checkout (defaults to `.env`, `.env.local`, `.env.development.local`, `.env.test.local`, `mise.local.toml`, `.dev.vars`)
-- `symlinkDirs`: relative gitignored directory paths symlinked into each checkout (unlinked safely before cleanup)
-- `setup`: shell command run in the new checkout before the worker starts (output logged to `setup.log`; failures roll back the checkout)
-- `setupTimeoutSec`: setup command timeout in seconds (`1..3600`, default `120`)
-- `maxAutoRepos`: max child repositories automatically included in a plain-folder umbrella directory when `scope.paths` is omitted (`1..64`, default `8`)
+Each agent file uses its filename stem as the agent name (matching `^[a-z][a-z0-9_-]{0,63}$`). Do not place both `<name>.md` and `<name>.yml` in the same directory.
 
-## Prompt files
+Use a `.yml` (or `.yaml`) file to override specific fields on an existing lower-layer agent without duplicating its prompt:
 
-To opt in, add `"sharedPromptFile": "shared.md"` or `"leadPromptFile": "lead.md"` at the top level of `config.json`. No files are discovered by name. Paths resolve beside the real config file, even through symlinks. Configured files must be readable and nonblank. Only share instructions suitable for every worker and provider.
+```yaml
+# ~/.pi/agent/herald/agents/coder.yml
+preset: primary
+```
 
-Reload Pi after changing configuration or prompts. Profiles-only files remain valid. A worker receives shared text before its role, not the Lead instructions. Resumes load the updated prompt files without invalidating the existing worker session. Prompts do not grant tools or permissions.
+Overlay rules:
 
-## Lead strategies
+- A `.yml` overlay cannot exist without a matching agent in a lower layer.
+- A `.yml` overlay cannot set `systemPrompt` or `systemPromptFile`. Use a `.md` file to replace the prompt body.
+- Set an optional field to `null` in a `.yml` overlay to clear it (for example, `preset: null` or `exclusiveGroup: null`).
+- Setting `preset` clears inherited `model` and `thinking`; setting `model` or `thinking` clears inherited `preset`.
 
-Mode guides when to delegate. A strategy tells the Lead how to approach the work. A profile describes one worker. Strategies do not replace the built-in delegation policy, `sharedPromptFile` or `leadPromptFile`.
+Use a `.md` file with YAML frontmatter and a Markdown prompt body to define a new agent or replace a bundled agent in full:
 
-Start with [four examples](../strategies.example.json) or add your own to `herald/config.json` in the Pi agent directory:
+```markdown
+---
+name: docs-writer
+description: Draft and verify technical documentation.
+authority: artifact
+tier: balanced
+allowResume: true
+tools: { allow: [read, codemode, package:@ff-labs/pi-fff] }
+---
+
+Write concise documentation verified against source files.
+Publish output files through herald_artifact only.
+```
+
+Supported agent fields: `name`, `description`, `authority` (`read`, `artifact`, `verify`, `write`), `tier` (`deep`, `balanced`, `fast`), `diversity` (`inherit`, `cross-family`), `preset`, `model`, `thinking`, `allowResume`, `skills`, `codemodeOnly` (`true`, `false`, or `"lookup"`), `exclusiveGroup`, `preflightChecks` (1 to 8 commands), and `tools: { allow: [...] }`.
+
+### Authority tool ceilings
+
+`enforceAuthorityToolCeiling` enforces hard security limits regardless of what a user or project file declares:
+
+- Nested delegation tools (`herald`, `herald_ctl`, `herald_space`, `herald_manage`, `herald_wait`, `subagent`, `subagent_herdr`) are stripped on all authorities.
+- `read` and `artifact` strip `bash`, `powershell`, `edit`, `write`, `group:write`, `package:realtasks`, wildcard tool names, and mutating `mcp:*` server namespaces. They keep `group:read`, `codemode`, `load_skill`, `fffind`, `ffgrep`, `package:pi-web-access`, `package:@ff-labs/pi-fff`, `package:pi-smart-compact`, and MCP read-only resource tools (`read_mcp_resource`, `list_mcp_resources`, `list_mcp_resource_templates`).
+- `read` also strips `herald_artifact`.
+
+### Importing external agents
+
+Herald never auto-loads external agent directories. Run `/herald agents import` to discover and preview Markdown agents from Claude (`.claude/agents`) and Cursor (`.cursor/agents`). Discovery skips untrusted project directories and ignores all symbolic links.
+
+## Global `config.json`
+
+Optional global settings live at `~/.pi/agent/herald/config.json` (or `<PI_CODING_AGENT_DIR>/herald/config.json`). Copy [profiles.example.json](../profiles.example.json) as a slim starting file if you want custom modes, worktree defaults, or `modelPresets`:
 
 ```json
 {
-  "mode": "lead",
-  "strategy": "feature",
-  "strategies": {
-    "feature": {
-      "description": "Agree on the API and check the combined result.",
-      "prompt": "Clarify the interface first. Split independent changes. Include a client test against the API."
+  "mode": "auto",
+  "maxConcurrent": 4,
+  "worktree": {
+    "backend": "auto",
+    "symlinkDirs": ["node_modules", ".venv"]
+  },
+  "modelPresets": {
+    "primary": {
+      "model": "provider/flagship-model",
+      "thinking": "high",
+      "fallback": "primary-backup"
     },
-    "diagnose": {
-      "description": "Reproduce the failure before proposing a fix.",
-      "promptFile": "strategies/diagnose.md",
-      "prefer": { "readyPair": "manual", "failedCheck": "draft", "passedCheck": "inspect" }
+    "primary-backup": {
+      "model": "backup-provider/flagship-model",
+      "thinking": "high"
     }
   }
 }
 ```
 
-Create `strategies/diagnose.md` beside the real config before loading this example. Write ordinary instructions such as “Reproduce the error first. List the observed facts, then explain the smallest change that would fix it.” Each entry needs a single-line `description` of up to 160 characters and exactly one nonblank `prompt` or `promptFile`. All files must be readable, even for inactive strategies. Use 1 to 64 lowercase letters, digits, `_` or `-`, starting with a letter. `show`, `off`, `reset` and `constructor` are reserved.
+Supported top-level keys:
 
-### Choose a strategy
+- `mode`: Default delegation mode (`solo`, `auto`, or `lead`). Defaults to `auto`.
+- `maxConcurrent`: Shared concurrency cap across foreground and background runs (1 to 16, default `3`).
+- `allowCrossProviderResume`: Set to `true` to allow `resume` or `fork` to fall back across providers or use virtual models. Defaults to `false`.
+- `sharedPromptFile`: Relative path to shared instructions injected into parent and child system prompts. Resolved relative to the real config file path (preserving symlinked dotfiles setups).
+- `leadPromptFile`: Relative path to instructions injected into the parent only when `mode` is `lead`.
+- `modelPresets`: Named model and thinking pairs with optional `fallback` chains (a single preset alias or `provider/model` string, or an array of 1 to 6 unique entries). See [Models](models.md).
+- `worktree`: Checkout settings for isolated `write` and `verify` runs.
 
-- `/herald strategy` shows the selection, its source and available names. `/herald strategy show diagnose` displays the guidance without selecting it.
-- `/herald strategy diagnose` overrides the default on this Pi branch. You can also use Lead strategy in `/herald config session`. Switches apply to the next parent request and the next Work assessment. They do not change existing runs.
-- `/herald strategy off` explicitly disables the strategy on this branch. `/herald strategy reset` or `R` on the settings row restores inheritance. In `auto` and `solo`, a selection is paused. Selecting a strategy never changes the mode.
-- Reload Pi after editing files, or press `r` in Global settings. A saved selection uses the latest definition of that name. If the selected name disappears, the strategy stays inactive instead of silently switching to the default. Choose another name or reset it.
-
-### Work preferences
-
-| Optional `prefer` key | Default | Alternative |
-| --- | --- | --- |
-| `readyPair` | `joint`: propose one joint check | `manual`: save inputs separately, then combine |
-| `failedCheck` | `repair`: offer a one-file repair when eligible | `draft`: prepare a request in the editor first |
-| `passedCheck` | `review`: draft a review request | `inspect`: open the checked version for inspection first |
-
-These preferences rank available actions. They cannot replace a blocker, pick a winner, run a command, change a tool allowlist, renew a repair attempt or authorize a write. The parent model interprets the prompt. It is not guaranteed to choose a particular team or sequence.
-
-Only the active strategy is added to the Lead's system prompt. The selection record stores the name, not the text. Pi can retain the actual system messages in its session history. Switching or disabling a strategy does not erase earlier messages or undo data already shared. Keep secrets out of prompts.
+Deprecated v1 keys (`profiles`, `strategy`, and `strategies`) remain syntactically tolerated during transition, but v2 replaces `strategies` with skills and `race`/`panel` topologies and moves agent definitions to `agents/*.{yml,md}`.
 
 ## Delegation modes
 
-Use `/herald mode` to inspect the current policy. Set a branch-local override with `/herald mode solo`, `/herald mode auto` or `/herald mode lead`. A switch during a tool turn applies to the next model request. It cannot recall work already sent. These are instructions to the parent model, not permissions or an extra planning model.
+Set the global default in `config.json`, or switch per branch with `/herald config mode <solo|auto|lead|reset>`:
 
-| Mode | Parent behavior |
-| --- | --- |
-| `solo` | Do the work yourself. Parallel tool calls and background commands are fine. Delegate only what the user explicitly assigns to another agent. |
-| `auto` | Work directly by default. Delegate for a concrete benefit: parallel progress, isolating a large investigation, or an independent check of a specific risk. |
-| `lead` | Own architecture, integration and final verification. Handle fast lookups, single-file edits, docs and final checks directly when faster than briefing a worker; delegate parallel slices, context-heavy investigations or independent reviews. |
+- `solo`: Instructs the parent to work alone unless you ask for delegation. Unlike v1, `solo` keeps `herald` directly visible so explicit delegation works immediately, while hiding `herald_ctl` and `herald_space` until the active branch has runs.
+- `auto`: Work directly by default and delegate parallel work, context isolation, or independent review.
+- `lead`: Keep architecture, integration, and final checks in Main; delegate parallel slices, context-heavy investigations, and independent reviews.
 
-A request not to delegate takes precedence in every mode.
+When `pi-orchestrator` emits planning mode, Herald admits only fresh `authority: "read"` tasks until planning mode ends.
 
-In `solo` on a branch with no Herald runs, Pi omits the direct management and wait declarations. With Codemode active it also omits the dispatch declaration. For an explicit request, discover it with `return await api("herald")` in Codemode, then call `tools.herald`. Without Codemode, `herald` stays declared. Once the branch has a run, the usual controls return on the next model request. This changes direct tool visibility, not permissions. Codemode can still describe callable tools in its own instructions.
+## Worktree settings
 
-## Profiles
+Configure `worktree` in `config.json` to tune isolated checkouts (`space: "worktree"`, `from`, `gitRef`, and `verify` ephemeral copies):
 
-Each profile can define:
+- `backend`: `"auto"` (default), `"jj"` (requires `jj >= 0.46`), or `"git"` (requires `git >= 2.42`).
+- `autoInitJj`: Boolean controlling automatic colocated `jj` initialization when `backend` is `"jj"`.
+- `copyFiles`: Relative file paths copied into each checkout. Defaults to `.env`, `.env.local`, `.env.development.local`, `.env.test.local`, `mise.local.toml`, and `.dev.vars` (up to 16 MiB per file in `worktree.ts`).
+- `symlinkDirs`: Relative gitignored directory paths symlinked into each checkout so test runners work without reinstalling packages. By default Herald auto-symlinks gitignored `node_modules` and `.venv`. Cleanup unlinks symlinks before removing a checkout directory.
+- `setup`: Optional shell command run after checkout creation.
+- `setupTimeoutSec`: Timeout in seconds for `setup` (1 to 3600, default `120`).
+- `maxAutoRepos`: Maximum member repositories discovered inside a plain-folder multi-repo umbrella (1 to 64, default `8`).
 
-- `description`: shown in the `herald` tool schema so the parent model picks the right role
-- `preset`: one entry from `modelPresets`, instead of `model` and `thinking`
-- `model`: exact `provider/model` ID
-- `thinking`: `off` | `minimal` | `low` | `medium` | `high` | `xhigh` | `max`
-- `systemPrompt` or `systemPromptFile`: inline role prompt or Markdown file resolved relative to `config.json`'s real directory
-- `tools.allow`: allowlist enforced on declarations, direct calls, and `codemode` calls
-- `allowResume`: set `false` to require a fresh session for each task
-- `skills`: optional boolean override to enable (`true`) or disable (`false`, passing `--no-skills`) skill loading regardless of tool allowlist
-- `codemodeOnly`: when `true` and `codemode` is permitted, hides all allowed data-plane tools from direct declarations and lists their TypeScript declarations and guidelines in `<codemode>`; when `"lookup"` and `codemode` is permitted, hides search/discovery tools (`fffind`, `ffgrep`, `fff-multi-grep`, `grep`, `find`, `ls`) into `<codemode>` so searches batch in `codemode` while `read`, `edit`, `write`, and `bash` remain direct
-- `preflightChecks`: exact foreground Bash commands prepended to `checks` on writable tasks for this profile
-- `exclusiveGroup`: profiles naming the same resource cannot run at the same time under one parent. Use 1–64 letters, digits, underscores, periods or hyphens, starting with a letter or digit. Set `false` for no group.
+All paths in `copyFiles` and `symlinkDirs` must be relative and cannot contain `..`.
 
-All profiles allow resume and have no exclusive group by default. Names such as `reviewer` and `operator` have no special behavior. Use the same group for differently named roles that operate the same resource. This coordinates workers within a parent, not across Pi processes.
+## Branch worker contracts
 
-Herald marks fresh-only roles with [no resume] in the tool description and lists them in the parent instructions. Start a fresh run without `resume` for follow-up work on those roles (settled agent names can be reused cleanly). The rejected attempt does not take over the original agent.
+Mount a shared worker contract file (such as a project or skill `worker.md`) once per branch instead of pasting it into every task brief:
 
-If a terminal's exit cannot be confirmed, the parent refuses new work in that group until it can verify exit. Inspect the reported run directory before retrying. After editing a group's name or a resume rule, reload Pi so new and resumed jobs use the same policy.
-
-For example, the following optional profiles share an exclusive slot. Replace `provider/model-id` with a model available in your own Pi installation, or omit it. Only configure an MCP selector when that server is installed.
-
-```json
-{
-  "profiles": {
-    "browser": {
-      "description": "Check the website in a browser.",
-      "exclusiveGroup": "desktop",
-      "model": "provider/model-id",
-      "tools": { "allow": ["codemode", "mcp:browser"] }
-    },
-    "desktop": {
-      "description": "Check a native application.",
-      "exclusiveGroup": "desktop",
-      "allowResume": false,
-      "tools": { "allow": ["codemode", "mcp:desktop"] }
-    }
-  }
-}
+```text
+/herald config contract /path/to/worker.md
+/herald config contract show
+/herald config contract clear
 ```
 
-### `tools.allow` selectors
+You can also manage branch contracts from tool calls with `herald_ctl({ action: "contract", contractFile })`. Herald freezes the contract into `runs/<runId>/contract.md` on fresh admission, checks `contractHash` on `resume`, and strips it on `fork`.
 
-| Selector | Matches |
-| --- | --- |
-| `read`, `bash`, `task_*` | Tool name or `*` wildcard |
-| `group:read`, `group:write` | Built-in tool groups (`read/grep/find/ls`, `edit/write`) |
-| `package:<name>` | Any Pi package whose `package.json` `name` matches (stable across npm, git, and local package paths; supports `*`) |
-| `extension:npm:<pkg>`, `extension:git:<host/repo>`, `extension:<path>` | Tool source by npm/git origin or entry file path |
-| `mcp:<server>` | MCP server namespace (`mcp__<server>`) |
+## Migrating a v1 `config.json`
 
-Herald children cannot invoke `subagent`, `subagent_herdr`, `herald`, `herald_manage` or `herald_wait`. The child-only `herald_report` tool is available even with an empty allowlist. Assign disjoint edit scopes or pass different worktree directories via `cwd`.
+Use `scripts/migrate-config-v2.ts` to convert a v1 `config.json` to the slim v2 layout. The script defaults to `~/.pi/agent/herald/config.json` and runs in `--dry-run` mode without modifying disk:
 
-For `purpose: "review"` or `scope: { access: "read" }`, Herald intersects the profile with its read tools. Without a profile allowlist, the worker gets `group:read` and installed helpers such as `fffind`, `ffgrep`, and `load_skill`. An empty allowlist still permits only `herald_report`. Even a `coder` profile cannot enable shell, editing, Codemode, or MCP in these tasks. Run checks that require a shell separately in Main or in a write task. Scope paths do not restrict which files a read tool can see.
+```sh
+bun scripts/migrate-config-v2.ts --dry-run
+bun scripts/migrate-config-v2.ts --config /path/to/config.json --dry-run
+bun scripts/migrate-config-v2.ts --apply
+```
 
-When no MCP tools are permitted, Herald passes `--no-mcp` to skip MCP startup.
-When skills are disabled for a task (via `skills: false`, or when `load_skill` is in the host catalog and not permitted by `tools.allow`), Herald also passes `--no-skills`. Headless workers always pass `--no-themes`, `--no-prompt-templates`, and pre-computed `--exclude-tools`.
-If you install `npm:pi-smart-compact` for automatic worker context cleanup and compaction, include `"package:pi-smart-compact"` in restrictive profile `tools.allow` lists so those workers can access its tools.
+What the migration script does:
 
-Tool policy limits calls, not operating system access. A role with `bash` can modify files even without `edit` or `write`. See [delegation](delegation.md) for scheduling and review rules.
+1. Auto-wires matching `ultra-<name>` entries into `modelPresets[name].fallback` when `fallback` is unset.
+2. Removes deprecated `strategy`, `strategies`, and `profiles` blocks from `config.json`.
+3. Compares each v1 profile against the 7 bundled agents and emits sparse `agents/<name>.yml` overlays for bundled agents (or full `agents/<name>.md` files for custom agents, or for bundled agents when `--keep-custom-prompts` is passed).
+4. Writes files atomically on `--apply` while preserving symlinks on `config.json`.
+
+If no `config.json` exists, the script prints a message noting that zero configuration is required in v2 and exits `0`.

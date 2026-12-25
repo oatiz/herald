@@ -1,18 +1,18 @@
 # herald
 
-Multi-agent orchestration for [Pi](https://pi.dev) using [herdr-core](https://github.com/herdrdev/herdr-core).
+Multi-agent orchestration for [Pi](https://pi.dev) built on [herdr-core](https://github.com/herdrdev/herdr-core).
 
-Herald runs independent Pi processes in Core terminals. It supports ordered foreground batches, background work, follow-up runs on the same child session, and steering a running worker. Each worker has its own provider runtime. Files and OS permissions are not sandboxed.
+Herald runs independent Pi processes in local Core terminals. It gives you 7 built-in agents with zero configuration, 3 core tools (`herald`, `herald_ctl`, and `herald_space`), 4 task authority levels, and automatic `SnapId` snapshots for isolated code edits. Each worker has its own provider runtime. Workspace isolation is not an OS sandbox.
 
 ## Requirements
 
 - [herdr-core](https://github.com/herdrdev/herdr-core) with `hc` on `PATH` (tested with 0.1.22, generation 1, Unix)
 - Pi `1.10.0`
-- Node.js `>=22.19.0` for the Node distribution of Pi. The local checkout and development workflow also use Bun.
+- Node.js `>=22.19.0` for the Node distribution of Pi. Local development and tests use Bun.
 
 ## Install
 
-Install from a Git URL with `pi install <git-url>`, or run these commands from the directory containing a local checkout:
+Install from a Git URL with `pi install <git-url>`, or run these commands from a local checkout:
 
 ```sh
 cd herald
@@ -20,69 +20,109 @@ bun install --frozen-lockfile
 pi install "$PWD"
 ```
 
-Alternatively, add the absolute path to this checkout to the `packages` array in Pi's settings. Reload Pi after installation. Configure a working model in Pi and start Core with `hc server start` if needed.
+You can also add the absolute path of this checkout to the `packages` array in Pi settings. Reload Pi after installation. Configure a working model in Pi and start Core with `hc server start` if it is not running.
 
-For long-running workers, we also recommend installing [`pi-smart-compact`](https://www.npmjs.com/package/pi-smart-compact) with `pi install npm:pi-smart-compact` for automatic context cleanup and compaction. If a profile uses a restrictive `tools.allow` list, include `"package:pi-smart-compact"` so those workers can use it.
+For long-running workers, install [`pi-smart-compact`](https://www.npmjs.com/package/pi-smart-compact) with `pi install npm:pi-smart-compact` for automatic context compaction.
 
 ## Quick start
 
-Ask Pi to delegate a small read-only task, for example: “Use Herald to read the README in this checkout and summarize the installation steps. Do not modify any files.”
+Herald works without a configuration file. Seven bundled agents are available immediately: `coder`, `coder-fast`, `reviewer`, `verifier`, `scout`, `researcher`, and `operator`.
 
-The corresponding tool input is:
+Ask Pi to delegate a read-only lookup, or invoke `herald` directly:
 
 ```js
-herald({ tasks: [{ name: "docs", scope: { access: "read" }, task: "Read README.md and summarize installation." }] })
+herald({
+	tasks: [
+		{
+			agent: "scout",
+			name: "docs",
+			authority: "read",
+			task: "Read README.md and list the installation commands.",
+		},
+	],
+});
 ```
 
-This uses the current directory and inherits the parent model and thinking level. Set `scope.access` to `read` to restrict the worker to read tools and reporting. A request in prose alone does not restrict tools. A [profile allowlist](docs/configuration.md#profiles) can narrow the read tools further. Paths coordinate scheduling, not filesystem permissions.
+Press `Alt+H` or run `/herald` in Pi to open the inbox and group desk. No `config.json` is needed.
 
-Open `/herald` to inspect workers. No Herald configuration is required.
+## Three core tools
 
-For a change that spans modules, ask Pi to use separate Git worktrees, a shared `workId` and explicit checks. Give the work a short `workGoal`, such as “Show the next page of orders without duplicates”. Open `/herald work` and press Enter on the goal. Next is a suggestion, not permission.
+Herald exposes 3 tools to the parent Pi session. Every tool declares a TypeBox `outputSchema` and returns a typed `{ ok, ... }` object in `structuredContent` alongside human-readable text in `content`.
 
-With two ready contributions, choose [Start joint check](docs/delegation.md#check-two-contributions-before-applying-either). Review the inputs and Bash commands. One approval saves the results, combines them and checks a fresh copy. Commands run locally without a sandbox.
+- `herald`: Dispatch foreground or background workers, `race` competitions, and `panel` reviews.
+- `herald_ctl`: Wait for workers (`wait`), query status, results, transcripts, groups, peers, or comparisons (`query`), send guidance (`steer`), answer or reject prompts (`reply`, `deny`), stop runs (`stop`), mount branch contracts (`contract`), and release finished terminals (`cleanup`).
+- `herald_space`: Inspect diffs (`diff`), merge 2 to 16 snapshots with optional isolated checks (`combine`), run isolated or Main checks (`check`, `check_main`), nominate a candidate (`stage`), confirm write-back to Main (`deliver`), inspect or recover interrupted deliveries (`status`, `reconcile`), export trees (`export`), and delete snapshots (`discard`).
 
-If the combined version fails, choose [Repair one file & recheck](docs/delegation.md#repair-one-file-and-recheck) or draft a request. You choose the file and approve the worker and checks separately from the joint check. Compare the repair diff and both results in Work. Nothing applies changes to Main for you. See [Work controls](docs/commands.md#inspect-a-work-goal).
+Use `codemode` for fast non-blocking calls such as `background: true` dispatch, reading `structuredContent` and `reportPath`, and `herald_space` queries. Call `herald` in foreground mode or `herald_ctl({ action: "wait", target })` directly at the top level instead of blocking inside `codemode`, because Pi allows at most 2 concurrent `codemode` workers.
 
-## Key points
+## Four authority modes
 
-- Fresh workers do not see Main's conversation. Include the goal, constraints and checks in each task.
-- Use background tasks to keep working. Steer a live worker or resume a settled session when policy permits.
-- Give related tasks the same `workId`. Set `checks` on a write task to record the exact commands you expect. A completed review can still request changes.
-- Profiles are optional. Names do not grant permissions or trigger reviews. Scope coordinates work but does not sandbox file access.
+Set `authority` explicitly or inherit it from a catalog agent:
 
-## Try a Lead strategy
+- `read`: Zero writes to the project or host. Runs without `bash`, `write`, or `edit`. Allowed in untrusted projects.
+- `artifact`: Trusted projects only. Disables `bash`, `write`, and `edit` in the child and publishes declared `outputs` atomically through `herald_artifact`.
+- `verify`: Trusted projects only. Runs `bash` and tests inside a disposable `ephemeral` checkout without creating a deliverable snapshot.
+- `write`: Trusted projects only. Edits in `shared` or an isolated `worktree`, `from`, or `gitRef` checkout. Isolated runs capture an automatic `SnapId` (`s:<24-hex>`) on settlement.
 
-Merge the keys you want from [strategies.example.json](strategies.example.json) into your local `~/.pi/agent/herald/config.json`, then reload Pi. The examples cover feature development, diagnosis, competing solutions and research. They need no extra roles or models.
+## Common workflows
+
+### Run a code race or adversarial verify panel
+
+Compare 2 to 6 competing implementations in isolated worktrees:
 
 ```text
-/herald mode lead
-/herald strategy show diagnose
-/herald strategy diagnose
-/herald work
+/herald race --check "bun test" primary,quick Fix the pagination boundary
 ```
 
-For the same failed combination, `diagnose` suggests drafting a request first. Switch to `/herald strategy feature` to put the one-file repair first when eligible. Both choices still require your input. See [Lead strategies](docs/configuration.md#lead-strategies) to define your own.
+Run a cross-family adversarial verification panel in disposable checkouts without touching Main:
 
-## Three ways to use Herald
+```text
+/herald race --verify verifier,reviewer Reproduce the pagination failure on main
+```
 
-1. Split a change across workers. Give them a shared `workId` and separate paths. Set `after: ["api", "ui"]` on a follow-up that needs both results. The queue shows why a worker is waiting.
-2. Compare implementations. Run `/herald best-of --check "bun test" fast,careful Fix the empty-page case` with two configured presets. Use `/herald compare <agent> --blind --diff` before you reveal the models. Preview a merge with `/herald preview <agent>`.
-3. Check the integrated checkout. After applying the changes, inspect `/herald verify <workId>`. Run `/herald verify --run <workId>` to approve and rerun the listed commands. Request an independent review. Save the evidence with `/herald report <workId>`.
+Compare candidates blind before inspecting models with `/herald admin compare <agent> --blind --diff`.
 
-To test contributions before applying either, [combine two saved Git results](docs/delegation.md#check-two-contributions-before-applying-either). If their checks fail, [start a fresh worker from that exact version](docs/delegation.md#start-a-writer-from-a-saved-revision). You can also [review the complete saved change](docs/delegation.md#review-a-saved-revision) without applying it.
+### Stage and deliver changes to Main
 
-To [deliver one exact version](docs/delegation.md#write-a-saved-revision-to-main), use `/herald revision preview <ref>` in a saved, trusted TUI session. `/herald revision apply <preview>` opens a scrollable diff with Cancel selected. Check the target and local changes. Use Right then Enter to approve one write. Herald leaves the Git index alone. If the process stops, check `/herald revision status` before doing anything else.
+Give parallel isolated writers the same `group` (or `workId`) and explicit `checks`. When they settle, combine their `SnapId` snapshots and run isolated checks:
 
-Use `/herald watch idle=10 repeat=4 work=3` for optional progress and spending alerts. Use `/herald recover` to inspect interrupted work without restarting it.
+```text
+/herald stage <group>
+```
+
+Review the net diff and confirm one write-back to Main in a trusted TUI session:
+
+```text
+/herald deliver <target>
+```
+
+`deliver` defaults to 3-way merge (`mode: "merge"`) so clean edits on unrelated files still land. Pass `--exact` when Main must match the snapshot base tree byte for byte. If a delivery is interrupted, inspect it with `herald_space({ action: "status" })` or `/herald admin recover` before taking another action.
+
+## Customize agents and config
+
+Override any bundled agent with a sparse YAML file or add a full agent in Markdown:
+
+- Project layer (trusted projects only): `.pi/herald/agents/<name>.{yml,md}`
+- User layer: `~/.pi/agent/herald/agents/<name>.{yml,md}`
+- Bundled layer: `src/bundled-agents/*.md`
+
+Keep `~/.pi/agent/herald/config.json` slim for global `mode`, `maxConcurrent`, `worktree` settings, and `modelPresets` with `fallback` chains. See [profiles.example.json](profiles.example.json) for a starting template.
+
+If you have a Herald v1 `config.json`, preview a migration to v2 without modifying disk:
+
+```sh
+bun scripts/migrate-config-v2.ts --dry-run
+```
+
+Pass `--apply` when you are ready to write the slimmed `config.json` and generated agent files.
 
 ## Documentation
 
-- [Configuration](docs/configuration.md): modes, profiles, tool restrictions and optional integrations
-- [Delegation](docs/delegation.md): tasks, results, consultation and review
-- [Models](docs/models.md): selection, overrides and presets
-- [Commands](docs/commands.md): manager, shortcuts and terminals
-- [Architecture](docs/architecture.md): lifecycle and protocol invariants
+- [Configuration](docs/configuration.md): bundled agents, 3-layer `.md` and `.yml` overlays, `modelPresets`, `worktree` defaults, and delegation modes
+- [Delegation](docs/delegation.md): `herald`, `herald_ctl`, `herald_space`, 4 authorities, `herald_artifact`, `race` and `panel`, `codemode`, `stage`, `deliver`, `grant`, `detach`, and `peers`
+- [Commands](docs/commands.md): the 8 + 1 `/herald` commands, `Alt+H` TUI controls, and terminal ownership
+- [Models](docs/models.md): `tier`, `diversity`, `classifyModelFamily`, `modelPresets` fallbacks, and `QuotaCircuitBreaker`
+- [Architecture](docs/architecture.md): 3-layer microkernel, 46-module DAG, `SnapManifestV1`, `HotWorktreeCache`, `staged-outputs`, and `deliveries-v2.sqlite`
 
 ## Development
 
@@ -95,9 +135,10 @@ bun run format:check
 bun run test:unit
 bun run test:integration
 bun run check:package
+bun scripts/verify-v2-gates.ts
 ```
 
-The integration tests use real Pi processes and a temporary Core with an offline provider. They do not require a personal Pi configuration or provider key. See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites.
+The integration tests run real Pi processes and a temporary Core server with an offline fixture provider. They do not need a personal Pi setup or provider key. See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites.
 
 ## License
 

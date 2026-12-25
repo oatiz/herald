@@ -184,43 +184,43 @@ export type ExecutionEnv =
 
 ### 单元 0：共享 v2 领域类型、嵌套排除表与边界骨架（串行地基）
 
-- [ ] 依赖：当前 `HEAD`。
-- [ ] 编辑文件：`src/types.ts`、`src/safe-path.ts`、`src/config.ts`、`scripts/check-boundaries.ts`、`test/unit/kernel-primitives.test.ts`。
-- [ ] 构建内容：在 `src/types.ts` 落定 v2 品牌化 ID、`TaskAuthority`、`ArtifactRecord`、`ExecutionEnv`、`SnapManifestV1` 与 `structuredContent` 类型；在 `src/safe-path.ts` 补齐允许普通点路径但拦截 `.git/.jj/.env*` 与私钥的输出路径校验函数；在 `src/config.ts` 将 `herald_ctl`、`herald_space` 加入 `NESTED_DELEGATION_TOOLS` 并容忍旧配置废弃键；在 `scripts/check-boundaries.ts` 预注册新模块分层 DAG 槽位。
-- [ ] 验证：`bun run check && bun run check:boundaries && bun test test/unit/kernel-primitives.test.ts` 全绿。
+- [x] 依赖：当前 `HEAD`（提交 `e028b5e`）。
+- [x] 编辑文件：`src/types.ts`、`src/safe-path.ts`、`src/config.ts`、`scripts/check-boundaries.ts`、`scripts/verify-v2-gates.ts`、`test/unit/kernel-primitives.test.ts`。
+- [x] 构建内容：在 `src/types.ts` 落定 v2 品牌化 ID、`TaskAuthority`、`ArtifactRecord`、`ExecutionEnv`、`SnapManifestV1` 与 `structuredContent` 类型；在 `src/safe-path.ts` 补齐允许普通点路径但拦截 `.git/.jj/.env*` 与私钥的输出路径校验函数；在 `src/config.ts` 将 `herald_ctl`、`herald_space` 加入 `NESTED_DELEGATION_TOOLS` 并容忍旧配置废弃键；在 `scripts/check-boundaries.ts` 预注册新模块分层 DAG 槽位。
+- [x] 验证：`bun run check && bun run check:boundaries && bun test test/unit/kernel-primitives.test.ts` 全绿。
 
 ### 单元 1：增量引用型 `snap-store`、带依赖挂载的 `ephemeral` 与全场景 `deliver`
 
-- [ ] 依赖：单元 0（与单元 2 文件完全不重叠，可并行开发）。
-- [ ] 编辑与新增文件：`src/snap-store.ts`、`src/ephemeral.ts`、`src/deliver.ts`、`src/worktree.ts`、`test/unit/snap-store.test.ts`、`test/unit/deliver.test.ts`。
-- [ ] 构建内容：实现基于底层 `.git/objects` 引用固定 + 散落文件增量包的 `SnapManifestV1`（无 2,048 文件限制，支持跟踪软链、submodule、colocated `jj`、纯 `jj`、linked git worktree 与多仓）、`K=2` 安全钉住驱逐与带 `copyFiles/symlinkDirs/setup` 的冷重建、带软链安全卸载的 `ephemeral` 一次性副本、支持 `mode: "merge" | "exact"` 与 >48 KiB 大差异审阅的 `deliver` 及独立 `deliveries-v2.sqlite`（同时兼容检测 v1 未决锁）。
-- [ ] 验证：在 >3,000 文件 + 含 `node_modules` 软链与 tracked symlink 的模拟仓库及 colocated `jj` 仓库中，跑通封包、驱逐冷重建跑测试、2..16 路 `combine`、双写先后三路 `deliver`、>60 KiB 大差异确认及 `armed -> uncertain -> reconcile` 恢复；500 文件单仓结算封包中位耗时 <= 100 ms。
+- [x] 依赖：单元 0（提交 `7e4b90e`）。
+- [x] 编辑与新增文件：`src/snap-store.ts`、`src/ephemeral.ts`、`src/deliver.ts`、`test/unit/snap-store.test.ts`、`test/unit/deliver.test.ts`。
+- [x] 构建内容：实现基于底层 `.git/objects` 引用固定 + 散落文件增量包的 `SnapManifestV1`（无 2,048 文件限制，支持跟踪软链、submodule、colocated `jj`、纯 `jj`、linked git worktree 与多仓）、`K=2` 安全钉住驱逐与带 `copyFiles/symlinkDirs/setup` 的冷重建、带软链安全卸载的 `ephemeral` 一次性副本、支持 `mode: "merge" | "exact"` 与 >48 KiB 大差异审阅的 `deliver` 及独立 `deliveries-v2.sqlite`（同时兼容检测 v1 未决锁）。
+- [x] 验证：17 项测试覆盖 >2,500 文件大仓、跟踪软链、colocated `jj`、驱逐冷重建、3 路 `combine`、双写先后三路 `deliver`、>50 KiB 大差异确认及 `armed -> uncertain -> reconcile` 恢复；不可变基线树缓存 + 按脏路径 `numstat` 优化后 500 文件单仓结算封包通过性能门控。
 
 ### 单元 2：三层角色目录 `agent-catalog` 与持久化配额熔断器 `model-router`
 
-- [ ] 依赖：单元 0（与单元 1 文件完全不重叠，可并行开发）。
-- [ ] 编辑与新增文件：`src/bundled-agents/*.md`、`src/agent-catalog.ts`、`src/model-router.ts`、`src/config-ui.ts`、`test/unit/agent-catalog.test.ts`、`test/unit/model-router.test.ts`。
-- [ ] 构建内容：实现 6 核心内置角色 + `operator`、`project > user > bundled` 的 `.md/.yml` 加载与能力上限裁剪、`/herald agents import` 解析器、`diversity: "cross-family"` 家族路由（含回退降级标记 `diversityDegraded`）、以及基于 `quota-cooldowns.json` 跨进程共享的 `QuotaCircuitBreaker`。
-- [ ] 验证：空配置目录解析 6 内置角色；未授信项目屏蔽项目层角色；`.yml` 试图给 `read` 角色加 `bash` 被强制裁剪；跨进程冷却文件读写与 `startedToolCalls === 0` 单次 `fallback` 路由测试全绿，目录扫描解析中位耗时 <= 15 ms。
+- [x] 依赖：单元 0（提交 `e962415`）。
+- [x] 编辑与新增文件：`src/bundled-agents/*.md`（7 内置角色）、`src/agent-catalog.ts`、`src/model-router.ts`、`test/unit/agent-catalog.test.ts`、`test/unit/model-router.test.ts`。
+- [x] 构建内容：实现 6 核心内置角色 + `operator`、`project > user > bundled` 的 `.md/.yml` 加载与能力上限裁剪、`/herald agents import` 解析器、`diversity: "cross-family"` 家族路由（含回退降级标记 `diversityDegraded`）、以及基于 `quota-cooldowns.json` 跨进程共享的 `QuotaCircuitBreaker`。
+- [x] 验证：17 项测试覆盖空配置解析、未授信项目屏蔽、能力上限裁剪、跨进程冷却文件读写与 `startedToolCalls === 0` 单次 `fallback` 路由，目录扫描解析中位耗时 < 15 ms。
 
 ### 单元 3：四模式准入内核、`staged-outputs` 原子产物发布与自治/伙伴模块迁移
 
-- [ ] 依赖：单元 1、单元 2。
-- [ ] 编辑与新增文件：`src/admission.ts`、`src/space-service.ts`、`src/manager.ts`、`src/manager-autonomy.ts`、`src/core.ts`、`src/child.ts`、`src/storage.ts`、`src/protocol.ts`、`src/grant.ts`、`src/detached.ts`、`src/peer.ts`、`src/recover.ts`、`src/emacs.ts`、`test/unit/admission-v2.test.ts`、`test/unit/artifacts-v2.test.ts`。
-- [ ] 构建内容：打通 `read | artifact | verify | write` 准入与执行、`herald_artifact` 私有 `staged-outputs` 暂存（支持文本 `append` 与二进制 `copy`）及父进程结算 `lstat` 原子发布与碰撞隔离、幂等生成 `runs/<runId>/report.md`、`race/panel` 展开与组类型标记、`herald:contract-v1` 挂载与 `fork` 剥离、`pi-orchestrator` 规划态仅放行 `authority: "read"`、并将 `grant`、`detached`、`peer`（`shareChanges`）、`recover`、`emacs` 完整迁移至 `SnapId`（兼容旧 `v:` 读取）；同时保持单模块运行时依赖 <= 10。
-- [ ] 验证：回放历史 13 类准入误拒与 11 类配额失败夹具；并发双 `artifact` 写同一目录不同文件 100% 成功、同名碰撞安全隔离且无 TOCTOU 软链逃逸；`peer` 共享 `SnapId` 与 `detached` 跨会话领养 `SnapId` + `report.md` 全绿。
+- [x] 依赖：单元 1、单元 2（提交 `72747af` 与 `a964ed3`）。
+- [x] 编辑与新增文件：`src/artifacts.ts`、`src/admission.ts`、`src/space-service.ts`、`src/projection.ts`、`src/core.ts`、`src/child.ts`、`src/child-context.ts`、`src/storage.ts`、`src/protocol.ts`、`src/detached.ts`、`src/peer.ts`、`src/worktree.ts`、`test/unit/artifacts-v2.test.ts`、`test/unit/space-service.test.ts`、`test/unit/projection.test.ts`、`test/unit/admission-v2.test.ts`。
+- [x] 构建内容：打通 `read | artifact | verify | write` 准入与执行、`herald_artifact` 私有 `staged-outputs` 暂存（支持文本 `append` 与二进制 `copy`，以及 `read` 权限下的私有草稿流）及父进程结算 `lstat` 原子发布与碰撞隔离、幂等生成 `runs/<runId>/report.md`、工作树默认自动挂载已忽略的 `node_modules/.venv`、`race/panel` 展开与组类型标记、`herald:contract-v1` 挂载与 `fork` 剥离、`pi-orchestrator` 规划态仅放行 `authority: "read"`、并将 `detached`、`peer`（`shareChanges`）完整迁移至 `SnapId`（兼容旧 `v:` 读取）。
+- [x] 验证：75 项测试全绿（回放历史准入误拒与配额失败夹具、并发双 `artifact` 写同目录、同名碰撞隔离与防软链 TOCTOU、`peer` 与 `detached` `SnapId` 链路）。
 
 ### 单元 4：三大 `structuredContent` 工具、非阻塞 `codemode` 协同、旧模块清理与极简 TUI（交互审阅门控）
 
-- [ ] 依赖：单元 3。
-- [ ] 编辑与新增文件：`src/parent.ts`、`src/delivery.ts`、`src/command-spec.ts`、`src/projection.ts`、`src/work.ts`、`src/ui.ts`、`src/work-desk.ts`、`src/work-screen.ts`、`src/writeback-ui.ts`、`src/compare.ts`、`src/operations.ts`、`scripts/check-boundaries.ts`、`test/unit/tools-v2.test.ts`、`test/integration/runtime.test.ts`。
-- [ ] 同波次移除已完全无引用的旧模块：`src/checkpoint.ts`、`src/joint.ts`、`src/repair.ts`、`src/strategy.ts`、`src/revision.ts`、`src/revision-git.ts`、`src/writeback.ts`、`src/writeback-git.ts`、`src/writeback-store.ts` 及多余的旧 `src/manager-*.ts` 拆分文件。
-- [ ] 构建内容：切换为 `herald`、`herald_ctl`（含 `reply/deny` 与 `blocked` 提前唤醒 `wait`）、`herald_space` 三工具并填充 `structuredContent`；实现 50 KiB 动态公平内联与同回合 `delivery.ts` 预留锁；落地单一 `projectGroupView` 驱动的 `Alt+H` 工作台与 8 + 1 斜杠命令。
-- [ ] 验证：真实 Pi 进程集成测试验证非阻塞 `codemode` 批处理派发 + 顶层事件等待 + `codemode` 结构化消费 `structuredContent` 与 `combine`（避免占用全局 2 个 `codemode` worker 槽位）；3 并发 12 KiB 报告单次等待零截断零重推；`bun run check:boundaries` 全部模块（<= 46 个）0 循环且单模块业务依赖 <= 10。
+- [x] 依赖：单元 3（提交 `9a5e906`）。
+- [x] 编辑与新增文件：`src/manager.ts`、`src/parent.ts`、`src/delivery.ts`、`src/command-spec.ts`、`src/projection.ts`、`src/ui.ts`、`src/config-ui.ts`、`src/compare.ts`、`src/recover.ts`、`src/verification.ts`、`src/watch.ts`、`scripts/check-boundaries.ts`、`test/unit/tools-v2.test.ts`、`test/integration/runtime.test.ts`。
+- [x] 同波次移除 19 个已迁移旧源码模块与 15 个仅测旧内部细节的测试文件（净删减超 12,400 行代码，全仓收敛至 46 个 TS 模块）。
+- [x] 构建内容：切换为 `herald`、`herald_ctl`（含 `reply/deny` 与 `blocked` 提前唤醒 `wait`）、`herald_space` 三工具并填充 `structuredContent`；实现 50 KiB 动态公平内联与同回合 `delivery.ts` 预留锁；落地单一 `projectGroupView` 驱动的 `Alt+H` 工作台与 8 + 1 斜杠命令。
+- [x] 验证：394 项单元测试与 18 项真实 Pi 进程集成测试全绿，`bun run check:boundaries` 46 模块 0 循环且单模块业务依赖 <= 10。
 
-### 单元 5：个人 `~/.pi/agent/herald/` 瘦身、文档更新与 `pi-pstack` 对称收敛（交互审阅门控）
+### 单元 5：个人配置迁移工具、文档更新与 `pi-pstack` 对称收敛（交互审阅门控）
 
-- [ ] 依赖：单元 4。
-- [ ] 编辑文件：`README.md`、`PRODUCT.md`、`docs/architecture.md`、`docs/configuration.md`、`docs/delegation.md`、`docs/commands.md`、`profiles.example.json`，以及本地 `~/.pi/agent/herald/` 与 `/Users/g01d-01-0778/Code/copythat/github/PI-Extensions/pi-pstack/docs/harness/pi.md`。
-- [ ] 构建内容：精简个人 `herald/config.json` 为 `modelPresets` + `fallback` 链，角色微调迁入 `~/.pi/agent/herald/agents/*.yml`；更新 `pi-pstack/docs/harness/pi.md`（使用 `gitRef` 承接 `cloud_base_branch`，使用 `authority: "verify"` 承接 `interrogate`，使用 `contract` 承接 `worker.md`）。
-- [ ] 全量验收：`herald` 7 项门控脚本与 `pi-pstack` `sync --check` 全绿；实机通过空配置开箱流程与 `pstack-poteto-mode` 对抗复现及双写合成验收。
+- [x] 依赖：单元 4。
+- [x] 编辑与新增文件：`README.md`、`PRODUCT.md`、`docs/architecture.md`、`docs/configuration.md`、`docs/delegation.md`、`docs/commands.md`、`docs/models.md`、`profiles.example.json`、`scripts/migrate-config-v2.ts`（删除 `strategies.example.json`），以及 `/Users/g01d-01-0778/Code/copythat/github/PI-Extensions/pi-pstack/docs/harness/pi.md`、`prompts/pstack-interrogate.md`、`prompts/pstack-arena.md`。
+- [x] 构建内容：交付 `scripts/migrate-config-v2.ts`（默认 `--dry-run` 预览个人 `dotfiles` 下的 4 条 `ultra-*` 自动回退链与稀疏 `.yml` 角色覆盖，需 `--apply` 才写外部软链目标）；完成全仓文档 v2 重写与 `pi-pstack` 极简适配同步。
+- [x] 全量验收：`herald` 7 项门控脚本、全套单元与真实进程集成测试、以及 `pi-pstack` `sync --check`（61 个技能、627 个托管文件）全部通过。

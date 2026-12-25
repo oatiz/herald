@@ -10,48 +10,56 @@ Herald runs inside Pi in a terminal. The interface adapts to terminal width and 
 
 ## Users
 
-Individual developers who delegate a change across modules and still need to decide whether the combined result belongs in their working directory. The maintainer is the first user. Other Pi users should not need the maintainer's model choices, prompts, editor or extensions.
+Individual developers who delegate research, review, adversarial verification, or cross-module edits to isolated Pi workers and decide which result lands in their working directory. The maintainer is the first user. Other Pi users need no personal model configuration, custom prompts, editor integration, or extra extensions.
 
 ## Product Purpose
 
-Let a developer ask for one change and evaluate one result. The main conversation should say what changed, what the evidence covers, what remains uncertain and who needs to act next. A developer should be able to inspect the underlying work without having to reconcile separate worker reports.
+Let a developer delegate parallel work and evaluate one verified outcome. The parent conversation states what changed, what evidence covers which snapshot, what remains uncertain, and who must act next. A developer inspects and delivers results through a single workflow without reconciling scattered worker patches by hand.
 
 ## Positioning
 
-Herald coordinates independent Pi processes and relates their contributions to a work goal. An agent finishing, a command passing, a reviewer approving a revision and a developer accepting a change are different events. Show which version each claim is about.
+Herald coordinates independent Pi processes in local `herdr-core` terminals and tracks their artifacts and snapshots per branch. A worker finishing, an isolated check passing, a reviewer approving a `SnapId`, and a developer approving write-back to Main are distinct events. Herald labels every claim with the exact snapshot or run it covers.
 
 ## Operating Context
 
-The primary scenario is a cross-module code change with an implementation and tests. Developers can continue editing while work is running. The ordinary entry point is a conversation in Pi. A terminal panel supports inspection, intervention and switching between agents. The baseline environment uses Pi, herdr-core and one configured model. Extra models and integrations are optional.
+The primary scenario is a cross-module code change with implementation, isolated tests, adversarial verification, and review. Developers keep working in Main while background runs execute. The default entry point is a conversation in Pi using 3 tools (`herald`, `herald_ctl`, and `herald_space`) and 8 + 1 `/herald` commands. The `Alt+H` terminal panel supports inspection, replies, steering, and delivery. The baseline environment needs Pi, `herdr-core`, and one configured model. Extra models, presets, and editor integrations are optional.
 
 ## Capabilities and Constraints
 
-Herald supports branch-scoped work groups, per-agent workspaces, patch preview and application, integration checks in the main checkout and independent review. The Work list shows recorded activity. Opening a goal checks the current evidence and shows available actions. It does not consume a report, start a worker or grant permission to write.
+Herald ships 7 bundled agents (`coder`, `coder-fast`, `reviewer`, `verifier`, `scout`, `researcher`, and `operator`) that work with zero configuration. Users and trusted projects customize agents through a 3-layer catalog (`project > user > bundled`) using full `.md` files or sparse `.yml` overlays. Authority tool ceilings prevent any overlay from granting shell or write tools to `read` or `artifact` workers.
 
-An explicit `workGoal` gives the outcome a human-readable name. Without one, the list shows the short ID rather than a worker's private assignment. The panel and Lead share a recommendation for the current evidence. If the inputs are ambiguous, ask the developer to choose. Never select a winner from list order.
+Every task runs under one of 4 explicit authorities:
 
-In Lead mode, developers can choose a local collaboration strategy per branch. The strategy guides the parent and ranks available Work actions. It does not start a pipeline or change permissions.
+- `read` allows zero host or project writes and works in untrusted projects.
+- `artifact` disables `bash`, `write`, and `edit` in the child and stages declared `outputs` via `herald_artifact` for parent-side `lstat` atomic publication.
+- `verify` runs shell commands and reproduction tests inside an `ephemeral` disposable copy without producing a deliverable snapshot.
+- `write` edits in `shared` or an isolated checkout (`worktree`, `from`, or `gitRef`) and captures an automatic `SnapId` (`s:<24-hex>`) on settlement.
 
-For two ready Git contributions, the developer can review and approve one joint check or run the steps separately. A joint check saves or reuses the inputs, combines them and runs declared commands in a private copy. A conflict stops before execution. A failed check stops later commands and points to the exact version for repair. Commands run locally without a sandbox.
+Every settled run writes an idempotent `runs/<runId>/report.md`. Parent tool responses distribute the 50 KiB / 2,000-line budget dynamically across concurrent runs and return typed `structuredContent` receipts for non-blocking `codemode` orchestration.
 
-The developer can inspect the complete change, prepare a repair or review request in the editor, select a preview and authorize one write to Main. A new version needs its own evidence. A check in a copy never certifies Main. Approval does not authorize a commit, push, pull request or deployment.
+For isolated changes, Herald combines 2 to 16 `SnapId` inputs (`herald_space` `combine`), runs isolated checks in ephemeral copies with mounted dependencies (`node_modules`, `.venv`), nominates candidates with `stage`, and writes to Main only after explicit TUI confirmation through `deliver`. `deliver` defaults to 3-way merge (`mode: "merge"`), supports `mode: "exact"`, handles net diffs larger than 48 KiB through an external read-only diff file and scrollable confirmation dialog focused on Cancel, and tracks writes in `deliveries-v2.sqlite` (`DeliverOpId` `op:<24-hex>`).
 
-Workspace isolation is not an OS sandbox. Running commands can have effects outside the checkout. A changed checkout can invalidate a preview. A multi-file write can stop partway through. Keep the candidate available and let the developer reconcile uncertain changes. Do not retry automatically.
+Herald supports `race` and `panel` topologies (2 to 6 seats), cross-family model routing, persistent cross-process quota cooldowns (`quota-cooldowns.json`), bounded autonomous grants (`grant`), detached background coordinators (`detach`), and work-group peer messaging with `SnapId` attachments (`peers`).
 
-After a combined check fails, the developer can approve one repair to one changed file. A fresh worker can read regular files in the copy and write only the chosen file. Herald checks the new tree and runs the original commands in a separate copy. The developer can compare versions, diagnostics and the repair diff. Rebuilding the combination does not renew the allowance. There is no unattended repair loop. A draft remains available for a different plan.
+Workspace isolation and `verify` checkouts are not OS sandboxes. Shell commands run with the current user's OS permissions and can affect state outside the checkout. An isolated check never certifies Main. Main write-back is blocked in non-interactive, print, RPC, detached, and planning modes. Approval authorizes one write to Main and never authorizes a commit, push, pull request, or deployment. If a multi-file delivery stops partway through, Herald marks the operation `uncertain` and waits for explicit `reconcile` instead of retrying automatically.
 
 ## Evidence on Hand
 
-- `docs/delegation.md` describes what the current extension can and cannot verify.
-- `test/unit/integration-check.test.ts` exercises confirmation, partial checks and stale evidence.
-- `test/unit/work-screen.test.ts` covers keyboard and mouse actions on the terminal grid. `test/unit/compose.test.ts` checks goal-specific choices, repair drafts and leaving the view after approval.
-- `test/unit/joint.test.ts` checks one-file repairs, skipped commands, stopping, replay and out-of-scope changes. `test/unit/repair-child.test.ts` checks the worker's actual tool policy and launch configuration.
-- `test/unit/worktree.test.ts` covers dirty snapshots, applying selected edits and conflicts.
-- `test/integration/runtime.test.ts` exercises real Pi processes with an offline provider. This is not a study of adoption or developer productivity.
+- `docs/delegation.md` documents the tool contracts, authority boundaries, and delivery rules.
+- `test/unit/snap-store.test.ts` verifies delta-pinned `SnapManifestV1` capture, `K=2` `HotWorktreeCache` eviction, cold reconstruction, multi-repo and `jj` handling, and 2 to 16 input `combine`.
+- `test/unit/deliver.test.ts` verifies 3-way `merge` and `exact` delivery, >48 KiB large-diff handling, `deliveries-v2.sqlite` crash recovery, and `reconcile`.
+- `test/unit/space-service.test.ts` verifies `diff`, `combine`, `check`, `check_main`, `stage`, `deliver`, `status`, `export`, and `discard`.
+- `test/unit/agent-catalog.test.ts` verifies the 7 bundled agents, 3-layer `project > user > bundled` loading, untrusted project gating, authority tool ceilings, and external agent import.
+- `test/unit/model-router.test.ts` verifies `tier`, `diversity: "cross-family"`, `classifyModelFamily`, `modelPresets` fallback chains, `QuotaCircuitBreaker`, and cross-provider `resume`/`fork` protection.
+- `test/unit/admission-v2.test.ts` verifies 4-mode authority admission, `race`/`panel` topology expansion, `herald:contract-v1`, and `pi-orchestrator` planning restrictions.
+- `test/unit/artifacts-v2.test.ts` verifies `herald_artifact` (`overwrite`, `append`, `copy`), `staged-outputs` symlink rejection, concurrent sibling publication, collision isolation, and `report.md` generation.
+- `test/unit/tools-v2.test.ts` verifies `herald`, `herald_ctl`, `herald_space` `structuredContent` outputs, 50 KiB dynamic fair-share reports, and `solo` mode visibility.
+- `test/integration/runtime.test.ts` runs real Pi processes and a temporary `herdr-core` server with an offline provider, including non-blocking `codemode` orchestration.
+- `scripts/verify-v2-gates.ts` enforces typecheck, 46-module DAG boundaries, lint, formatting, package manifest, and nested delegation exclusions.
 
 ## Product Principles
 
-- Organize a complex change around the result the developer requested. Keep a small task small.
-- Ask the developer for a decision, not for a status reconciliation.
-- Separate evidence collected by Herald from interpretations made by an agent.
-- Make an ordinary workflow possible without personal configuration. Keep expert controls available without requiring them.
+- Work out of the box with zero personal configuration. Keep overrides sparse and declarative.
+- Keep the core small: 3 tools, 4 authorities, and 1 snapshot identifier (`SnapId`).
+- Separate facts collected by Herald (exit codes, `SnapId` diffs, check receipts) from claims written by a worker.
+- Ask the developer for decisions and delivery approval, not manual patch reconciliation.

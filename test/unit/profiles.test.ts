@@ -50,11 +50,12 @@ test("personal prompts are opt-in and resolve beside the real config", async () 
 	});
 });
 
-test("the packaged strategy examples work without model, profile or extension dependencies", async () => {
-	const config = await loadHeraldConfig(join(import.meta.dir, "../../strategies.example.json"));
-	assert.equal(config.mode, "lead");
-	assert.equal(config.strategy, "feature");
-	assert.deepEqual(Object.keys(config.strategies ?? {}), ["feature", "diagnose", "arena", "research"]);
+test("the packaged v2 example config validates cleanly with modelPresets fallbacks and zero inline profiles", async () => {
+	const config = await loadHeraldConfig(join(import.meta.dir, "../../profiles.example.json"));
+	assert.equal(config.mode, "auto");
+	assert.equal(config.maxConcurrent, 4);
+	assert.equal(config.worktree?.backend, "auto");
+	assert.equal(config.modelPresets?.primary?.fallback, "primary-backup");
 	assert.deepEqual(config.profiles, {});
 });
 
@@ -401,7 +402,7 @@ test("filtering child tools does not rewrite another extension's instructions", 
 	assert.equal(handlers.get("tool_call")!({ toolName: "task_input" })?.block, true);
 });
 
-test("the public template needs only a parent model and built-in tools", async () => {
+test("the public v2 template leaves agent definitions to the bundled catalog and inherits the parent model", async () => {
 	const profiles = await loadHeraldProfiles(join(import.meta.dir, "../../profiles.example.json"));
 	const model = chatModel("fixture", "local");
 	const ctx = { model, modelRegistry: { find: () => undefined } } as unknown as Pick<
@@ -413,13 +414,9 @@ test("the public template needs only a parent model and built-in tools", async (
 		exposure: "direct" as const,
 		sourceInfo: { source: "builtin", path: `builtin:${name}`, origin: "top-level" as const, scope: "user" as const },
 	}));
-	assert.ok(profiles.coder && profiles.auditor);
-	for (const profile of Object.keys(profiles)) {
-		const resolved = resolveHeraldTask({ profile }, profiles, ctx, "off", tools);
-		assert.deepEqual(resolved.sources, { provider: "parent", model: "parent", thinking: "parent" });
-		assert.ok(resolved.allowedTools?.every((t) => ["group:read", "group:write", "bash"].includes(t)));
-	}
-	assert.deepEqual(profiles.auditor.tools?.allow, ["group:read"]);
+	assert.deepEqual(profiles, {});
+	const resolved = resolveHeraldTask({}, profiles, ctx, "off", tools);
+	assert.deepEqual(resolved.sources, { provider: "parent", model: "parent", thinking: "parent" });
 });
 
 test("before_agent_start aligns selectedTools in place without turn_start desync or deferred activation", () => {

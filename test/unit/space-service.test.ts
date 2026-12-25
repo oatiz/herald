@@ -129,7 +129,10 @@ function makeReviewEntry(options: {
 	verdict: "pass" | "changes-requested" | "inconclusive";
 	workId?: string;
 	blocking?: string;
+	withProof?: boolean;
 }): BatchEntry {
+	const revHash = "a".repeat(64);
+	const includeProof = options.withProof ?? true;
 	return {
 		task: "review snapshot",
 		status: "completed",
@@ -141,6 +144,16 @@ function makeReviewEntry(options: {
 		name: options.agentId,
 		workId: options.workId,
 		base: options.snapId,
+		...(includeProof
+			? {
+					reviewProof: {
+						ref: options.snapId,
+						runId: options.runId,
+						revision: revHash,
+						indexRevision: revHash,
+					},
+				}
+			: {}),
 		details: {
 			status: "completed",
 			task: "review snapshot",
@@ -152,6 +165,7 @@ function makeReviewEntry(options: {
 			model: "gpt-6.3-astra",
 			thinking: "high",
 			outcome: "done",
+			...(includeProof ? { reviewRevision: revHash } : {}),
 			handback: {
 				outcome: "done",
 				summary: `review ${options.verdict}`,
@@ -696,6 +710,29 @@ describe("SpaceService", () => {
 			/unresolved changes-requested/,
 		);
 
+		// requireReview rejects synthetic base=snapId review that lacks cryptographic reviewProof
+		const prooflessEntries = [
+			...baseEntries,
+			makeReviewEntry({
+				runId: "rev-no-proof",
+				agentId: "reviewer-1",
+				snapId: snapA.snapId,
+				verdict: "pass",
+				workId: "race-feat",
+				withProof: false,
+			}),
+		];
+		await assert.rejects(
+			() =>
+				service.deliver({
+					target: "group:race-feat",
+					entries: prooflessEntries,
+					requireReview: true,
+					confirm: async () => true,
+				}),
+			/requires an independent passing review/,
+		);
+
 		// Independent pass allows delivery + discardSiblings removes competing seat-b checkout!
 		const passingEntries = [
 			...baseEntries,
@@ -768,8 +805,22 @@ describe("SpaceService", () => {
 		assert.equal(exported.snapId, snap.snapId);
 		assert.match(await readFile(join(exportDir, "lib.ts"), "utf8"), /updated/);
 
+		// stage rejects unverified declared checks until postEditCheck or checkSnap passes
+		await assert.rejects(
+			() => service.stage({ target: snap.snapId, entries, groupId: "g-ops" }),
+			/declared checks have not been verified yet/,
+		);
+		const verifiedEntries: BatchEntry[] = [
+			{
+				...entries[0]!,
+				details: {
+					...entries[0]!.details!,
+					postEditCheck: { edited: true, verified: true, results: [{ command: "bun --version", exitCode: 0 }] },
+				},
+			},
+		];
 		// stage + discard clears staged nomination
-		await service.stage({ target: snap.snapId, entries, groupId: "g-ops" });
+		await service.stage({ target: snap.snapId, entries: verifiedEntries, groupId: "g-ops" });
 		assert.equal(await service.getStagedSnapId("g-ops"), snap.snapId);
 		const discarded = await service.discard({ target: "group:g-ops", entries });
 		assert.equal(discarded.discarded, true);

@@ -54,6 +54,48 @@ async function writeBufferAtomic(targetPath: string, data: Buffer | string, mode
 	}
 }
 
+async function withPublishTargetLock<T>(targetPath: string, fn: () => Promise<T>): Promise<T> {
+	const lockPath = `${targetPath}.herald-publish.lock`;
+	const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG;
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			handle = await open(lockPath, flags, 0o600);
+			await handle.writeFile(`${process.pid}:${Date.now()}\n`);
+			break;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST" && attempt === 0) {
+				const st = await ignoreNotFound(lstat(lockPath), undefined);
+				if (st && !st.isSymbolicLink() && Date.now() - st.mtimeMs > 30_000) {
+					const raw = await readRegularFileNoFollow(lockPath)
+						.then((buf) => buf.toString("utf8").trim())
+						.catch(() => "");
+					const ownerPid = Number.parseInt(raw.split(":")[0] ?? "", 10);
+					let alive = false;
+					if (Number.isSafeInteger(ownerPid) && ownerPid > 1) {
+						try {
+							process.kill(ownerPid, 0);
+							alive = true;
+						} catch {}
+					}
+					if (!alive) {
+						await tryUnlink(lockPath).catch(() => {});
+						continue;
+					}
+				}
+			}
+			throw new Error(`Concurrent artifact publish lock busy for ${targetPath}.`);
+		}
+	}
+	try {
+		return await fn();
+	} finally {
+		if (handle) await handle.close().catch(() => {});
+		await tryUnlink(lockPath).catch(() => {});
+	}
+}
+
 async function copyFileAtomicToDest(sourcePath: string, targetPath: string): Promise<void> {
 	const bytes = await readRegularFileNoFollow(sourcePath);
 	const parentDir = path.dirname(targetPath);
@@ -638,21 +680,22 @@ export async function publishStagedOutputs(options: PublishStagedOutputsOptions)
 		}
 
 		try {
-			// Create missing parent directories safely without traversing symlinks, then re-verify leaf before writing.
-			const leafCheck = await verifyNoSymlinkWalk(mount.walkRoot, targetAbs, {
+			// Create missing parent directories safely without traversing symlinks, then hold an exclusive
+			// cross-process lock around the final leaf lstat re-verification and atomic rename.
+			await verifyNoSymlinkWalk(mount.walkRoot, targetAbs, {
 				createParentDirs: true,
 				checkRootItself: !mount.checkFromFsRoot,
 			});
-			if (leafCheck.leafExists && leafCheck.leafIsDirectory) {
-				quarantined.push({
-					name: artifact.name,
-					stagedPath: artifact.path,
-					reason: `Target output path is an existing directory: ${targetAbs}`,
+			await withPublishTargetLock(targetAbs, async () => {
+				const leafCheck = await verifyNoSymlinkWalk(mount.walkRoot, targetAbs, {
+					createParentDirs: false,
+					checkRootItself: !mount.checkFromFsRoot,
 				});
-				continue;
-			}
-
-			await copyFileAtomicToDest(artifact.path, targetAbs);
+				if (leafCheck.leafExists && leafCheck.leafIsDirectory) {
+					throw new Error(`Target output path is an existing directory: ${targetAbs}`);
+				}
+				await copyFileAtomicToDest(artifact.path, targetAbs);
+			});
 			published.push({ ...artifact, path: targetAbs });
 		} catch (error) {
 			quarantined.push({

@@ -1114,3 +1114,57 @@ test(
 		}),
 	90000,
 );
+
+test(
+	"v2 QuickJS codemode non-blocking dispatch -> top-level wait -> QuickJS structuredContent combine & stage",
+	() =>
+		withCore(async ({ node, home, dir, socket, parentTerminalId, env }) => {
+			const projectDir = path.join(home, "v2-cm-repo");
+			await mkdir(projectDir, { recursive: true });
+			const git = (...args: string[]) => run("git", args, { cwd: projectDir, env });
+			await git("init", "-q", "-b", "main");
+			await writeFile(path.join(projectDir, "a.txt"), "base-a\n");
+			await writeFile(path.join(projectDir, "b.txt"), "base-b\n");
+			await git("add", ".");
+			await git("-c", "user.name=Herald", "-c", "user.email=test@example.invalid", "commit", "-qm", "init");
+			await writeFile(
+				path.join(dir, "herald/config.json"),
+				JSON.stringify({
+					mode: "lead",
+					maxConcurrent: 2,
+					worktree: { backend: "git" },
+					profiles: {
+						coder: { description: "Offline coder", model: "fixture/fixture", thinking: "off" },
+					},
+				}),
+			);
+
+			const { tools, stderr } = await runPi(
+				node,
+				projectDir,
+				{
+					...env,
+					HC_TERMINAL_ID: parentTerminalId,
+					HC_TERMINAL_SOCKET: socket,
+				},
+				"exercise-v2-codemode-combine",
+				["--tools", "+codemode"],
+			);
+			assert.ok(
+				tools.every((t) => !t.isError),
+				stderr + JSON.stringify(tools).slice(-2000),
+			);
+			const topTools = tools.filter((t) => !t.parentToolCallId);
+			assert.equal(topTools.length, 3, stderr + JSON.stringify(topTools).slice(-2000));
+			assert.equal(topTools[0]!.toolName, "codemode");
+			const cmDispatchOut = (topTools[0]!.result.content ?? []).map((c: { text?: string }) => c.text ?? "").join("");
+			assert.match(cmDispatchOut, /"names":\["wa","wb"\]/);
+			assert.equal(topTools[1]!.toolName, "herald_ctl");
+			assert.equal(topTools[2]!.toolName, "codemode");
+			const cmOut = (topTools[2]!.result.content ?? []).map((c: { text?: string }) => c.text ?? "").join("");
+			assert.match(cmOut, /"ok":true/);
+			assert.match(cmOut, /"snapId":"s:[0-9a-f]{24}"/);
+			assert.match(cmOut, /"stagedSnapId":"s:[0-9a-f]{24}"/);
+		}),
+	90000,
+);

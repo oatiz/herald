@@ -5,6 +5,7 @@ import {
 	type DeliverOpId,
 	type DetachId,
 	entryOutcome,
+	entryReview,
 	type GroupTopologyKind,
 	isDeliverOpId,
 	isSnapId,
@@ -581,10 +582,13 @@ function isSingleSnapBoundPass(entry: BatchEntry, snapId: SnapId): boolean {
 	if (entry.base && entry.base !== snapId) {
 		return false;
 	}
-	if (entry.reviewProof) {
-		return entry.reviewProof.ref === snapId && (!entry.runId || entry.reviewProof.runId === entry.runId);
-	}
-	return entry.base === snapId || (entry.mountedSnaps?.length === 1 && entry.mountedSnaps[0] === snapId);
+	const proof = entry.reviewProof;
+	if (!proof) return false;
+	if (proof.ref !== snapId) return false;
+	if (entry.runId && proof.runId !== entry.runId) return false;
+	if (!proof.revision || proof.revision !== entry.details?.reviewRevision) return false;
+	if (!proof.indexRevision) return false;
+	return entryReview(entry)?.verdict === "pass";
 }
 
 function reviewTargetKey(entry: BatchEntry): string {

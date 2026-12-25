@@ -436,6 +436,39 @@ export default function offline(pi: ExtensionAPI) {
 				const summary =
 					history.includes("second-brief") && history.includes("first-brief") ? "restored-session" : "fresh-session";
 				content = [call("herald_report", { outcome: "done", summary, verification: tools })];
+			} else if (!child && history.includes("exercise-v2-codemode-combine")) {
+				if (turn === 1) {
+					content = [
+						call("codemode", {
+							code: [
+								"const out = await tools.herald({",
+								"  background: true,",
+								"  tasks: [",
+								'    { name: "wa", group: "v2-cm", authority: "write", space: "worktree", task: "v2-write-a" },',
+								'    { name: "wb", group: "v2-cm", authority: "write", space: "worktree", task: "v2-write-b" },',
+								"  ],",
+								"});",
+								"return { ok: out.ok, background: out.background, names: out.runs.map((r) => r.name) };",
+							].join("\n"),
+						}),
+					];
+				} else if (turn === 2) {
+					content = [call("herald_ctl", { action: "wait" })];
+				} else if (turn === 3) {
+					content = [
+						call("codemode", {
+							code: [
+								'const q = await tools.herald_ctl({ action: "query", view: "status", target: ["wa", "wb"] });',
+								"const snaps = q.runs.map((r) => r.snapId);",
+								'const comb = await tools.herald_space({ action: "combine", target: snaps, group: "v2-cm" });',
+								'const staged = await tools.herald_space({ action: "stage", target: comb.snapId, group: "v2-cm" });',
+								"return { ok: comb.ok, snapId: comb.snapId, stagedSnapId: staged.snapId, inputSnaps: snaps };",
+							].join("\n"),
+						}),
+					];
+				} else {
+					content = [{ type: "text", text: "codemode-combine-complete" }];
+				}
 			} else if (!child && history.includes("exercise-solo")) {
 				const declared = tools.filter((name) => name.startsWith("herald"));
 				if (turn === 1 && declared.length === 1 && declared[0] === "herald") {

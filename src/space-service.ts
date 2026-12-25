@@ -18,6 +18,7 @@ import {
 	type BatchEntry,
 	type DeliverOpId,
 	entryOutcome,
+	entryReview,
 	isDeliverOpId,
 	isSnapId,
 	isTerminal,
@@ -337,10 +338,13 @@ function isSingleSnapBoundPass(entry: BatchEntry, snapId: SnapId): boolean {
 	if (entry.base && entry.base !== snapId) {
 		return false;
 	}
-	if (entry.reviewProof) {
-		return entry.reviewProof.ref === snapId && (!entry.runId || entry.reviewProof.runId === entry.runId);
-	}
-	return entry.base === snapId || (entry.mountedSnaps?.length === 1 && entry.mountedSnaps[0] === snapId);
+	const proof = entry.reviewProof;
+	if (!proof) return false;
+	if (proof.ref !== snapId) return false;
+	if (entry.runId && proof.runId !== entry.runId) return false;
+	if (!proof.revision || proof.revision !== entry.details?.reviewRevision) return false;
+	if (!proof.indexRevision) return false;
+	return entryReview(entry)?.verdict === "pass";
 }
 
 function assertIndependentPassingReview(entries: readonly BatchEntry[], snapId: SnapId): void {
@@ -937,12 +941,35 @@ export class SpaceService {
 				`Cannot stage snapshot ${resolved.snapId}: isolated checks failed${existingCheck.diagnostic ? ` (${existingCheck.diagnostic})` : ""}.`,
 			);
 		}
+		let checkPassed: boolean | undefined = existingCheck?.passed;
+		if (checkPassed === undefined) {
+			const groupWriters = entries.filter(
+				(e) =>
+					isVisibleEntry(e) &&
+					isWriteEntry(e) &&
+					(e.workId === effectiveGroupId || (e.snapId ?? e.details?.snapId) === resolved.snapId),
+			);
+			const hasDeclaredChecks = groupWriters.some((e) => Boolean(e.checks?.length));
+			if (hasDeclaredChecks) {
+				const matchingSingleWriter =
+					manifest.provenance.kind === "run"
+						? groupWriters.find((e) => (e.snapId ?? e.details?.snapId) === resolved.snapId)
+						: undefined;
+				if (matchingSingleWriter?.details?.postEditCheck?.verified === true) {
+					checkPassed = true;
+				} else {
+					throw new Error(
+						`Cannot stage snapshot ${resolved.snapId}: declared checks have not been verified yet (run herald_space check or combine with runChecks: true first).`,
+					);
+				}
+			}
+		}
 		const groups = await this.readStagedGroups();
 		const record: StagedGroupRecord = {
 			groupId: effectiveGroupId,
 			snapId: resolved.snapId,
 			stagedAt: Date.now(),
-			...(existingCheck ? { checkPassed: existingCheck.passed } : {}),
+			...(checkPassed !== undefined ? { checkPassed } : {}),
 		};
 		groups[effectiveGroupId] = record;
 

@@ -287,6 +287,12 @@ describe("projectGroupView & review non-masking", () => {
 				authority: "read",
 				purpose: "review",
 				base: SNAP_1,
+				reviewProof: {
+					ref: SNAP_1,
+					runId: "rev-2",
+					revision: "b".repeat(64),
+					indexRevision: "b".repeat(64),
+				},
 				details: {
 					status: "completed",
 					task: "review",
@@ -298,6 +304,7 @@ describe("projectGroupView & review non-masking", () => {
 					model: "claude-opus-5-5",
 					thinking: "high",
 					outcome: "done",
+					reviewRevision: "b".repeat(64),
 					handback: {
 						outcome: "done",
 						summary: "Looks fine to me",
@@ -335,6 +342,12 @@ describe("projectGroupView & review non-masking", () => {
 				authority: "read",
 				purpose: "review",
 				base: SNAP_2,
+				reviewProof: {
+					ref: SNAP_2,
+					runId: "rev-3",
+					revision: "c".repeat(64),
+					indexRevision: "c".repeat(64),
+				},
 				details: {
 					status: "completed",
 					task: "review",
@@ -346,6 +359,7 @@ describe("projectGroupView & review non-masking", () => {
 					model: "gpt-6.3-astra",
 					thinking: "high",
 					outcome: "done",
+					reviewRevision: "c".repeat(64),
 					handback: {
 						outcome: "done",
 						summary: "Fixed cleanly",

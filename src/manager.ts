@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, cp, lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
@@ -51,6 +51,7 @@ import {
 	exportSnap,
 	listSnaps,
 	mountCheckoutExtras,
+	readSnap,
 	reconstructCheckoutFromSnap,
 	runCheckoutSetup,
 	runGitBuffer,
@@ -512,16 +513,22 @@ export class HeraldManager {
 			cleanupEphemeral: async (runDir, options) => cleanupEphemeralWorkspace(runDir, options),
 
 			exportMountedSnaps: async (snaps, destRoot, options) => {
+				const sessDir = options?.sessionDir ?? this.baseDir;
 				const mounts = [];
 				for (let i = 0; i < snaps.length; i++) {
 					const snapId = snaps[i];
 					if (!snapId) continue;
 					const mountDir = path.join(destRoot, `${i + 1}-${snapId.slice(2, 10)}`);
-					await exportSnap(options?.sessionDir ?? this.baseDir, snapId, mountDir, "result", {
+					await exportSnap(sessDir, snapId, mountDir, "result", {
 						signal: options?.signal,
 					});
-					const revision = await sourceRevision(mountDir).catch(() => undefined);
-					mounts.push({ snapId, mountDir, label: `snap-${i + 1}`, ...(revision ? { revision } : {}) });
+					const manifest = await readSnap(sessDir, snapId);
+					const revision =
+						(await sourceRevision(mountDir).catch(() => undefined)) ??
+						createHash("sha256")
+							.update(`herald-snap-v1:${snapId}:${JSON.stringify(manifest?.members ?? [])}`)
+							.digest("hex");
+					mounts.push({ snapId, mountDir, label: `snap-${i + 1}`, revision });
 				}
 				return mounts;
 			},

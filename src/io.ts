@@ -235,3 +235,23 @@ export class CoalescedWriter {
 		}
 	}
 }
+
+/** Only ESRCH proves absence. PID reuse, permission errors and malformed records fail closed. */
+export function confirmedProcessExit(pid: number): boolean {
+	if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) return false;
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+
+/** Diagnostics must not interrupt a transaction, change its result or skip lock cleanup. */
+export function observeStep<T extends string>(sink: ((step: T) => void) | undefined, step: T): void {
+	try {
+		sink?.(step);
+	} catch {
+		// Trace completeness is checked by the caller, outside the protocol.
+	}
+}

@@ -1,10 +1,10 @@
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, rmdir, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ignoreNotFound, isWithinDirectory, tryUnlink } from "./io.ts";
+import { confirmedProcessExit, ignoreNotFound, isWithinDirectory, observeStep, tryUnlink } from "./io.ts";
 import { isSafeArtifactRelPath, normalizeArtifactRelPath } from "./safe-path.ts";
 import type { ArtifactRecord, Handback, Review } from "./types.ts";
 
@@ -54,45 +54,73 @@ async function writeBufferAtomic(targetPath: string, data: Buffer | string, mode
 	}
 }
 
-async function withPublishTargetLock<T>(targetPath: string, fn: () => Promise<T>): Promise<T> {
+type PublishObserver = (
+	step: "Guard" | "Stale" | "Reap" | "Unguard" | "Acquire" | "Publish" | "Release" | "Busy",
+) => void;
+
+// Serialize reclaimers, not normal publishers. Never steal a stranded reclaim guard.
+async function reclaimPublishLock(lockPath: string, observe?: PublishObserver): Promise<boolean> {
+	const guard = `${lockPath}.reclaim`;
+	try {
+		await mkdir(guard, { mode: 0o700 });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw error;
+	}
+	observeStep(observe, "Guard");
+	try {
+		const st = await ignoreNotFound(lstat(lockPath), undefined);
+		if (!st?.isFile() || Date.now() - st.mtimeMs <= 30_000) return false;
+		const held = await open(lockPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG | fsConstants.O_NONBLOCK);
+		try {
+			const info = await held.stat();
+			if (!info.isFile() || info.dev !== st.dev || info.ino !== st.ino || Date.now() - info.mtimeMs <= 30_000)
+				return false;
+			const owner = /^([1-9]\d*):\d+\n$/.exec(await held.readFile("utf8"));
+			if (!owner || !confirmedProcessExit(Number(owner[1]))) return false;
+			// A live owner could have released and exited during the read. Pin the old inode until unlink.
+			const current = await lstat(lockPath);
+			if (current.dev !== info.dev || current.ino !== info.ino) return false;
+			observeStep(observe, "Stale");
+			if (!(await tryUnlink(lockPath))) return false;
+			observeStep(observe, "Reap");
+			return true;
+		} finally {
+			await held.close();
+		}
+	} finally {
+		await rmdir(guard);
+		observeStep(observe, "Unguard");
+	}
+}
+
+async function withPublishTargetLock<T>(
+	targetPath: string,
+	fn: () => Promise<T>,
+	observe?: PublishObserver,
+): Promise<T> {
 	const lockPath = `${targetPath}.herald-publish.lock`;
 	const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG;
 	let handle: Awaited<ReturnType<typeof open>> | undefined;
 	for (let attempt = 0; attempt < 2; attempt++) {
 		try {
 			handle = await open(lockPath, flags, 0o600);
-			await handle.writeFile(`${process.pid}:${Date.now()}\n`);
 			break;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "EEXIST" && attempt === 0) {
-				const st = await ignoreNotFound(lstat(lockPath), undefined);
-				if (st && !st.isSymbolicLink() && Date.now() - st.mtimeMs > 30_000) {
-					const raw = await readRegularFileNoFollow(lockPath)
-						.then((buf) => buf.toString("utf8").trim())
-						.catch(() => "");
-					const ownerPid = Number.parseInt(raw.split(":")[0] ?? "", 10);
-					let alive = false;
-					if (Number.isSafeInteger(ownerPid) && ownerPid > 1) {
-						try {
-							process.kill(ownerPid, 0);
-							alive = true;
-						} catch {}
-					}
-					if (!alive) {
-						await tryUnlink(lockPath).catch(() => {});
-						continue;
-					}
-				}
-			}
+			if (code === "EEXIST" && attempt === 0 && (await reclaimPublishLock(lockPath, observe))) continue;
+			observeStep(observe, "Busy");
 			throw new Error(`Concurrent artifact publish lock busy for ${targetPath}.`);
 		}
 	}
+	if (!handle) throw new Error(`Cannot acquire publish lock for ${targetPath}.`);
 	try {
+		await handle.writeFile(`${process.pid}:${Date.now()}\n`);
+		observeStep(observe, "Acquire");
 		return await fn();
 	} finally {
-		if (handle) await handle.close().catch(() => {});
-		await tryUnlink(lockPath).catch(() => {});
+		await handle.close().catch(() => {});
+		if (await tryUnlink(lockPath).catch(() => false)) observeStep(observe, "Release");
 	}
 }
 
@@ -411,6 +439,7 @@ export interface QuarantinedArtifact {
 }
 
 export interface PublishStagedOutputsOptions {
+	observe?: PublishObserver;
 	stagedDir: string;
 	declaredOutputs?: readonly string[];
 	workspaceRoot: string;
@@ -686,16 +715,21 @@ export async function publishStagedOutputs(options: PublishStagedOutputsOptions)
 				createParentDirs: true,
 				checkRootItself: !mount.checkFromFsRoot,
 			});
-			await withPublishTargetLock(targetAbs, async () => {
-				const leafCheck = await verifyNoSymlinkWalk(mount.walkRoot, targetAbs, {
-					createParentDirs: false,
-					checkRootItself: !mount.checkFromFsRoot,
-				});
-				if (leafCheck.leafExists && leafCheck.leafIsDirectory) {
-					throw new Error(`Target output path is an existing directory: ${targetAbs}`);
-				}
-				await copyFileAtomicToDest(artifact.path, targetAbs);
-			});
+			await withPublishTargetLock(
+				targetAbs,
+				async () => {
+					const leafCheck = await verifyNoSymlinkWalk(mount.walkRoot, targetAbs, {
+						createParentDirs: false,
+						checkRootItself: !mount.checkFromFsRoot,
+					});
+					if (leafCheck.leafExists && leafCheck.leafIsDirectory) {
+						throw new Error(`Target output path is an existing directory: ${targetAbs}`);
+					}
+					await copyFileAtomicToDest(artifact.path, targetAbs);
+					observeStep(options.observe, "Publish");
+				},
+				options.observe,
+			);
 			published.push({ ...artifact, path: targetAbs });
 		} catch (error) {
 			quarantined.push({

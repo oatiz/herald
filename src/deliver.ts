@@ -20,7 +20,15 @@ import { dirname, join, resolve } from "node:path";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import { hashGitObject, OID, parseRevisionPack } from "./git-cas.ts";
-import { errorMessage, ignoreNotFound, isPlainRecord, isWithinDirectory, tryUnlink } from "./io.ts";
+import {
+	confirmedProcessExit,
+	errorMessage,
+	ignoreNotFound,
+	isPlainRecord,
+	isWithinDirectory,
+	observeStep,
+	tryUnlink,
+} from "./io.ts";
 import { isSafeRepoPath, validateSnapshotPath } from "./safe-path.ts";
 import {
 	captureWorkingTreeToGitTree,
@@ -1220,7 +1228,12 @@ export async function planDelivery(options: PlanDeliveryOptions): Promise<Delive
 // Execute Delivery (confirmed, locked, stamp-reverified, atomic ledger)
 // ---------------------------------------------------------------------------
 
+// Only the fault hook can unwind with a live PID before the write loop starts.
+// Never infer local ownership merely from PID equality (other isolates share it).
+const interruptedBeforeWrite = new Set<DeliverOpId>();
+
 export interface ExecuteDeliveryOptions {
+	observe?: (step: "Arm" | "Write" | "Verified" | "Finish" | "Interrupt") => void;
 	ledgerDir?: string;
 	sessionDir: string;
 	snapId: SnapId;
@@ -1366,15 +1379,22 @@ export async function executeDelivery(options: ExecuteDeliveryOptions): Promise<
 
 			// Arm in deliveries-v2.sqlite BEFORE writing any file
 			journal.arm(storedPayload);
+			observeStep(options.observe, "Arm");
 
 			// Allow test hook to simulate crash immediately after arming (keeps phase === 'armed')
 			if (onArmed) {
-				await onArmed(plan.opId, plan);
+				try {
+					await onArmed(plan.opId, plan);
+				} catch (error) {
+					interruptedBeforeWrite.add(plan.opId);
+					throw error;
+				}
 			}
 
 			try {
 				for (const update of plan.updates) {
 					await applyFileUpdate(update);
+					observeStep(options.observe, "Write");
 				}
 
 				// Post-write verification: confirm every file digest matches expectedDigests
@@ -1397,7 +1417,9 @@ export async function executeDelivery(options: ExecuteDeliveryOptions): Promise<
 					}
 				}
 
+				observeStep(options.observe, "Verified");
 				journal.transition(plan.opId, ["armed"], "applied", `Applied ${plan.updates.length} file(s).`);
+				observeStep(options.observe, "Finish");
 				return {
 					ok: true,
 					opId: plan.opId,
@@ -1409,6 +1431,7 @@ export async function executeDelivery(options: ExecuteDeliveryOptions): Promise<
 				// Leave operation unresolved (`uncertain`) so caller must explicitly inspect & reconcile
 				try {
 					journal.transition(plan.opId, ["armed"], "uncertain", `Write interrupted: ${errorMessage(error)}`);
+					observeStep(options.observe, "Interrupt");
 				} catch {}
 				throw error;
 			}
@@ -1448,6 +1471,7 @@ export async function listDeliveryOperations(
 }
 
 export interface ReconcileDeliveryOptions {
+	observe?: (step: "View" | "Refuse" | "Scan" | "Inspect" | "Accept") => void;
 	ledgerDir?: string;
 	sessionDir?: string;
 	acceptCurrent: boolean;
@@ -1482,6 +1506,14 @@ export async function reconcileDelivery(
 			throw new Error(`Delivery operation ${opId} is in phase "${op.phase}" and does not require reconciliation.`);
 		}
 
+		// Decide before the first await: a writer could finish halfway through the scan.
+		// An uncertain transition already ends the write loop; armed requires exit evidence.
+		const readOnly = op.phase === "armed" && !interruptedBeforeWrite.has(opId) && !confirmedProcessExit(op.pid);
+		if (readOnly && options.acceptCurrent) {
+			observeStep(options.observe, "Refuse");
+			throw new Error(`Delivery ${opId} may still be writing. Confirm writer exit before accepting current state.`);
+		}
+		observeStep(options.observe, readOnly ? "View" : "Scan");
 		const observed: Array<{ path: string; state: "before" | "after" | "other" }> = [];
 		for (const displayPath of op.changedPaths) {
 			const before = op.beforeDigests[displayPath] ?? null;
@@ -1495,6 +1527,8 @@ export async function reconcileDelivery(
 			}
 		}
 
+		if (readOnly) return { op, observed, reconciled: false };
+
 		if (options.acceptCurrent) {
 			const updated = journal.transition(
 				opId,
@@ -1502,6 +1536,8 @@ export async function reconcileDelivery(
 				"reconciled",
 				options.note ?? "User accepted current target state during reconciliation.",
 			);
+			interruptedBeforeWrite.delete(opId);
+			observeStep(options.observe, "Accept");
 			return { op: updated, observed, reconciled: true };
 		}
 
@@ -1514,6 +1550,8 @@ export async function reconcileDelivery(
 						options.note ?? "Marked uncertain; awaiting explicit user reconciliation.",
 					)
 				: op;
+		interruptedBeforeWrite.delete(opId);
+		observeStep(options.observe, "Inspect");
 		return { op: updated, observed, reconciled: false };
 	} finally {
 		journal.close();

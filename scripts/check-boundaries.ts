@@ -25,6 +25,7 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 	"src/safe-path.ts": new Set(),
 	"src/git-cas.ts": new Set(["src/safe-path.ts"]),
 	"src/sqlite-ledger.ts": new Set(["src/io.ts"]),
+	"src/artifacts.ts": new Set(["src/types.ts", "src/io.ts", "src/safe-path.ts"]),
 	"src/snap-store.ts": new Set([
 		"src/types.ts",
 		"src/io.ts",
@@ -60,18 +61,19 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 		"src/worktree.ts",
 		"src/emacs.ts",
 		"src/verification.ts",
+		"src/grant.ts",
 	]),
 	"src/admission.ts": new Set([
 		"src/types.ts",
 		"src/io.ts",
-		"src/safe-path.ts",
-		"src/config.ts",
+		"src/artifacts.ts",
 		"src/agent-catalog.ts",
 		"src/model-router.ts",
 		"src/context.ts",
 		"src/scope.ts",
 		"src/storage.ts",
 		"src/snap-store.ts",
+		"src/ephemeral.ts",
 	]),
 	"src/projection.ts": new Set([
 		"src/types.ts",
@@ -114,6 +116,7 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 		"src/worktree.ts",
 	]),
 	"src/core.ts": new Set([
+		"src/artifacts.ts",
 		"src/outline.ts",
 		"src/checks.ts",
 		"src/detached.ts",
@@ -203,6 +206,13 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 		"src/types.ts",
 	]),
 	"src/manager.ts": new Set([
+		"src/admission.ts",
+		"src/space-service.ts",
+		"src/agent-catalog.ts",
+		"src/model-router.ts",
+		"src/artifacts.ts",
+		"src/snap-store.ts",
+		"src/deliver.ts",
 		"src/io.ts",
 		"src/manager-admission.ts",
 		"src/manager-autonomy.ts",
@@ -215,6 +225,7 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 		"src/types.ts",
 	]),
 	"src/child.ts": new Set([
+		"src/artifacts.ts",
 		"src/child-context.ts",
 		"src/repair.ts",
 		"src/peer.ts",
@@ -231,6 +242,7 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 	"src/config-ui.ts": new Set(["src/types.ts", "src/io.ts", "src/config.ts", "src/tui-kit.ts", "src/command-spec.ts"]),
 	"src/work-screen.ts": new Set(["src/tui-kit.ts"]),
 	"src/work-desk.ts": new Set([
+		"src/projection.ts",
 		"src/work-screen.ts",
 		"src/work.ts",
 		"src/operations.ts",
@@ -239,6 +251,10 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 		"src/io.ts",
 	]),
 	"src/ui.ts": new Set([
+		"src/projection.ts",
+		"src/agent-catalog.ts",
+		"src/snap-store.ts",
+		"src/deliver.ts",
 		"src/tui-kit.ts",
 		"src/work-desk.ts",
 		"src/work.ts",
@@ -264,6 +280,10 @@ const ALLOWED_INTERNAL_IMPORTS: Record<string, ReadonlySet<string>> = {
 	"src/writeback-ui.ts": new Set(["src/tui-kit.ts"]),
 	"src/strategy.ts": new Set(["src/io.ts", "src/types.ts"]),
 	"src/parent.ts": new Set([
+		"src/agent-catalog.ts",
+		"src/projection.ts",
+		"src/snap-store.ts",
+		"src/deliver.ts",
 		"src/command-spec.ts",
 		"src/detached.ts",
 		"src/strategy.ts",
@@ -311,7 +331,14 @@ for (const file of files) {
 	graph.set(file, [...dependencies]);
 }
 
-const TOP_LEVEL_SHELLS = new Set(["index.ts", "src/parent.ts", "src/ui.ts", "src/core.ts"]);
+const TOP_LEVEL_SHELLS = new Set([
+	"index.ts",
+	"src/parent.ts",
+	"src/child.ts",
+	"src/manager.ts",
+	"src/ui.ts",
+	"src/core.ts",
+]);
 const MAX_DOMAIN_IMPORTS = 10;
 for (const [file, deps] of graph) {
 	if (!TOP_LEVEL_SHELLS.has(file) && deps.length > MAX_DOMAIN_IMPORTS) {

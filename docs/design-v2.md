@@ -57,6 +57,16 @@ export type HistorySpec =
   | { kind: "resume"; target: string }
   | { kind: "fork"; from: "parent" | string };
 
+export type TaskAuthority = "read" | "artifact" | "verify" | "write";
+
+export interface ArtifactRecord {
+  name: string;
+  path: string;
+  bytes: number;
+  lines: number;
+  sha256: string;
+}
+
 export type ExecutionEnv =
   | {
       authority: "read";
@@ -64,13 +74,20 @@ export type ExecutionEnv =
       review?: { target?: TargetRef };
     }
   | {
+      authority: "artifact";
+      space: "shared" | { snap: TargetRef };
+      outputs: readonly string[];
+    }
+  | {
       authority: "verify";
       space: "ephemeral" | { snap: TargetRef };
+      outputs?: readonly string[];
     }
   | {
       authority: "write";
       space: "shared" | "worktree" | { from: TargetRef };
       checks?: readonly string[];
+      outputs?: readonly string[];
     };
 
 export type CapabilityTier = "deep" | "balanced" | "fast";
@@ -88,15 +105,17 @@ export interface ModelRequest {
 
 关键安全不变量：
 
-1. `authority: "read"` 禁止 `bash` 与写入工具，可在未授信项目运行；若在 `src/child.ts` 的 `tool_call` 拦截层确认可完全调停嵌套调用（否则 fail-closed），允许使用只读 `codemode` 批量检索；开启 `review` 时保留完整 `reviewProof` 摘要校验。
-2. `authority: "verify"` 必须校验 `ctx.isProjectTrusted()`，强制在无回指软链的一次性副本（`ephemeral`）中运行，开放 `bash` 与 `codemode`，准入前持久化 `ephemeral: true` 标记，确认进程退出或崩溃恢复时幂等销毁目录，绝不生成 `SnapId`，也不计入 `isWriter` 或冒充静态 `reviewProof`。
-3. `authority: "write"` 必须校验 `ctx.isProjectTrusted()`；当 `space` 为 `"worktree"` 或 `{ from }` 且结算存在文件变更时，自动封包生成 `SnapId` 并按热缓存上限（默认保留最近 2 个热检出目录供快速 `resume`，其余回收并支持从 `SnapId` 毫秒级重建）管理磁盘。
+1. `authority: "read"` 严格零项目与宿主机写入（禁止传仓库或宿主机 `outputs`，仅允许通过子进程专属 `herald_artifact` 流式写入项目外私有 `runs/<runId>/artifacts/`），禁止 `bash` 与通用 `write/edit`，可在未授信项目安全运行；保留角色声明的只读检索与联网调研扩展（如 `fffind`/`ffgrep`、`load_skill`、`package:pi-web-access`、MCP 只读资源）以及受 `tool_call` 嵌套白名单强校验的只读 `codemode`（无法担保调停时 fail-closed）；绝不计入 `isWriter`，开启 `review` 时保留完整 `reviewProof` 摘要校验。
+2. `authority: "artifact"`（当调用方传入 `outputs` 且省略 `authority` 时自动推导）：必须校验 `ctx.isProjectTrusted()`，禁止 `bash` 与修改业务代码，保留全部只读调研能力，并在 `src/child.ts` 的 `tool_call` 边界同时对 `herald_artifact`（支持 `mode: "overwrite" | "append"` 分章节流式写长文）和标准 `write` 实施 `outputs` 路径白名单监护（校验 `realpath` 防软链逃逸与 `..` 穿越，复用 `safe-path` 禁写 `.git`/`.jj`/`.env*`）；多个子代理共享同一输出目录时通过会话级细粒度文件租约表（`OutputFileClaims`）保持 100% 并发并阻止同名文件静默互踩；不计入源码 `worktree` `isWriter`，若 `outputs` 与在途 `review` 范围重叠则自动按路径排队以保护 `reviewProof`。
+3. `authority: "verify"` 必须校验 `ctx.isProjectTrusted()`，强制在无回指软链的一次性副本（`ephemeral`）中运行，开放 `bash` 与 `codemode`（可选声明 `outputs` 导出基准数据或复现日志），准入前持久化 `ephemeral: true` 标记，确认进程退出或崩溃恢复时幂等销毁副本目录，绝不生成 `SnapId`，也不计入 `isWriter` 或冒充静态 `reviewProof`。
+4. `authority: "write"` 必须校验 `ctx.isProjectTrusted()`；当 `space` 为 `"worktree"` 或 `{ from }` 且结算存在文件变更时，自动封包生成 `SnapId` 并按热缓存上限（默认保留最近 2 个热检出目录供快速 `resume`，其余回收并支持从 `SnapId` 毫秒级重建）管理磁盘。
+5. 双层报告交付契约（解决超长审查与多产品调研容量冲突）：每次运行结算必在 `runs/<runId>/report.md` 物化排版干净的完整纯 Markdown 原文，并在 `RunReceipt` 中返回 `reportPath: string` 与 `artifacts: ArtifactRecord[]`（含每份产物的 `name`、`path`、`bytes`、`lines`、`sha256`）。内联返回永远置顶结构化决断头（`outcome`、`verdict`、全部 `blocking` 缺陷定位、以及 `reportPath`/`artifacts` 索引）；常规篇幅（单条 <= 16 KiB 且整批 <= 48 KiB）一次完整内联，超长篇幅或多席位长文扇出仅内联高密度决断摘要以保护父上下文窗口，父模型可直接对 `reportPath` 或 `artifacts` 执行 `read(offset, limit)`、`ffgrep` 或 `codemode` 内存批量归并。
 
 ### 3.2 三大微内核工具契约（带 `outputSchema`）
 
 1. `herald`（派发与拓扑展开）：
-   - 入参：`tasks[]`、`background?`。每个任务支持扁平字段 `task`、`name?`、`agent?`、`authority?`、`space?`、`from?`、`resume?`、`fork?`、`handoff?`、`topology?: { kind: "race" | "panel", seats: [...] }`、`context?`、`checks?`、`after?`、`peers?`、`group?`、`goal?`、`cwd?`、`preset?`、`model?`、`thinking?`、`tier?`、`diversity?`。
-   - 结构化输出 `HeraldOutput`：`{ batchId, background, group?, runs: RunReceipt[] }`，其中 `RunReceipt` 直接携带 `runId`、`snapId?`、`changedFiles?`、`checks?`、`review?`、`report?`、`model`（含 `fallbackUsed?`）、`metrics` 与 `usage`。
+   - 入参：`tasks[]`、`background?`。每个任务支持扁平字段 `task`、`name?`、`agent?`、`authority?: "read" | "artifact" | "verify" | "write"`、`outputs?: string | string[]`、`space?`、`from?`、`resume?`、`fork?`、`handoff?`、`topology?: { kind: "race" | "panel", seats: [...] }`、`context?`、`checks?`、`after?`、`peers?`、`group?`、`goal?`、`cwd?`、`preset?`、`model?`、`thinking?`、`tier?`、`diversity?`。
+   - 结构化输出 `HeraldOutput`：`{ batchId, background, group?, runs: RunReceipt[] }`，其中 `RunReceipt` 直接携带 `runId`、`snapId?`、`reportPath`、`artifacts?: ArtifactRecord[]`、`changedFiles?`、`checks?`、`review?`、`report?`、`model`（含 `fallbackUsed?`）、`metrics` 与 `usage`。
 2. `herald_ctl`（同步、查询、信号与分支契约）：
    - 动作：`wait`（默认无参事件驱动阻塞，`until: "all" | "any"`）、`query`（`view: "status" | "result" | "transcript" | "group" | "peers" | "compare"`）、`steer`、`stop`、`contract`（挂载或清除当前分支子代理公共前言文件，如 `worker.md`）、`cleanup`。
 3. `herald_space`（纯快照树代数与受控写回）：
@@ -154,16 +173,16 @@ export interface ModelRequest {
 - [ ] 实景验证：在空 `PI_CODING_AGENT_DIR` 下加载配置模块并解析全部内置角色与跨家族路由，耗时 < 20 ms，0 错误。
 - [ ] 性能门控：三层目录扫描与 YAML/frontmatter 解析冷启动耗时中位数 <= 15 ms（含 6 内置 + 10 自定义角色文件）。
 
-### 单元 3：五维正交准入调度内核、`race/panel` 展开与分支 `contract` 挂载
+### 单元 3：五维正交准入调度内核、`outputs/herald_artifact` 多产物监护、`race/panel` 展开与分支 `contract` 挂载
 
 - [ ] 依赖：单元 1、单元 2。
-- [ ] 编辑与新增文件：`src/admission.ts`、`src/space-service.ts`、`src/manager.ts`、`src/core.ts`、`src/child.ts`、`src/storage.ts`、`src/protocol.ts`；删除或合并旧 `src/manager-*.ts` 碎片文件；新增 `test/unit/admission-v2.test.ts`。
-- [ ] 构建内容：实现 `parseTaskSpec` 边界校验、`read | verify | write` 与 `shared | ephemeral | worktree` 矩阵执行、`topology: { kind: "race" | "panel" }` 展开、共享主目录 `write -> read/verify` 自动依赖排队、`resume` 一致元数据幂等剥离、`group/goal` 版本化更新、`herald:contract-v1` 分支契约注入与 `fork` 剥离、0 工具调用配额失败自动切 `fallback` 重派、以及 `pi-orchestrator` 规划态静态只读穿透。
+- [ ] 编辑与新增文件：`src/admission.ts`、`src/space-service.ts`、`src/manager.ts`、`src/core.ts`、`src/child.ts`、`src/storage.ts`、`src/protocol.ts`；删除或合并旧 `src/manager-*.ts` 碎片文件；新增 `test/unit/admission-v2.test.ts`、`test/unit/artifacts-v2.test.ts`。
+- [ ] 构建内容：实现 `parseTaskSpec` 边界校验与 `read | artifact | verify | write` 四级单调权限执行、保留只读角色 `pi-web-access`/只读 `codemode` 且不误标 `isWriter`、实现 `herald_artifact`（支持 `append` 流式追加）与受 `outputs` 白名单监护的 `write` 及 `OutputFileClaims` 并发防互踩租约、自动物化 `runs/<runId>/report.md` 与 `ArtifactRecord[]`、`topology: { kind: "race" | "panel" }` 展开、共享主目录读写与重叠 `outputs/review` 自动排队、`resume` 一致元数据幂等剥离、`group/goal` 版本化更新、`herald:contract-v1` 分支契约注入与 `fork` 剥离、0 工具调用配额失败自动切 `fallback` 重派、以及 `pi-orchestrator` 规划态静态只读穿透。
 - [ ] 单元测试验证：回放历史 13 类准入误拒与 11 类 0 工具调用配额失败夹具，验证合法协作请求 100% 通过且越权请求（未授信 `verify/write`、只读 `codemode` 调写工具、跨 provider 未授权 `resume`）100% 拦截。
 - [ ] 实景验证：利用离线 provider 并发启动 2 个 `authority: "verify"` 对抗验证子代理，在副本内各自创建临时复现文件并运行 `bash` 命令，验证退出后副本目录彻底清除、主目录 `git status` 为空、返回完整验证报告。
 - [ ] 性能门控：同批次多子代理共享 `BaseSnapshotCache` 对同一仓库仅采样 1 次，准入到 `terminal.run` 派发开销中位数保持 <= 60 ms（不劣于基线 54 ms 的噪声范围）。
 
-### 单元 4：三大 `outputSchema` 原语工具、50 KiB 动态投递、旧模块清理与 8 命令极简 TUI（交互审阅门控）
+### 单元 4：三大 `outputSchema` 原语工具、双层摘要与工件投递、旧模块清理与 8 命令极简 TUI（交互审阅门控）
 
 - [ ] 依赖：单元 3。
 - [ ] 编辑与新增文件：`src/parent.ts`、`src/delivery.ts`、`src/command-spec.ts`、`src/projection.ts`、`src/ui.ts`、`src/work-desk.ts`、`src/compare.ts`、`src/operations.ts`、`scripts/check-boundaries.ts`、`test/unit/tools-v2.test.ts`、`test/integration/runtime.test.ts`。

@@ -56,3 +56,35 @@ export function normalizeRevisionScopes(paths: readonly string[]): string[] {
 	}
 	return [...names].sort();
 }
+
+const FORBIDDEN_ARTIFACT_SEGMENT_RE = /^(?:\.|\.\.|\.git|\.jj|\.aws|\.ssh|\.gnupg)$/i;
+
+export function isSafeArtifactRelPath(value: unknown): value is string {
+	if (
+		typeof value !== "string" ||
+		value.length === 0 ||
+		value.length > 4096 ||
+		value.trim() !== value ||
+		value.startsWith("/") ||
+		value.includes("\\") ||
+		value.includes("\0") ||
+		value.includes("\uFFFD") ||
+		REPAIR_UNSAFE_RE.test(value)
+	) {
+		return false;
+	}
+	const parts = value.split("/");
+	if (parts.some((part) => !part || FORBIDDEN_ARTIFACT_SEGMENT_RE.test(part))) return false;
+	const base = basename(value);
+	if (SECRET_BASENAME_RE.test(base) && !SAFE_ENV_TEMPLATE_RE.test(value)) return false;
+	return true;
+}
+
+export function normalizeArtifactRelPath(rawPath: string): string {
+	const trimmed = rawPath.trim().replace(/^(?:\.\/)+/, "");
+	const normalized = posix.normalize(trimmed);
+	if (!isSafeArtifactRelPath(normalized)) {
+		throw new Error(`Unsafe artifact output path: ${JSON.stringify(rawPath)}.`);
+	}
+	return normalized;
+}

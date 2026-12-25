@@ -249,9 +249,194 @@ export interface RunDetails extends ModelTrace {
 	postEditCheck?: PostEditCheck;
 	reviewRevision?: string;
 	reviewHead?: string;
+	snapId?: SnapId;
+	reportPath?: string;
+	artifactRecords?: ArtifactRecord[];
+	fallbackUsed?: boolean;
+	diversityDegraded?: boolean;
+	reconstructedCheckout?: boolean;
+	startedToolCalls?: number;
 }
 
 export const REVISION_REF = /^v:[0-9a-f]{24}$/;
+export const SNAP_REF = /^s:[0-9a-f]{24}$/;
+export const LEGACY_OR_SNAP_REF = /^(?:s|v):[0-9a-f]{24}$/;
+export const DELIVER_OP_REF = /^op:[0-9a-f]{24}$/;
+export const DETACH_REF = /^d:[0-9a-f]{24}$/;
+
+export type RunId = string & { readonly __brand: "RunId" };
+export type AgentId = string & { readonly __brand: "AgentId" };
+export type SnapId = `s:${string}`;
+export type DeliverOpId = `op:${string}`;
+export type GroupId = string & { readonly __brand: "GroupId" };
+export type DetachId = `d:${string}`;
+
+export function isSnapId(value: unknown): value is SnapId {
+	return typeof value === "string" && SNAP_REF.test(value);
+}
+
+export function isLegacyOrSnapRef(value: unknown): value is SnapId | `v:${string}` {
+	return typeof value === "string" && LEGACY_OR_SNAP_REF.test(value);
+}
+
+export function isDeliverOpId(value: unknown): value is DeliverOpId {
+	return typeof value === "string" && DELIVER_OP_REF.test(value);
+}
+
+export type ExplicitTargetRef =
+	SnapId | DeliverOpId | DetachId | `run:${string}` | `agent:${string}` | `group:${string}`;
+
+export type TargetRef = ExplicitTargetRef | string;
+
+export const TASK_AUTHORITIES = ["read", "artifact", "verify", "write"] as const;
+export type TaskAuthority = (typeof TASK_AUTHORITIES)[number];
+export const TASK_AUTHORITY_SET = new Set<string>(TASK_AUTHORITIES);
+
+export const CAPABILITY_TIERS = ["deep", "balanced", "fast"] as const;
+export type CapabilityTier = (typeof CAPABILITY_TIERS)[number];
+export const CAPABILITY_TIER_SET = new Set<string>(CAPABILITY_TIERS);
+
+export const DIVERSITY_POLICIES = ["inherit", "cross-family"] as const;
+export type DiversityPolicy = (typeof DIVERSITY_POLICIES)[number];
+
+export type GroupTopologyKind = "partition" | "race";
+
+export interface ArtifactRecord {
+	name: string;
+	path: string;
+	bytes: number;
+	lines?: number;
+	binary?: boolean;
+	sha256: string;
+}
+
+export interface ModelRequest {
+	preset?: string;
+	provider?: string;
+	model?: string;
+	thinking?: ModelThinkingLevel;
+	tier?: CapabilityTier;
+	diversity?: DiversityPolicy;
+}
+
+export type SpaceSource =
+	"shared" | "ephemeral" | "worktree" | { from: TargetRef } | { gitRef: string } | { snaps: readonly SnapId[] };
+
+export type HistorySpec =
+	{ kind: "fresh" } | { kind: "resume"; target: string } | { kind: "fork"; from: "parent" | string };
+
+export type ExecutionEnv =
+	| {
+			authority: "read";
+			space: "shared" | { from: TargetRef } | { snaps: readonly SnapId[] };
+			review?: { target?: TargetRef };
+	  }
+	| {
+			authority: "artifact";
+			space: "shared" | { from: TargetRef } | { snaps: readonly SnapId[] };
+			outputs: readonly string[];
+	  }
+	| {
+			authority: "verify";
+			space: "ephemeral" | { from: TargetRef } | { gitRef: string };
+			outputs?: readonly string[];
+	  }
+	| {
+			authority: "write";
+			space: "shared" | "worktree" | { from: TargetRef } | { gitRef: string };
+			checks?: readonly string[];
+			outputs?: readonly string[];
+	  };
+
+export interface TargetStamp {
+	vcs: "git" | "colocated-jj" | "jj" | "loose";
+	head?: string;
+	branch?: string;
+	gitCommonDir?: string;
+	gitDir?: string;
+	indexHash?: string;
+	sourceDigest: string;
+	jjChangeId?: string;
+	jjCommitId?: string;
+	jjOpId?: string;
+}
+
+export interface SnapMemberRecord {
+	relRoot: string;
+	vcs: "git" | "colocated-jj" | "jj" | "loose";
+	hashAlgo: "sha1" | "sha256";
+	baseTreeOid: string;
+	resultTreeOid: string;
+	baseCommitOid?: string;
+	resultCommitOid?: string;
+	pinnedBaseRef?: string;
+	pinnedResultRef?: string;
+	deltaPackFile?: string;
+	changedFiles: WorkspaceFileChange[];
+	additions: number;
+	deletions: number;
+	originStamp: TargetStamp;
+}
+
+export interface SnapManifestV1 {
+	version: 1;
+	snapId: SnapId;
+	parentSessionId: string;
+	originRoot: string;
+	group?: string;
+	createdAt: number;
+	empty: boolean;
+	provenance:
+		| { kind: "run"; runId: string; agentId: string; parentSnapId?: SnapId; baseGitRef?: string }
+		| { kind: "combined"; inputs: SnapId[]; runIds: string[] };
+	members: SnapMemberRecord[];
+}
+
+export interface RunReceiptV2 {
+	runId: string;
+	agentId: string;
+	name: string;
+	agent?: string;
+	authority: TaskAuthority;
+	status: RunStatus;
+	outcome?: TaskOutcome;
+	failureKind?: FailureKind;
+	error?: string;
+	model: {
+		provider: string;
+		model: string;
+		thinking: string;
+		fallbackUsed?: boolean;
+		diversityDegraded?: boolean;
+	};
+	snapId?: SnapId;
+	reportPath?: string;
+	artifacts?: ArtifactRecord[];
+	changedFiles?: WorkspaceFileChange[];
+	reconstructedCheckout?: boolean;
+	checks?: PostEditCheck;
+	review?: Review & { proofVerified: boolean };
+	report?: {
+		summary: string;
+		artifacts?: string[];
+		verification?: string[];
+		remaining?: string[];
+		blockers?: string[];
+		attention?: Attention;
+	};
+	metrics?: SessionMetrics;
+	usage?: TaskUsage;
+}
+
+export interface HeraldOutputV2 {
+	ok: boolean;
+	batchId?: string;
+	background: boolean;
+	group?: string;
+	groupTopology?: GroupTopologyKind;
+	error?: string;
+	runs: RunReceiptV2[];
+}
 
 export interface RevisionReviewProof {
 	ref: string;
@@ -292,6 +477,14 @@ export interface BatchEntry {
 	agentId?: string;
 	runId?: string;
 	profile?: string;
+	authority?: TaskAuthority;
+	snapId?: SnapId;
+	outputs?: string[];
+	ephemeral?: boolean;
+	baseGitRef?: string;
+	mountedSnaps?: SnapId[];
+	groupTopology?: GroupTopologyKind;
+	contractHash?: string;
 	details?: RunDetails;
 	error?: string;
 }

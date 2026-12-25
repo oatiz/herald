@@ -54,7 +54,15 @@ export const thinkingLevel = Type.Unsafe<ModelThinkingLevel>(StringEnum(THINKING
 // Tool allowlist selectors & rule compiler
 // ---------------------------------------------------------------------------
 
-const NESTED_DELEGATION_TOOLS = new Set(["subagent", "subagent_herdr", "herald", "herald_manage", "herald_wait"]);
+export const NESTED_DELEGATION_TOOLS = new Set([
+	"subagent",
+	"subagent_herdr",
+	"herald",
+	"herald_manage",
+	"herald_wait",
+	"herald_ctl",
+	"herald_space",
+]);
 export const CHILD_EXCLUDED_TOOLS = [...NESTED_DELEGATION_TOOLS].join(",");
 
 const TOOL_GROUPS: Record<string, ReadonlySet<string>> = {
@@ -328,7 +336,12 @@ export function computeChildExcludedTools(
 // Configuration schema & file loading
 // ---------------------------------------------------------------------------
 
-export type ModelPresets = Record<string, { model: string; thinking: ModelThinkingLevel }>;
+export type ModelPresetEntry = {
+	model: string;
+	thinking: ModelThinkingLevel;
+	fallback?: string | readonly string[];
+};
+export type ModelPresets = Record<string, ModelPresetEntry>;
 
 export function expandPreset<T extends { preset?: string; model?: string; provider?: string; thinking?: unknown }>(
 	config: { modelPresets?: ModelPresets },
@@ -403,9 +416,19 @@ export const configSchema = strictObject({
 	strategy: optional(presetAlias),
 	strategies: optional(Type.Record(presetAlias, strategySchema, { additionalProperties: false })),
 	modelPresets: optional(
-		Type.Record(presetAlias, strictObject({ model: exactModelId, thinking: thinkingLevel }), {
-			additionalProperties: false,
-		}),
+		Type.Record(
+			presetAlias,
+			strictObject({
+				model: exactModelId,
+				thinking: thinkingLevel,
+				fallback: optional(
+					Type.Union([nonBlankString, Type.Array(nonBlankString, { minItems: 1, maxItems: 6, uniqueItems: true })]),
+				),
+			}),
+			{
+				additionalProperties: false,
+			},
+		),
 	),
 	allowCrossProviderResume: optional(Type.Boolean()),
 	mode: optional(Type.Unsafe<HeraldMode>(StringEnum(HERALD_MODES))),

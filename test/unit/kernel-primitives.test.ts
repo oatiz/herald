@@ -22,7 +22,9 @@ import { GrantJournal } from "../../src/grant.ts";
 import { PeerJournal } from "../../src/peer.ts";
 import {
 	isCanonicalRepairPath,
+	isSafeArtifactRelPath,
 	isSafeRepoPath,
+	normalizeArtifactRelPath,
 	normalizeRevisionScopes,
 	validateSnapshotPath,
 } from "../../src/safe-path.ts";
@@ -55,6 +57,17 @@ test("safe-path enforces uniform .git and .jj exclusion across repair, scope, an
 	assert.doesNotThrow(() => validateSnapshotPath(".env.example"));
 	assert.throws(() => validateSnapshotPath(".env.production"), /secret/);
 	assert.deepEqual(normalizeRevisionScopes(["src/b/", "src/a"]), ["src/a", "src/b"]);
+	assert.equal(isSafeArtifactRelPath("docs/research/2026-v1.0/claude.md"), true);
+	assert.equal(isSafeArtifactRelPath(".github/report.md"), true);
+	assert.equal(isSafeArtifactRelPath(".env.example"), true);
+	assert.equal(isSafeArtifactRelPath(".env"), false);
+	assert.equal(isSafeArtifactRelPath(".env.local"), false);
+	assert.equal(isSafeArtifactRelPath("../escape.md"), false);
+	assert.equal(isSafeArtifactRelPath("/abs/path.md"), false);
+	assert.equal(isSafeArtifactRelPath(".git/config"), false);
+	assert.equal(isSafeArtifactRelPath(".ssh/id_ed25519"), false);
+	assert.equal(normalizeArtifactRelPath("./reports/product-a.md"), "reports/product-a.md");
+	assert.throws(() => normalizeArtifactRelPath("../outside.md"));
 });
 
 test("SqliteLedger keeps openCount === 1 across 200 reads and writes on all journals", async () => {

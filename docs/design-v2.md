@@ -110,7 +110,7 @@ export interface ModelRequest {
    - `<name>.md`：YAML frontmatter + Markdown 系统提示词完整定义。
    - `<name>.yml`：稀疏属性覆盖（仅覆盖模型、档位、工具白名单等，保留下层系统提示词更新）。
    - 内置 6 个默认角色：`coder`、`coder-fast`、`reviewer`、`verifier`、`scout`、`researcher`（外加桌面可选 `operator`）。
-   - `/herald agents import`：显式预览并导入 `.claude/agents/*.md`、`.cursor/agents/*.md` 与 `pi-subagent-manager` 角色定义。
+   - `/herald agents import`（已锁定决策 `external_agent_autoload = explicit_import`）：仅通过显式预览导入 `.claude/agents/*.md`、`.cursor/agents/*.md` 与 `pi-subagent-manager` 角色定义，禁止运行时隐式降级读取未审计外部目录。
 2. 配额熔断器（`QuotaCircuitBreaker`）：
    - `modelPresets` 支持 `fallback?: string | string[]`。
    - 当 `failureKind === "quota"` 时记录 `provider/model` 冷却截止时间；若 `metrics.toolCalls === 0` 且任务为 `fresh`，在已认证授权 provider 池内自动沿 `fallback` 链重派一次；`resume` 与 `fork` 除非显式开启 `allowCrossProviderResume: true`，严禁跨 provider 重路由。
@@ -138,8 +138,8 @@ export interface ModelRequest {
 ### 单元 1：统一快照引擎 `snap-store`、`ephemeral` 副本与 `deliver` 闭环
 
 - [ ] 依赖：基准提交 `dc57f79`。
-- [ ] 编辑与新增文件：`src/types.ts`、`src/snap-store.ts`、`src/ephemeral.ts`、`src/deliver.ts`、`src/worktree.ts`、`scripts/check-boundaries.ts` 及对应 `test/unit/snap-store.test.ts`、`test/unit/deliver.test.ts`。
-- [ ] 删除文件：`src/checkpoint.ts`、`src/joint.ts`、`src/repair.ts`、`src/revision.ts`、`src/revision-git.ts`、`src/writeback.ts`、`src/writeback-git.ts`、`src/writeback-store.ts`（迁移整合入上述 3 个新模块）。
+- [ ] 编辑与新增文件：`src/types.ts`、`src/snap-store.ts`、`src/ephemeral.ts`、`src/deliver.ts`、`src/worktree.ts`、`scripts/check-boundaries.ts` 及对应 `test/unit/snap-store.test.ts`、`test/unit/deliver.test.ts`（保持旧模块在单元 3/4 切换调用方前持续可编译，确保本单元独立全绿）。
+- [ ] 已锁定热缓存策略（`hot_worktree_cache = lazy_k2`）：结算封包生成 `SnapId` 后保留最近 2 个热检出目录供毫秒级热 `resume`，超出上限或会话关闭时自动安全卸载软链并回收，其余 `resume`/`from` 均从 `SnapId` 按需重建。
 - [ ] 构建内容：实现 `SnapManifestV1` 统一自动封包与按需物化（覆盖单仓 Git、colocated `jj`、非 colocated `jj`、多仓 + 散落文件）、2..16 路 `combine` 内存树合成、无软链 `ephemeral` 一次性副本生命周期、以及兼容 colocated `jj` 印章观测的无 `p:...` 单步事务化 `deliver`。
 - [ ] 单元测试验证：覆盖 SHA-1/SHA-256 建树一致性、colocated `jj` 未导出 `@` 变更封包与写回、2..16 路无冲突合并与冲突路径提取、`ephemeral` 正常退出与崩溃恢复清理、`deliver` 印章漂移拒绝与 `armed -> uncertain -> reconcile` 状态流转。
 - [ ] 实景验证：在带未提交改动的 colocated `jj` 临时仓库中，构造两个并发修改不同文件的快照，执行 `combine` 后对主工作区执行 `deliver`，验证主目录文件内容更新准确且 `.git/index` 哈希保持不变。
@@ -148,8 +148,7 @@ export interface ModelRequest {
 ### 单元 2：三层声明式角色目录 `agent-catalog` 与配额熔断路由器 `model-router`
 
 - [ ] 依赖：基准提交 `dc57f79`（与单元 1 共享 `src/types.ts` 基础类型）。
-- [ ] 编辑与新增文件：`src/bundled-agents/*.md`（6 核心角色 + `operator`）、`src/agent-catalog.ts`、`src/model-router.ts`、`src/config.ts`、`src/config-ui.ts`、`test/unit/agent-catalog.test.ts`、`test/unit/model-router.test.ts`。
-- [ ] 删除文件：`src/strategy.ts`。
+- [ ] 编辑与新增文件：`src/bundled-agents/*.md`（6 核心角色 + `operator`）、`src/agent-catalog.ts`、`src/model-router.ts`、`src/config.ts`、`src/config-ui.ts`、`scripts/check-boundaries.ts`、`test/unit/agent-catalog.test.ts`、`test/unit/model-router.test.ts`。
 - [ ] 构建内容：实现 `project > user > bundled` 的 `.md` 与 `.yml` 稀疏覆盖加载器、未授信项目级角色屏蔽、外部 `.claude/.cursor` 角色导入解析器、`diversity: "cross-family"` 家族推导、以及带 TTL 的 `QuotaCircuitBreaker` 与 `fallback` 链。
 - [ ] 单元测试验证：验证零配置文件下 6 个内置角色完整可用；`.yml` 仅覆盖指定字段且继承内置提示词；未授信项目忽略 `.pi/herald/agents/`；`HeraldConfigView` 区分 `inherited` 与用户显式覆盖；`quota` 冷却表在过期前后正确路由且 `resume`/`fork` 不跨 provider 泄露历史。
 - [ ] 实景验证：在空 `PI_CODING_AGENT_DIR` 下加载配置模块并解析全部内置角色与跨家族路由，耗时 < 20 ms，0 错误。
@@ -164,10 +163,11 @@ export interface ModelRequest {
 - [ ] 实景验证：利用离线 provider 并发启动 2 个 `authority: "verify"` 对抗验证子代理，在副本内各自创建临时复现文件并运行 `bash` 命令，验证退出后副本目录彻底清除、主目录 `git status` 为空、返回完整验证报告。
 - [ ] 性能门控：同批次多子代理共享 `BaseSnapshotCache` 对同一仓库仅采样 1 次，准入到 `terminal.run` 派发开销中位数保持 <= 60 ms（不劣于基线 54 ms 的噪声范围）。
 
-### 单元 4：三大 `outputSchema` 原语工具、50 KiB 动态投递与 8 命令极简 TUI（交互审阅门控）
+### 单元 4：三大 `outputSchema` 原语工具、50 KiB 动态投递、旧模块清理与 8 命令极简 TUI（交互审阅门控）
 
 - [ ] 依赖：单元 3。
 - [ ] 编辑与新增文件：`src/parent.ts`、`src/delivery.ts`、`src/command-spec.ts`、`src/projection.ts`、`src/ui.ts`、`src/work-desk.ts`、`src/compare.ts`、`src/operations.ts`、`scripts/check-boundaries.ts`、`test/unit/tools-v2.test.ts`、`test/integration/runtime.test.ts`。
+- [ ] 同波次移除已迁移完毕的旧模块与旧测试：`src/checkpoint.ts`、`src/joint.ts`、`src/repair.ts`、`src/strategy.ts`、`src/revision.ts`、`src/revision-git.ts`、`src/writeback.ts`、`src/writeback-git.ts`、`src/writeback-store.ts` 及仅测旧内部细节的测试文件。
 - [ ] 构建内容：注册 `herald`、`herald_ctl`、`herald_space` 及完整 TypeBox `outputSchema`；将 `workerReports` 升级为 50 KiB / 2,000 行动态公平预算并加入当前回合 `delivery.ts` 预留锁；确保 `solo` 模式直接暴露 `herald`；实现单一 `projectGroupView` 驱动的 `Alt+H` 统一工作台与 8 + 1 斜杠命令补全。
 - [ ] 单元测试验证：验证 1 至 5 个并发子代理输出在不同长度组合下的公平重分配与 UTF-8 边界安全、同回合零重复 `<pi-steering>` 推送、崩溃未落盘收据可安全重投、多态 `TargetRef` 消歧、以及 TUI 键盘/鼠标导航与 Cancel 默认确认框。
 - [ ] 实景验证：运行 `bun run test:integration`，在真实子 Pi 进程与临时 `herdr-core` 下测试 `codemode` 脚本结构化串联 `herald -> herald_space(combine) -> query(compare)`。

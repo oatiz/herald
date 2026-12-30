@@ -4,60 +4,35 @@
 
 adaptive
 
-Herald runs inside Pi in a terminal. The interface adapts to terminal width and the host theme. This is not a web or mobile app.
+Herald runs inside Pi in a terminal on macOS and Linux.
 
 ## Users
 
-Individual developers who delegate research, review, adversarial verification, or cross-module edits to isolated Pi workers and decide which result lands in their working directory. The maintainer is the first user. Other Pi users need no personal model configuration, custom prompts, editor integration, or extra extensions.
-
-## Product Purpose
-
-Let a developer delegate parallel work and evaluate one verified outcome. The parent conversation states what changed, what evidence covers which snapshot, what remains uncertain, and who must act next. A developer inspects and delivers results through a single workflow without reconciling scattered worker patches by hand.
+Developers who delegate parallel research, adversarial reproduction, multi-model code races, and scoped implementation slices to isolated Pi subagents while keeping full control of their working directory.
 
 ## Positioning
 
-Herald coordinates independent Pi processes in local `herdr-core` terminals and tracks their artifacts and snapshots per branch. A worker finishing, an isolated check passing, a reviewer approving a `SnapId`, and a developer approving write-back to Main are distinct events. Herald labels every claim with the exact snapshot or run it covers.
+Herald is a subagent process and workspace microkernel built on two mature peer dependencies: `herdr-core` for terminal process lifecycle and Jujutsu (`jj >= 0.46`) for working-copy snapshotting, isolated workspaces, diffs, three-way merges, and path-level rollback. Herald owns neither a custom storage engine nor a workflow methodology; higher-level workflows live in skills and planners.
 
-## Operating Context
+## Core Primitives
 
-The primary scenario is a cross-module code change with implementation, isolated tests, adversarial verification, and review. Developers keep working in Main while background runs execute. The default entry point is a conversation in Pi using 3 tools (`herald`, `herald_ctl`, and `herald_space`) and 8 + 1 `/herald` commands. The `Alt+H` terminal panel supports inspection, replies, steering, and delivery. The baseline environment needs Pi, `herdr-core`, and one configured model. Extra models, presets, and editor integrations are optional.
+Parent sessions operate through 2 orthogonal tools:
 
-## Capabilities and Constraints
+1. `herald({ tasks, background? })`
+   - `mode: "read" | "exec" | "write"` replaces multi-dimensional authority and review matrices.
+   - `isolation: "shared" | "clone"` defaults to `"shared"` for single or disjoint-scope writers and automatically upgrades to `"clone"` for overlapping concurrent writers, `seats` races, and all `"exec"` runs.
+   - Reusing a settled worker `name` starts a fresh context window by default and archives the previous worker as `name#1`; only explicit `resume` continues prior conversation history.
+   - Every response and background completion notice returns a `12 KiB` batch fair-share `RunReceipt` containing real filesystem paths (`workspaceDir`, `originDir`, `reportPath`), mechanically collected `changedFiles`, and `checksVerified`.
+2. `herald_ctl({ action, target?, ... })`
+   - Natively fans out across `target: string | string[]` for `wait`, `inspect`, `steer`, `stop`, `apply`, `revert`, `clean`, and `contract`.
 
-Herald works with zero configuration and ships zero bundled agents. Every task runs directly on orthogonal primitives (`authority`, `tier`, `diversity`, `review`, `space`, `outputs`, `checks`, and `topology`). Users and trusted projects can optionally define reusable named agents through a 2-layer catalog (`project > user`) using full `.md` files or sparse `.yml` project overlays, or copy starter templates from `examples/agents/`. Authority tool ceilings prevent any agent definition or overlay from granting shell or write tools to `read` or `artifact` workers.
+Child sessions operate through `herald_report` (with automatic on-demand verification of declared `checks` via `CausalMutationGate`), plus `herald_send` and `herald_inbox` when `peers` is enabled.
 
-Every task runs under one of 4 explicit authorities:
+## Artifact & Build Hygiene
 
-- `read` allows zero host or project writes and works in untrusted projects.
-- `artifact` disables `bash`, `write`, and `edit` in the child and stages declared `outputs` via `herald_artifact` for parent-side `lstat` atomic publication.
-- `verify` runs shell commands and reproduction tests inside an `ephemeral` disposable copy without producing a deliverable snapshot.
-- `write` edits in `shared` or an isolated checkout (`worktree`, `from`, or `gitRef`) and captures an automatic `SnapId` (`s:<24-hex>`) on settlement.
+Herald stays vendor-neutral and binds zero personal environment scripts:
 
-Every settled run writes an idempotent `runs/<runId>/report.md`. Parent tool responses distribute the 50 KiB / 2,000-line budget dynamically across concurrent runs and return typed `structuredContent` receipts for non-blocking `codemode` orchestration.
-
-For isolated changes, Herald combines 2 to 16 `SnapId` inputs (`herald_space` `combine`), runs isolated checks in ephemeral copies with mounted dependencies (`node_modules`, `.venv`), nominates candidates with `stage`, and writes to Main only after explicit TUI confirmation through `deliver`. `deliver` defaults to 3-way merge (`mode: "merge"`), supports `mode: "exact"`, handles net diffs larger than 48 KiB through an external read-only diff file and scrollable confirmation dialog focused on Cancel, and tracks writes in `deliveries-v2.sqlite` (`DeliverOpId` `op:<24-hex>`).
-
-Herald supports `race` and `panel` topologies (2 to 6 seats), cross-family model routing, persistent cross-process quota cooldowns (`quota-cooldowns.json`), bounded autonomous grants (`grant`), detached background coordinators (`detach`), and work-group peer messaging with `SnapId` attachments (`peers`).
-
-Workspace isolation and `verify` checkouts are not OS sandboxes. Shell commands run with the current user's OS permissions and can affect state outside the checkout. An isolated check never certifies Main. Main write-back is blocked in non-interactive, print, RPC, detached, and planning modes. Approval authorizes one write to Main and never authorizes a commit, push, pull request, or deployment. If a multi-file delivery stops partway through, Herald marks the operation `uncertain` and waits for explicit `reconcile` instead of retrying automatically.
-
-## Evidence on Hand
-
-- `docs/delegation.md` documents the tool contracts, authority boundaries, and delivery rules.
-- `test/unit/snap-store.test.ts` verifies delta-pinned `SnapManifestV1` capture, `K=2` `HotWorktreeCache` eviction, cold reconstruction, multi-repo and `jj` handling, and 2 to 16 input `combine`.
-- `test/unit/deliver.test.ts` verifies 3-way `merge` and `exact` delivery, >48 KiB large-diff handling, `deliveries-v2.sqlite` crash recovery, and `reconcile`.
-- `test/unit/space-service.test.ts` verifies `diff`, `combine`, `check`, `check_main`, `stage`, `deliver`, `status`, `export`, and `discard`.
-- `test/unit/agent-catalog.test.ts` verifies 2-layer `project > user` loading, `.yml` overlays, untrusted project gating, authority tool ceilings, and external agent import.
-- `test/unit/model-router.test.ts` verifies `tier`, `diversity: "cross-family"`, `classifyModelFamily`, `modelPresets` fallback chains, `QuotaCircuitBreaker`, and cross-provider `resume`/`fork` protection.
-- `test/unit/admission-v2.test.ts` verifies 4-mode authority admission, `race`/`panel` topology expansion, `herald:contract-v1`, and `pi-orchestrator` planning restrictions.
-- `test/unit/artifacts-v2.test.ts` verifies `herald_artifact` (`overwrite`, `append`, `copy`), `staged-outputs` symlink rejection, concurrent sibling publication, collision isolation, and `report.md` generation.
-- `test/unit/tools-v2.test.ts` verifies `herald`, `herald_ctl`, `herald_space` `structuredContent` outputs, 50 KiB dynamic fair-share reports, and `solo` mode visibility.
-- `test/integration/runtime.test.ts` runs real Pi processes and a temporary `herdr-core` server with an offline provider, including non-blocking `codemode` orchestration.
-- `scripts/verify-v2-gates.ts` enforces typecheck, 46-module DAG boundaries, lint, formatting, package manifest, and nested delegation exclusions.
-
-## Product Principles
-
-- Work out of the box with zero personal configuration. Keep overrides sparse and declarative.
-- Keep the core small: 3 tools, 4 authorities, and 1 snapshot identifier (`SnapId`).
-- Separate facts collected by Herald (exit codes, `SnapId` diffs, check receipts) from claims written by a worker.
-- Ask the developer for decisions and delivery approval, not manual patch reconciliation.
+- Build and cache outputs follow standard Git ignore layers, the `CACHEDIR.TAG` cache directory specification, `jj` `snapshot.auto-track` filesets, and a configurable `snapshot.max-new-file-size` guard.
+- Ignored read-only dependency trees (`node_modules`, `.venv`, including nested monorepo packages) are discovered via `git ls-files --others --ignored --exclude-standard --directory` and symlinked into `clone` sandboxes; cleanup always `lstat`-unlinks symlinks before removing sandbox directories.
+- Ignored local configuration files (`.worktreeinclude` and `.env*`) are copied by value and excluded from `auto-track`.
+- Mutable build directories (`target/`, `dist/`, `__pycache__/`) stay isolated per sandbox and are destroyed automatically when `"exec"` runs settle, `"write"` clones are applied, `clean` is invoked, or the `72h` TTL expires.

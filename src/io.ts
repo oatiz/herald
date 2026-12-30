@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { lstat, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 
@@ -236,15 +237,37 @@ export class CoalescedWriter {
 	}
 }
 
-/** Only ESRCH proves absence. PID reuse, permission errors and malformed records fail closed. */
-export function confirmedProcessExit(pid: number): boolean {
+export function readLinuxProcStat(pid: number): { state: string; startTicks: string } | undefined {
+	if (process.platform !== "linux") return undefined;
+	try {
+		const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const closeParen = raw.lastIndexOf(")");
+		if (closeParen < 0) return undefined;
+		const fields = raw
+			.slice(closeParen + 2)
+			.trim()
+			.split(/\s+/);
+		const state = fields[0];
+		const startTicks = fields[19];
+		return state && startTicks ? { state, startTicks } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function confirmedProcessExit(pid: number, expectedLinuxStartTicks?: string): boolean {
 	if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) return false;
 	try {
 		process.kill(pid, 0);
-		return false;
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ESRCH";
 	}
+	const proc = readLinuxProcStat(pid);
+	if (proc) {
+		if (proc.state === "Z" || proc.state === "X") return true;
+		if (expectedLinuxStartTicks && proc.startTicks !== expectedLinuxStartTicks) return true;
+	}
+	return false;
 }
 
 /** Diagnostics must not interrupt a transaction, change its result or skip lock cleanup. */

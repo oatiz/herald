@@ -1,15 +1,14 @@
 {
-  "mode": "auto",
-  "maxConcurrent": 4,
+  "maxConcurrent": 5,
   "worktree": {
-    "backend": "auto",
-    "symlinkDirs": ["node_modules", ".venv"]
+    "symlinkDirs": ["node_modules", ".venv"],
+    "ttlHours": 72
   },
   "modelPresets": {
     "primary": {
       "model": "provider/flagship-model",
       "thinking": "high",
-      "fallback": "primary-backup"
+      "fallback": ["primary-backup"]
     },
     "primary-backup": {
       "model": "backup-provider/flagship-model",
@@ -17,11 +16,6 @@
     },
     "quick": {
       "model": "provider/fast-model",
-      "thinking": "low",
-      "fallback": ["quick-backup"]
-    },
-    "quick-backup": {
-      "model": "backup-provider/fast-model",
       "thinking": "low"
     }
   }

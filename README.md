@@ -1,140 +1,47 @@
-# herald
+# Herald
 
-Multi-agent orchestration for [Pi](https://pi.dev) built on [herdr-core](https://github.com/herdrdev/herdr-core).
+Herald is a lightweight subagent process and workspace microkernel for [Pi](https://github.com/earendil-works/pi-coding-agent), built directly on `herdr-core` terminals and [Jujutsu (`jj`)](https://jj-vcs.dev) workspaces.
 
-Herald runs independent Pi processes in local Core terminals. It works with zero configuration through 3 core tools (`herald`, `herald_ctl`, and `herald_space`), 4 orthogonal task authorities, tier/cross-family model routing, and automatic `SnapId` snapshots for isolated code edits. Each worker has its own provider runtime. Workspace isolation is not an OS sandbox.
+## Why Herald
+
+Delegating parallel work inside a coding agent requires five runtime guarantees that raw background shell scripts cannot enforce:
+
+1. Context firewall: child workers consume large exploration and edit traces in isolated Pi processes and hand back concise `12 KiB` fair-share `RunReceipt` summaries.
+2. Process capability ceiling: `mode: "read"` physically disables `bash`, `edit`, and `write` inside the child runtime; `mode: "write"` enforces hard relative `scope` write boundaries across direct tools, `codemode`, and default `apply`; nested delegation is disabled everywhere.
+3. Real filesystem paths (`workspaceDir`): zero opaque snapshot handles. Every isolated run exposes a real directory path that the parent agent can inspect directly with `read`, `ffgrep`, `fffind`, or `bash`.
+4. Zero-wheel-reinvention workspace transactions via `jj`: dirty edits and untracked files are snapshotted automatically, `clone` sandboxes pin frozen sibling `baseCommitId` snapshots (`jj duplicate`) so concurrent edits never mark workers stale, `apply` extracts the worker's net tree for zero-touch conflict preflight before three-way `jj rebase` + `jj squash` (preserving multi-commit runs and renames while keeping plain non-VCS directories zero-touch), `revert` selectively restores touched paths (`jj restore --from`), and `clean` unlinks symlinks before forgetting workspaces.
+5. Zero-scan causal check gate (`CausalMutationGate`): tracks `mutationSeq` across write and shell tool calls, normalizes `cd <dir> &&` and environment variable prefixes across direct `bash` and `codemode`, and runs pending `checks` once on demand inside `herald_report`.
 
 ## Requirements
 
-- [herdr-core](https://github.com/herdrdev/herdr-core) with `hc` on `PATH` (tested with 0.1.22, generation 1, Unix)
-- Pi `1.10.0`
-- Node.js `>=22.19.0` for the Node distribution of Pi. Local development and tests use Bun.
+- Pi (`@earendil-works/pi-coding-agent` `1.10.0`)
+- `herdr-core` (`hc` CLI and terminal daemon)
+- Jujutsu (`jj >= 0.46`) and Git (`git >= 2.30`)
 
-## Install
+## Parent & Child Tool Surface
 
-Install from a Git URL with `pi install <git-url>`, or run these commands from a local checkout:
+Parent sessions receive 2 tools:
 
-```sh
-cd herald
-bun install --frozen-lockfile
-pi install "$PWD"
-```
+- `herald({ tasks, background? })`
+  - `mode`: `"read"` (default), `"exec"` (disposable `clone` with `bash`, auto-cleaned on exit), or `"write"` (`"shared"` or `"clone"`).
+  - `cwd`, `scope`, `isolation`, `seats` (multi-model races or review panels), `checks`, `peers` (`true` or peer names), `after`, `resume`, `preset`, `model`, `thinking`, `diversity`, `preamble`.
+- `herald_ctl({ action, target?, ... })` (lazy-activated automatically once the branch has workers; all target actions fan out across `string | string[]`)
+  - `wait` (`until?: "all" | "any"`), `inspect` (`includeDiff?`, `transcript?`, `paths?`), `steer`, `stop`, `apply` (`into?`, `paths?`, `allowConflicts?`), `revert`, `clean`, `contract`.
 
-You can also add the absolute path of this checkout to the `packages` array in Pi settings. Reload Pi after installation. Configure a working model in Pi and start Core with `hc server start` if it is not running.
-
-## Quick start
-
-Herald works without a configuration file or any bundled agent prompts. Dispatch workers directly with orthogonal primitives (`authority`, `tier`, `diversity`, `review`, `space`, `outputs`, `checks`, and `topology`):
-
-```js
-herald({
-	tasks: [
-		{
-			name: "docs",
-			authority: "read",
-			tier: "fast",
-			task: "Read README.md and list the installation commands.",
-		},
-	],
-});
-```
-
-Press `Alt+H` or run `/herald` in Pi to open the inbox and group desk. No `config.json` is needed.
-
-## Three core tools
-
-Herald exposes 3 tools to the parent Pi session. Every tool declares a TypeBox `outputSchema` and returns a typed `{ ok, ... }` object in `structuredContent` alongside human-readable text in `content`.
-
-- `herald`: Dispatch foreground or background workers, `race` competitions, and `panel` reviews.
-- `herald_ctl`: Wait for workers (`wait`), query status, results, transcripts, groups, peers, or comparisons (`query`), send guidance (`steer`), answer or reject prompts (`reply`, `deny`), stop runs (`stop`), mount branch contracts (`contract`), and release finished terminals (`cleanup`).
-- `herald_space`: Inspect diffs (`diff`), merge 2 to 16 snapshots with optional isolated checks (`combine`), run isolated or Main checks (`check`, `check_main`), nominate a candidate (`stage`), confirm write-back to Main (`deliver`), inspect or recover interrupted deliveries (`status`, `reconcile`), export trees (`export`), and delete snapshots (`discard`).
-
-Use `codemode` for fast non-blocking calls such as `background: true` dispatch, reading `structuredContent` and `reportPath`, and `herald_space` queries. Call `herald` in foreground mode or `herald_ctl({ action: "wait", target })` directly at the top level instead of blocking inside `codemode`, because Pi allows at most 2 concurrent `codemode` workers.
-
-## Four authority modes
-
-Set `authority` explicitly or inherit it from a catalog agent:
-
-- `read`: Zero writes to the project or host. Runs without `bash`, `write`, or `edit`. Allowed in untrusted projects.
-- `artifact`: Trusted projects only. Disables `bash`, `write`, and `edit` in the child and publishes declared `outputs` atomically through `herald_artifact`.
-- `verify`: Trusted projects only. Runs `bash` and tests inside a disposable `ephemeral` checkout without creating a deliverable snapshot.
-- `write`: Trusted projects only. Edits in `shared` or an isolated `worktree`, `from`, or `gitRef` checkout. Isolated runs capture an automatic `SnapId` (`s:<24-hex>`) on settlement.
-
-## Common workflows
-
-### Run a code race or adversarial verify panel
-
-Compare 2 to 6 competing implementations in isolated worktrees:
-
-```text
-/herald race --check "bun test" primary,quick Fix the pagination boundary
-```
-
-Run a cross-family adversarial verification panel in disposable checkouts without touching Main:
-
-```text
-/herald race --verify primary,secondary Reproduce the pagination failure on main
-```
-
-Compare candidates blind before inspecting models with `/herald admin compare <agent> --blind --diff`.
-
-### Stage and deliver changes to Main
-
-Give parallel isolated writers the same `group` (or `workId`) and explicit `checks`. When they settle, combine their `SnapId` snapshots and run isolated checks:
-
-```text
-/herald stage <group>
-```
-
-Review the net diff and confirm one write-back to Main in a trusted TUI session:
-
-```text
-/herald deliver <target>
-```
-
-`deliver` defaults to 3-way merge (`mode: "merge"`) so clean edits on unrelated files still land. Pass `--exact` when Main must match the snapshot base tree byte for byte. If a delivery is interrupted, inspect it with `herald_space({ action: "status" })` or `/herald admin recover` before taking another action.
-
-## Optional custom agents and config
-
-Herald ships zero bundled agents so the core stays free of opinionated prompts and third-party tool assumptions. If you want reusable named agents, copy starter templates from [examples/agents/](examples/agents/README.md) or create Markdown definitions (with optional project `.yml` overlays):
-
-- Project layer (trusted projects only): `.pi/herald/agents/<name>.{yml,md}`
-- User layer: `~/.pi/agent/herald/agents/<name>.md`
-
-Keep `~/.pi/agent/herald/config.json` slim for global `mode`, `maxConcurrent`, `worktree` settings, and `modelPresets` with `fallback` chains. See [profiles.example.json](profiles.example.json) for a starting template.
-
-If you have a Herald v1 `config.json`, preview a migration to v2 without modifying disk:
-
-```sh
-bun scripts/migrate-config-v2.ts --dry-run
-```
-
-Pass `--apply` when you are ready to write the slimmed `config.json` and generated agent files.
+Child sessions receive `herald_report({ outcome: "done" | "partial" | "blocked", summary, blocker? })`, plus `herald_send` and `herald_inbox` when `peers` is enabled.
 
 ## Documentation
 
-- [Configuration](docs/configuration.md): zero-config primitives, optional 2-layer `project > user` agents, `modelPresets`, `worktree` defaults, and delegation modes
-- [Delegation](docs/delegation.md): `herald`, `herald_ctl`, `herald_space`, 4 authorities, `herald_artifact`, `race` and `panel`, `codemode`, `stage`, `deliver`, `grant`, `detach`, and `peers`
-- [Commands](docs/commands.md): the 8 + 1 `/herald` commands, `Alt+H` TUI controls, and terminal ownership
-- [Models](docs/models.md): `tier`, `diversity`, `classifyModelFamily`, `modelPresets` fallbacks, and `QuotaCircuitBreaker`
-- [Architecture](docs/architecture.md): 3-layer microkernel, 46-module DAG, `SnapManifestV1`, `HotWorktreeCache`, `staged-outputs`, and `deliveries-v2.sqlite`
+- [Architecture](docs/architecture.md)
+- [Delegation & Primitives](docs/delegation.md)
+- [Commands & Monitor](docs/commands.md)
+- [Configuration](docs/configuration.md)
+- [Models & Routing](docs/models.md)
 
-## Development
+## Verification
 
 ```sh
-bun install --frozen-lockfile
-bun run check
-bun run check:boundaries
-bun run lint
-bun run format:check
+bun scripts/verify-v2-gates.ts
 bun run test:unit
 bun run test:integration
-bun run check:package
-bun scripts/verify-v2-gates.ts
 ```
-
-The integration tests run real Pi processes and a temporary Core server with an offline fixture provider. They do not need a personal Pi setup or provider key. See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites.
-
-## License
-
-[MIT](LICENSE).

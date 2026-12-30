@@ -1,83 +1,19 @@
 # Configuration
 
-Herald requires zero configuration to start and ships zero bundled agents. Without a `config.json` file or any agent files, tasks run directly with orthogonal primitives (`authority`, `tier`, `diversity`, `review`, `space`, `outputs`, `checks`, and `topology`), `mode: "auto"`, `maxConcurrent: 3`, and auto-symlinked gitignored `node_modules` and `.venv` directories in isolated checkouts.
-
-## Optional two-layer agent catalog
-
-When you want reusable named agents, `src/agent-catalog.ts` resolves optional agent files with strict precedence from highest to lowest:
-
-1. Project layer: `<projectRoot>/.pi/herald/agents/` (loaded only when the project is trusted; symlinks must stay inside `<projectRoot>`).
-2. User layer: `~/.pi/agent/herald/agents/` (plus legacy `profiles` in `config.json` for transitional compatibility).
-
-Starter templates using Pi core tools only are included in `examples/agents/` (never auto-loaded). Copy any template into `~/.pi/agent/herald/agents/` or `.pi/herald/agents/` and run `/herald agents reload` to load it live without restarting Pi.
-
-### Full `.md` definitions vs sparse `.yml` overlays
-
-Each agent file uses its filename stem as the agent name (matching `^[a-z][a-z0-9_-]{0,63}$`). Do not place both `<name>.md` and `<name>.yml` in the same directory.
-
-Use a `.md` file with YAML frontmatter and a Markdown prompt body to define an agent:
-
-```markdown
----
-name: docs-writer
-description: Draft and verify technical documentation.
-authority: artifact
-tier: balanced
-allowResume: true
-tools: { allow: [group:read, codemode] }
----
-
-Write concise documentation verified against source files.
-Publish output files through herald_artifact only.
-```
-
-Use a `.yml` (or `.yaml`) file in the project layer to override specific fields on an existing lower-layer user agent without duplicating its prompt:
-
-```yaml
-# <projectRoot>/.pi/herald/agents/coder.yml
-preset: primary
-preflightChecks:
-  - bun run check
-```
-
-Overlay rules:
-
-- A `.yml` overlay cannot exist without a matching agent in a lower layer (`user` or `legacy-config`).
-- A `.yml` overlay cannot set `systemPrompt` or `systemPromptFile`. Use a `.md` file to replace the prompt body.
-- Set an optional field to `null` in a `.yml` overlay to clear it (for example, `preset: null` or `exclusiveGroup: null`).
-- Setting `preset` clears inherited `model` and `thinking`; setting `model` or `thinking` clears inherited `preset`.
-
-Supported agent fields: `name`, `description`, `authority` (`read`, `artifact`, `verify`, `write`), `tier` (`deep`, `balanced`, `fast`), `diversity` (`inherit`, `cross-family`), `preset`, `model`, `thinking`, `allowResume`, `skills`, `codemodeOnly` (`true`, `false`, or `"lookup"`), `exclusiveGroup`, `preflightChecks` (1 to 8 commands), and `tools: { allow: [...] }`.
-
-### Authority tool ceilings
-
-`enforceAuthorityToolCeiling` enforces hard security limits regardless of what a user or project file declares:
-
-- Nested delegation tools (`herald`, `herald_ctl`, `herald_space`, `herald_manage`, `herald_wait`, `subagent`, `subagent_herdr`) are stripped on all authorities.
-- `read` and `artifact` strip `bash`, `powershell`, `edit`, `write`, `group:write`, wildcard tool names, mutating `mcp:*` server namespaces, and any `package:*`/`extension:*` selector that exposes forbidden write/shell tools on the host. They keep `group:read`, `codemode`, `load_skill`, read-only extension packages, and MCP read-only resource tools (`read_mcp_resource`, `list_mcp_resources`, `list_mcp_resource_templates`).
-- `read` also strips `herald_artifact`.
-
-### Importing external agents
-
-Herald never auto-loads external agent directories. Run `/herald agents import` to discover and preview Markdown agents from Claude (`.claude/agents`) and Cursor (`.cursor/agents`). Discovery skips untrusted project directories and ignores all symbolic links.
-
-## Global `config.json`
-
-Optional global settings live at `~/.pi/agent/herald/config.json` (or `<PI_CODING_AGENT_DIR>/herald/config.json`). Copy [profiles.example.json](../profiles.example.json) as a slim starting file if you want custom modes, worktree defaults, or `modelPresets`:
+Herald starts with zero personal configuration. Optional settings live at `~/.pi/agent/herald/config.json` (or `<PI_CODING_AGENT_DIR>/herald/config.json`). See [profiles.example.json](../profiles.example.json).
 
 ```json
 {
-  "mode": "auto",
-  "maxConcurrent": 4,
+  "maxConcurrent": 5,
   "worktree": {
-    "backend": "auto",
-    "symlinkDirs": ["node_modules", ".venv"]
+    "symlinkDirs": ["node_modules", ".venv"],
+    "ttlHours": 72
   },
   "modelPresets": {
     "primary": {
       "model": "provider/flagship-model",
       "thinking": "high",
-      "fallback": "primary-backup"
+      "fallback": ["primary-backup"]
     },
     "primary-backup": {
       "model": "backup-provider/flagship-model",
@@ -87,68 +23,20 @@ Optional global settings live at `~/.pi/agent/herald/config.json` (or `<PI_CODIN
 }
 ```
 
-Supported top-level keys:
+## Supported Settings
 
-- `mode`: Default delegation mode (`solo`, `auto`, or `lead`). Defaults to `auto`.
-- `maxConcurrent`: Shared concurrency cap across foreground and background runs (1 to 16, default `3`).
-- `allowCrossProviderResume`: Set to `true` to allow `resume` or `fork` to fall back across providers or use virtual models. Defaults to `false`.
-- `sharedPromptFile`: Relative path to shared instructions injected into parent and child system prompts. Resolved relative to the real config file path (preserving symlinked dotfiles setups).
-- `leadPromptFile`: Relative path to instructions injected into the parent only when `mode` is `lead`.
-- `modelPresets`: Named model and thinking pairs with optional `fallback` chains (a single preset alias or `provider/model` string, or an array of 1 to 6 unique entries). See [Models](models.md).
-- `worktree`: Checkout settings for isolated `write` and `verify` runs.
+- `maxConcurrent`: maximum concurrent active workers across foreground and background batches (`1` to `16`, default `5`).
+- `allowCrossProviderResume`: allow `resume` to switch model providers (default `false`).
+- `sharedPromptFile`: optional relative path to child worker shared Markdown instructions.
+- `modelPresets`: named `{ model, thinking?, fallback? }` presets.
+- `worktree`:
+  - `symlinkDirs`: ignored dependency directory basenames or repo-relative paths symlinked into `clone` sandboxes (defaults to `["node_modules", ".venv"]`, automatically discovered across monorepo subpackages).
+  - `copyFiles`: ignored local configuration files copied by value into `clone` sandboxes (defaults to `.env*`, `.dev.vars`, `mise.local.toml`, plus any patterns in `.worktreeinclude`).
+  - `setup` / `setupTimeoutSec`: optional setup command executed after creating a `clone` sandbox.
+  - `maxAutoRepos`: maximum child repositories mounted automatically inside an umbrella directory (default `16`).
+  - `maxNewFileMiB`: maximum untracked new file size snapshotted by `jj` (default `16` MiB).
+  - `ttlHours`: automatic garbage-collection TTL for unapplied inactive clone sandboxes (default `72` hours).
 
-Deprecated v1 keys (`profiles`, `strategy`, and `strategies`) remain syntactically tolerated during transition, but v2 replaces `strategies` with skills and `race`/`panel` topologies and moves agent definitions to `agents/*.{yml,md}`.
+## Trusted Roots
 
-## Delegation modes
-
-Set the global default in `config.json`, or switch per branch with `/herald config mode <solo|auto|lead|reset>`:
-
-- `solo`: Instructs the parent to work alone unless you ask for delegation. Unlike v1, `solo` keeps `herald` directly visible so explicit delegation works immediately, while hiding `herald_ctl` and `herald_space` until the active branch has runs.
-- `auto`: Work directly by default and delegate parallel work, context isolation, or independent review.
-- `lead`: Keep architecture, integration, and final checks in Main; delegate parallel slices, context-heavy investigations, and independent reviews.
-
-Optional integration: when the `pi-orchestrator` extension emits planning mode over Pi's event bus (`orchestrator:state:changed`), Herald admits only fresh `authority: "read"` tasks until planning mode ends. Herald does not require `pi-orchestrator`.
-
-## Worktree settings
-
-Configure `worktree` in `config.json` to tune isolated checkouts (`space: "worktree"`, `from`, `gitRef`, and `verify` ephemeral copies):
-
-- `backend`: `"auto"` (default), `"jj"` (requires `jj >= 0.46`), or `"git"` (requires `git >= 2.42`).
-- `autoInitJj`: Boolean controlling automatic colocated `jj` initialization when `backend` is `"jj"`.
-- `copyFiles`: Relative file paths copied into each checkout. Defaults to `.env`, `.env.local`, `.env.development.local`, `.env.test.local`, `mise.local.toml`, and `.dev.vars` (up to 16 MiB per file in `worktree.ts`).
-- `symlinkDirs`: Relative gitignored directory paths symlinked into each checkout so test runners work without reinstalling packages. By default Herald auto-symlinks gitignored `node_modules` and `.venv`. Cleanup unlinks symlinks before removing a checkout directory.
-- `setup`: Optional shell command run after checkout creation.
-- `setupTimeoutSec`: Timeout in seconds for `setup` (1 to 3600, default `120`).
-- `maxAutoRepos`: Maximum member repositories discovered inside a plain-folder multi-repo umbrella (1 to 64, default `8`).
-
-All paths in `copyFiles` and `symlinkDirs` must be relative and cannot contain `..`.
-
-## Branch worker contracts
-
-Mount a shared worker contract file (such as a project or skill `worker.md`) once per branch instead of pasting it into every task brief:
-
-```text
-/herald config contract /path/to/worker.md
-/herald config contract show
-/herald config contract clear
-```
-
-You can also manage branch contracts from tool calls with `herald_ctl({ action: "contract", contractFile })`. Herald freezes the contract into `runs/<runId>/contract.md` on fresh admission, checks `contractHash` on `resume`, and strips it on `fork`.
-
-## Migrating a v1 `config.json`
-
-Use `scripts/migrate-config-v2.ts` to convert a v1 `config.json` to the slim v2 layout. The script defaults to `~/.pi/agent/herald/config.json` and runs in `--dry-run` mode without modifying disk:
-
-```sh
-bun scripts/migrate-config-v2.ts --dry-run
-bun scripts/migrate-config-v2.ts --config /path/to/config.json --dry-run
-bun scripts/migrate-config-v2.ts --apply
-```
-
-What the migration script does:
-
-1. Removes deprecated `strategy`, `strategies`, and `profiles` blocks from `config.json` while keeping `modelPresets` intact.
-2. Converts each v1 profile into a standalone `agents/<name>.md` file (preserving prompts and enforcing authority tool ceilings).
-3. Writes files atomically on `--apply` while preserving symlinks on `config.json`.
-
-If no `config.json` exists, the script prints a message noting that zero configuration is required in v2 and exits `0`.
+Writable (`mode: "write"`) and executable (`mode: "exec"`) tasks accept directories inside the active trusted project, directories marked `true` in `~/.pi/agent/trust.json`, and system temporary directories (`os.tmpdir()`).

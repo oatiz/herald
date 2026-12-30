@@ -1,29 +1,20 @@
 import { stripVTControlCharacters } from "node:util";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { type Static, Type } from "typebox";
-import { Value } from "typebox/value";
-
-// ---------------------------------------------------------------------------
-// Core domain types & constants
-// ---------------------------------------------------------------------------
 
 export const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+export const AGENT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._#-]{0,62}$/;
 export const NOTIFICATION = "herald:completion";
+export const HERALD_BATCH_ENTRY = "herald:batch";
+export const HERALD_CONTRACT_ENTRY = "herald:contract-v1";
 
-export interface NotificationCardItem {
-	id: string;
-	name: string;
-	profile?: string;
-	status: RunStatus;
-	outcome?: TaskOutcome;
-	statusLabel: string;
-	reviewVerdict?: Review["verdict"];
-	hasAttention?: boolean;
-	duration?: string;
-	worktreeSummary?: string;
-	headline: string;
-	summary?: string;
-}
+export const TASK_MODES = ["read", "exec", "write"] as const;
+export type TaskMode = (typeof TASK_MODES)[number];
+
+export const ISOLATION_MODES = ["shared", "clone"] as const;
+export type IsolationMode = (typeof ISOLATION_MODES)[number];
+
+export const DIVERSITY_POLICIES = ["inherit", "cross-family"] as const;
+export type DiversityPolicy = (typeof DIVERSITY_POLICIES)[number];
 
 export const RUN_STATUSES = [
 	"queued",
@@ -35,87 +26,67 @@ export const RUN_STATUSES = [
 	"failed",
 	"stopped",
 ] as const;
-
+export type RunStatus = (typeof RUN_STATUSES)[number];
 export const RUN_STATUS_SET = new Set<string>(RUN_STATUSES);
 
-export type RunStatus = (typeof RUN_STATUSES)[number];
-export type TaskOutcome = "done" | "partial" | "blocked" | "unknown";
+export const TASK_OUTCOMES = ["done", "partial", "blocked", "unknown"] as const;
+export type TaskOutcome = (typeof TASK_OUTCOMES)[number];
 
-export const TASK_PURPOSES = ["execute", "review"] as const;
-export type TaskPurpose = (typeof TASK_PURPOSES)[number];
+export const HERALD_CTL_ACTIONS = ["wait", "inspect", "steer", "stop", "apply", "revert", "clean", "contract"] as const;
+export type HeraldCtlAction = (typeof HERALD_CTL_ACTIONS)[number];
 
-export const WORKSPACE_MODES = ["inherit", "worktree"] as const;
-export type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
-
-export const WORKTREE_BACKENDS = ["auto", "jj", "git"] as const;
-export type WorktreeBackend = (typeof WORKTREE_BACKENDS)[number];
-
-export interface WorktreeConfig {
-	backend?: WorktreeBackend;
-	autoInitJj?: boolean;
-	copyFiles?: string[];
-	symlinkDirs?: string[];
-	setup?: string;
-	setupTimeoutSec?: number;
-	maxAutoRepos?: number;
+export interface SeatSpec {
+	preset?: string;
+	name?: string;
 }
 
-export interface CheckResult {
-	command: string;
-	exitCode?: number;
-	revision?: string;
+export interface HeraldTaskInput {
+	task: string;
+	name?: string;
+	mode?: TaskMode;
+	cwd?: string;
+	scope?: string[];
+	isolation?: IsolationMode;
+	seats?: SeatSpec[];
+	checks?: string[];
+	peers?: boolean | string[];
+	after?: string[];
+	resume?: string;
+	preset?: string;
+	model?: string;
+	thinking?: ModelThinkingLevel | "inherit";
+	diversity?: DiversityPolicy;
+	preamble?: string;
 }
 
-export interface PostEditCheck {
-	results?: CheckResult[];
-	revision?: string;
-	edited: boolean;
-	verified: boolean;
-	command?: string;
-	exitCode?: number;
+export interface HeraldInput {
+	tasks: HeraldTaskInput[];
+	background?: boolean;
 }
 
-export function checkStatus(check?: PostEditCheck): "passed" | "failed" | "unverified" {
-	if (!check?.results?.length) return "unverified";
-	if (check.results.some((item) => item.exitCode !== undefined && item.exitCode !== 0)) return "failed";
-	return check.revision && check.results.every((item) => item.exitCode === 0 && item.revision === check.revision)
-		? "passed"
-		: "unverified";
+export interface HeraldCtlInput {
+	action: HeraldCtlAction;
+	target?: string | string[];
+	until?: "all" | "any";
+	includeDiff?: boolean;
+	transcript?: boolean;
+	message?: string;
+	into?: string;
+	paths?: string[];
+	allowConflicts?: boolean;
+	contractFile?: string | null;
 }
 
-export function checkSummary(check: PostEditCheck): string {
-	const results = check.results?.map(({ command, exitCode, revision }) => {
-		const code = exitCode === undefined ? "not confirmed" : `exit ${exitCode}`;
-		const version = revision && revision === check.revision ? "" : ", revision unconfirmed";
-		return `${sanitizeInline(command)} (${code}${version})`;
-	});
-	return [checkStatus(check), ...(results ?? ["no declared checks recorded"])].join(" · ");
+export interface HeraldReportInput {
+	outcome: "done" | "partial" | "blocked";
+	summary: string;
+	blocker?: string;
 }
 
-export interface WorkspaceFileChange {
+export interface ChangedFileRecord {
 	path: string;
-	status: "added" | "modified" | "deleted" | "renamed";
-	additions: number;
-	deletions: number;
+	status: "added" | "modified" | "deleted";
 }
-
-export type WorkspaceLifecycleState = "creating" | "active" | "ready" | "empty" | "applied" | "discarded";
-
-export interface WorkspaceReport {
-	kind: "single-repo" | "multi-repo";
-	backend: "jj" | "git" | "mixed";
-	state: WorkspaceLifecycleState;
-	path: string;
-	changedFiles: WorkspaceFileChange[];
-	additions: number;
-	deletions: number;
-	patchPath?: string;
-	autoInitializedJj?: string[];
-}
-
-export type ChildFailureKind = "runtime" | "quota";
-export type FailureKind = "rejected" | "launch" | ChildFailureKind | "exit-unconfirmed" | "recovery";
-export type HeraldConfigSource = "argument" | "branch" | "profile" | "parent" | "baseline" | "preset";
 
 export interface ModelChoice {
 	provider: string;
@@ -123,19 +94,11 @@ export interface ModelChoice {
 	thinking: ModelThinkingLevel;
 }
 
-export interface ModelTrace {
-	selected?: ModelChoice;
-	observed?: ModelChoice;
-}
-
-export interface ModelPlan extends ModelChoice {
-	sources: Record<"provider" | "model" | "thinking", HeraldConfigSource>;
-}
-
-export interface HeraldLaunchConfig extends ModelPlan {
-	configPath: string;
-	allowedTools?: string[];
-	systemPromptFile?: string;
+export interface RoutedModelChoice extends ModelChoice {
+	family: string;
+	presetUsed?: string;
+	fallbackUsed: boolean;
+	diversityDegraded: boolean;
 }
 
 export interface TaskUsage {
@@ -149,7 +112,6 @@ export interface TaskUsage {
 
 export interface SessionMetrics {
 	compactions: number;
-	sessionCompactions?: number;
 	turns: number;
 	toolCalls: number;
 	contextTokens?: number;
@@ -165,65 +127,43 @@ export interface TaskActivityStep {
 	durationMs?: number;
 }
 
-export interface Attention {
-	kind: "decision" | "missing-context" | "permission" | "environment" | "scope-conflict";
-	question: string;
-	options?: string[];
-	evidence?: string[];
-	canContinue: boolean;
-}
-
-export interface ReviewFinding {
-	blocking: boolean;
-	description: string;
-	evidence?: string;
-}
-
-export interface Review {
-	verdict: "pass" | "changes-requested" | "inconclusive";
-	reviewedRevision?: string;
-	findings?: ReviewFinding[];
-	missingEvidence?: string;
-}
-
-export interface Handback {
-	review?: Review;
-	attention?: Attention;
-	truncated?: boolean;
-	outcome: TaskOutcome;
-	summary: string;
-	artifacts?: string[];
-	verification?: string[];
-	remaining?: string[];
-	blockers?: string[];
-}
-
-export interface TaskScope {
-	access: "read" | "write";
-	paths?: string[];
-}
-
-export interface Workspace {
-	access: "read" | "write";
-	roots: string[];
-}
-
 export interface TranscriptLine {
 	kind: "user" | "assistant" | "tool";
 	text: string;
 	state?: "running" | "ok" | "error";
 }
 
-export type Rejection =
-	{ code: "resume-disabled"; profile: string } | { code: "unknown-model"; requested: string; suggestions: string[] };
+export interface Handback {
+	outcome: TaskOutcome;
+	summary: string;
+	blockers?: string[];
+	verification?: string[];
+	truncated?: boolean;
+}
 
-export interface RunDetails extends ModelTrace {
+export interface CheckRecordItem {
+	command: string;
+	exitCode?: number;
+	verifiedAtSeq?: number;
+	outputTail?: string;
+}
+
+export interface PostEditCheckSummary {
+	edited: boolean;
+	verified: boolean;
+	mutationSeq: number;
+	results: CheckRecordItem[];
+}
+
+export interface RunDetails {
 	status: RunStatus;
 	task: string;
 	cwd: string;
 	runId: string;
 	socket: string;
 	attachCommand: string;
+	captureCommand: string;
+	killCommand: string;
 	provider: string;
 	model: string;
 	thinking: string;
@@ -233,259 +173,53 @@ export interface RunDetails extends ModelTrace {
 	terminalId?: string;
 	prompt?: { kind?: string; message: string };
 	stopReason?: string;
-	failureKind?: ChildFailureKind;
+	failureKind?: "runtime" | "quota";
 	outcome?: TaskOutcome;
 	handback?: Handback;
-	supersededReports?: number;
-	launchConfig?: HeraldLaunchConfig;
+	selected?: ModelChoice;
+	observed?: ModelChoice;
 	usage?: TaskUsage;
 	metrics?: SessionMetrics;
 	pane?: string;
+	paneKind?: "assistant" | "tool";
 	recentSteps?: TaskActivityStep[];
 	output?: string;
 	sessionFile?: string;
 	startedAt?: number;
 	finishedAt?: number;
-	worktree?: WorkspaceReport;
-	postEditCheck?: PostEditCheck;
-	reviewRevision?: string;
-	reviewHead?: string;
-	snapId?: SnapId;
 	reportPath?: string;
-	artifactRecords?: ArtifactRecord[];
-	fallbackUsed?: boolean;
-	diversityDegraded?: boolean;
-	reconstructedCheckout?: boolean;
+	postEditCheck?: PostEditCheckSummary;
+	changedFiles?: ChangedFileRecord[];
+	touchedFiles?: string[];
+	ranMutatingBash?: boolean;
+	warnings?: string[];
 	startedToolCalls?: number;
 }
 
-export const REVISION_REF = /^v:[0-9a-f]{24}$/;
-export const SNAP_REF = /^s:[0-9a-f]{24}$/;
-export const LEGACY_OR_SNAP_REF = /^(?:s|v):[0-9a-f]{24}$/;
-export const DELIVER_OP_REF = /^op:[0-9a-f]{24}$/;
-export const DETACH_REF = /^d:[0-9a-f]{24}$/;
-
-export type RunId = string & { readonly __brand: "RunId" };
-export type AgentId = string & { readonly __brand: "AgentId" };
-export type SnapId = `s:${string}`;
-export type DeliverOpId = `op:${string}`;
-export type GroupId = string & { readonly __brand: "GroupId" };
-export type DetachId = `d:${string}`;
-
-export function isSnapId(value: unknown): value is SnapId {
-	return typeof value === "string" && SNAP_REF.test(value);
-}
-
-export function isLegacyOrSnapRef(value: unknown): value is SnapId | `v:${string}` {
-	return typeof value === "string" && LEGACY_OR_SNAP_REF.test(value);
-}
-
-export function isDeliverOpId(value: unknown): value is DeliverOpId {
-	return typeof value === "string" && DELIVER_OP_REF.test(value);
-}
-
-export type ExplicitTargetRef =
-	SnapId | DeliverOpId | DetachId | `run:${string}` | `agent:${string}` | `group:${string}`;
-
-export type TargetRef = ExplicitTargetRef | string;
-
-export const TASK_AUTHORITIES = ["read", "artifact", "verify", "write"] as const;
-export type TaskAuthority = (typeof TASK_AUTHORITIES)[number];
-export const TASK_AUTHORITY_SET = new Set<string>(TASK_AUTHORITIES);
-
-export const CAPABILITY_TIERS = ["deep", "balanced", "fast"] as const;
-export type CapabilityTier = (typeof CAPABILITY_TIERS)[number];
-export const CAPABILITY_TIER_SET = new Set<string>(CAPABILITY_TIERS);
-
-export const DIVERSITY_POLICIES = ["inherit", "cross-family"] as const;
-export type DiversityPolicy = (typeof DIVERSITY_POLICIES)[number];
-
-export type GroupTopologyKind = "partition" | "race";
-
-export interface ArtifactRecord {
-	name: string;
-	path: string;
-	bytes: number;
-	lines?: number;
-	binary?: boolean;
-	sha256: string;
-}
-
-export interface ModelRequest {
-	preset?: string;
-	provider?: string;
-	model?: string;
-	thinking?: ModelThinkingLevel;
-	tier?: CapabilityTier;
-	diversity?: DiversityPolicy;
-}
-
-export type SpaceSource =
-	"shared" | "ephemeral" | "worktree" | { from: TargetRef } | { gitRef: string } | { snaps: readonly SnapId[] };
-
-export type HistorySpec =
-	{ kind: "fresh" } | { kind: "resume"; target: string } | { kind: "fork"; from: "parent" | string };
-
-export type ExecutionEnv =
-	| {
-			authority: "read";
-			space: "shared" | { from: TargetRef } | { snaps: readonly SnapId[] };
-			review?: { target?: TargetRef };
-	  }
-	| {
-			authority: "artifact";
-			space: "shared" | { from: TargetRef } | { snaps: readonly SnapId[] };
-			outputs: readonly string[];
-	  }
-	| {
-			authority: "verify";
-			space: "ephemeral" | { from: TargetRef } | { gitRef: string };
-			outputs?: readonly string[];
-	  }
-	| {
-			authority: "write";
-			space: "shared" | "worktree" | { from: TargetRef } | { gitRef: string };
-			checks?: readonly string[];
-			outputs?: readonly string[];
-	  };
-
-export interface TargetStamp {
-	vcs: "git" | "colocated-jj" | "jj" | "loose";
-	head?: string;
-	branch?: string;
-	gitCommonDir?: string;
-	gitDir?: string;
-	indexHash?: string;
-	sourceDigest: string;
-	jjChangeId?: string;
-	jjCommitId?: string;
-	jjOpId?: string;
-}
-
-export interface SnapMemberRecord {
-	relRoot: string;
-	vcs: "git" | "colocated-jj" | "jj" | "loose";
-	hashAlgo: "sha1" | "sha256";
-	baseTreeOid: string;
-	resultTreeOid: string;
-	baseCommitOid?: string;
-	resultCommitOid?: string;
-	pinnedBaseRef?: string;
-	pinnedResultRef?: string;
-	deltaPackFile?: string;
-	changedFiles: WorkspaceFileChange[];
-	additions: number;
-	deletions: number;
-	originStamp: TargetStamp;
-}
-
-export interface SnapManifestV1 {
-	version: 1;
-	snapId: SnapId;
-	parentSessionId: string;
-	originRoot: string;
-	group?: string;
-	createdAt: number;
-	empty: boolean;
-	provenance:
-		| { kind: "run"; runId: string; agentId: string; parentSnapId?: SnapId; baseGitRef?: string }
-		| { kind: "combined"; inputs: SnapId[]; runIds: string[] };
-	members: SnapMemberRecord[];
-}
-
-export interface RunReceiptV2 {
+export interface BatchEntry {
 	runId: string;
+	batchId: string;
 	agentId: string;
 	name: string;
-	agent?: string;
-	authority: TaskAuthority;
+	task: string;
+	mode: TaskMode;
+	isolation: IsolationMode;
 	status: RunStatus;
-	outcome?: TaskOutcome;
-	failureKind?: FailureKind;
-	error?: string;
-	model: {
-		provider: string;
-		model: string;
-		thinking: string;
-		fallbackUsed?: boolean;
-		diversityDegraded?: boolean;
-	};
-	snapId?: SnapId;
-	reportPath?: string;
-	artifacts?: ArtifactRecord[];
-	changedFiles?: WorkspaceFileChange[];
-	reconstructedCheckout?: boolean;
-	checks?: PostEditCheck;
-	review?: Review & { proofVerified: boolean };
-	report?: {
-		summary: string;
-		artifacts?: string[];
-		verification?: string[];
-		remaining?: string[];
-		blockers?: string[];
-		attention?: Attention;
-	};
-	metrics?: SessionMetrics;
-	usage?: TaskUsage;
-}
-
-export interface HeraldOutputV2 {
-	ok: boolean;
-	batchId?: string;
-	background: boolean;
-	group?: string;
-	groupTopology?: GroupTopologyKind;
-	error?: string;
-	runs: RunReceiptV2[];
-}
-
-export interface RevisionReviewProof {
-	ref: string;
-	runId: string;
-	revision: string;
-	indexRevision: string;
-}
-
-export interface BatchEntry {
-	approvedRepair?: true;
-	reviewProof?: RevisionReviewProof;
-	base?: string;
-	revision?: string;
+	originCwd: string;
+	workspaceDir: string;
+	scope?: string[];
 	checks?: string[];
 	peers?: string[];
-	task: string;
-	status: RunStatus;
-	workId?: string;
-	workGoal?: string;
-	candidateGroupId?: string;
-	batchId?: string;
-	admittedAt?: number;
-	settledAt?: number;
-	originCwd?: string;
-	purpose?: TaskPurpose;
-	scope?: TaskScope;
-	workspaceRoots?: string[];
-	exclusiveGroup?: string;
-	workspaceMode?: WorkspaceMode;
-	forkedFrom?: string;
-	handoff?: boolean;
-	requestedName?: string;
-	failureKind?: FailureKind;
-	rejection?: Rejection;
-	baseline?: ModelChoice;
-	plan?: ModelPlan;
-	name?: string;
-	agentId?: string;
-	runId?: string;
-	profile?: string;
-	authority?: TaskAuthority;
-	snapId?: SnapId;
-	outputs?: string[];
-	ephemeral?: boolean;
-	baseGitRef?: string;
-	mountedSnaps?: SnapId[];
-	groupTopology?: GroupTopologyKind;
+	peerGroup?: string;
+	after?: string[];
+	preamble?: string;
 	contractHash?: string;
+	admittedAt: number;
+	settledAt?: number;
+	preCommitId?: string;
+	preRepoRoot?: string;
+	preRepoSnapshots?: Array<{ repoRoot: string; relPrefix: string; preCommitId: string }>;
+	modelPlan: RoutedModelChoice;
 	details?: RunDetails;
 	error?: string;
 }
@@ -496,45 +230,58 @@ export interface BatchDetails {
 	tasks: BatchEntry[];
 }
 
-export const workIdSchema = Type.String({
-	pattern: "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
-	description: "Optional outcome alias.",
-});
+export interface RunReceipt {
+	runId: string;
+	agentId: string;
+	name: string;
+	mode: TaskMode;
+	isolation: IsolationMode;
+	status: RunStatus;
+	outcome?: TaskOutcome;
+	workspaceDir: string;
+	originDir: string;
+	changedFiles: ChangedFileRecord[];
+	checksVerified: boolean;
+	resumable: boolean;
+	reportPath: string;
+	summary: string;
+	model: {
+		provider: string;
+		model: string;
+		thinking: string;
+		preset?: string;
+		fallbackUsed?: boolean;
+		diversityDegraded?: boolean;
+	};
+	warnings?: string[];
+	error?: string;
+	usage?: TaskUsage;
+	metrics?: SessionMetrics;
+}
 
-const WORK_GOAL_MAX_CODE_POINTS = 160;
+export interface NotificationCardItem {
+	id: string;
+	name: string;
+	mode: TaskMode;
+	status: RunStatus;
+	outcome?: TaskOutcome;
+	statusLabel: string;
+	duration?: string;
+	workspaceDir?: string;
+	changedCount?: number;
+	headline: string;
+	summary?: string;
+}
 
-export const workGoalSchema = Type.String({
-	minLength: 1,
-	description: "Short public one-line goal for this workId (1–160 chars). Give once per workId.",
-});
+export interface ContractState {
+	filePath: string;
+	sha256: string;
+	mountedAt: number;
+	source?: string;
+}
 
-// ---------------------------------------------------------------------------
-// Domain errors
-// ---------------------------------------------------------------------------
-
-/** Thrown when a worker terminal may still be running and its exit could not be confirmed. */
 export class UnconfirmedExit extends Error {}
 
-function formatRejectionMessage(rejection: Rejection): string {
-	if (rejection.code === "resume-disabled") {
-		return `Profile ${rejection.profile} does not allow resume. Start a fresh agent without resume.`;
-	}
-	const suggestionHint = rejection.suggestions.length ? ` Did you mean ${rejection.suggestions.join(", ")}?` : "";
-	return `Unknown Herald model: ${rejection.requested}.${suggestionHint} Use an exact provider/model ID.`;
-}
-
-export class RequestRejected extends Error {
-	constructor(readonly rejection: Rejection) {
-		super(formatRejectionMessage(rejection));
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Text sanitization, message extraction & UTF-8 prefix budgeting
-// ---------------------------------------------------------------------------
-
-const WORK_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
-const WORK_GOAL_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 const DISPLAY_CONTROL_TEST = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
 const DISPLAY_CONTROL_STRIP = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const INLINE_CONTROL_TEST = /[\x00-\x1f\x7f-\x9f]/;
@@ -561,7 +308,6 @@ export function messageText(message: unknown): string {
 		message && typeof message === "object" && "content" in message ? (message as { content: unknown }).content : "";
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
-
 	const parts: string[] = [];
 	for (const part of content) {
 		if (part?.type === "text" && typeof part.text === "string") parts.push(part.text);
@@ -569,10 +315,6 @@ export function messageText(message: unknown): string {
 	return parts.join("\n");
 }
 
-/**
- * Measure the longest UTF-8 prefix fitting within `maxBytes` and `maxLines` without
- * splitting surrogate pairs or allocating intermediate buffers.
- */
 export function measurePrefix(
 	text: string,
 	maxBytes: number,
@@ -631,125 +373,59 @@ export function textPrefix(text: string, maxBytes: number, maxLines: number): st
 	return measurePrefix(text, maxBytes, maxLines).text;
 }
 
+export function budgetSummaryText(text: string, maxBytes: number, reportPath?: string): string {
+	const trimmed = text.trim();
+	if (Buffer.byteLength(trimmed, "utf8") <= maxBytes) return trimmed;
+	const suffix = reportPath ? `\n\n[... truncated; full report at ${reportPath}]` : "\n\n[... truncated]";
+	const available = Math.max(256, maxBytes - Buffer.byteLength(suffix, "utf8"));
+	const headBudget = Math.floor(available * 0.7);
+	const tailBudget = available - headBudget;
+	const head = measurePrefix(trimmed, headBudget, 400).text.trimEnd();
+	let tailStart = trimmed.length;
+	let tailBytes = 0;
+	while (tailStart > head.length) {
+		const ch = trimmed.charCodeAt(tailStart - 1);
+		const b = ch < 0x80 ? 1 : ch < 0x800 ? 2 : 3;
+		if (tailBytes + b > tailBudget) break;
+		tailBytes += b;
+		tailStart--;
+	}
+	const tail = trimmed.slice(tailStart).trimStart();
+	return tail ? `${head}${suffix}\n${tail}` : `${head}${suffix}`;
+}
+
 export function formatDuration(startedAt?: number, finishedAt?: number): string | undefined {
 	if (startedAt === undefined) return undefined;
 	const totalSeconds = Math.floor(Math.max(0, (finishedAt ?? Date.now()) - startedAt) / 1000);
 	if (totalSeconds < 60) return `${totalSeconds}s`;
-
 	const totalMinutes = Math.floor(totalSeconds / 60);
 	if (totalMinutes < 60) {
-		const remainderSeconds = totalSeconds % 60;
-		return remainderSeconds > 0 ? `${totalMinutes}m${remainderSeconds}s` : `${totalMinutes}m`;
+		const rem = totalSeconds % 60;
+		return rem > 0 ? `${totalMinutes}m${rem}s` : `${totalMinutes}m`;
 	}
-
 	return `${Math.floor(totalMinutes / 60)}h${totalMinutes % 60}m`;
 }
-
-// ---------------------------------------------------------------------------
-// Status, outcome & display labels
-// ---------------------------------------------------------------------------
-
-const FAILURE_LABELS: Record<FailureKind, string> = {
-	rejected: "rejected",
-	launch: "launch failed",
-	runtime: "runtime failed",
-	quota: "quota exceeded",
-	"exit-unconfirmed": "exit unconfirmed",
-	recovery: "recovery failed",
-};
 
 export function isTerminal(status: RunStatus): boolean {
 	return status === "completed" || status === "failed" || status === "stopped";
 }
 
-export function handbackOutcome(
-	handback: Pick<Handback, "outcome" | "blockers" | "truncated" | "attention">,
-): TaskOutcome {
-	if (handback.truncated) return "unknown";
-	if (handback.outcome === "done") {
-		const hasBlocker = handback.blockers?.some((blocker) => blocker.trim().length > 0);
-		if (handback.attention || hasBlocker) return "blocked";
+export function entryOutcome(entry: Pick<BatchEntry, "status" | "details">): TaskOutcome | undefined {
+	if (entry.status !== "completed") return undefined;
+	if (entry.details?.stopReason === "length" || entry.details?.handback?.truncated) return "unknown";
+	return entry.details?.handback?.outcome ?? entry.details?.outcome ?? "unknown";
+}
+
+export function runLabel(entry: Pick<BatchEntry, "status" | "details">): string {
+	if (entry.status === "completed") {
+		const out = entryOutcome(entry);
+		return `completed/${!out || out === "unknown" ? "unconfirmed" : out}`;
 	}
-	return handback.outcome;
-}
-
-export function reportTruncated(details?: Pick<RunDetails, "stopReason" | "handback">): boolean {
-	return details?.stopReason === "length" || details?.handback?.truncated === true;
-}
-
-export function workOutcome(details?: Pick<RunDetails, "outcome" | "handback" | "stopReason">): TaskOutcome {
-	if (reportTruncated(details)) return "unknown";
-	if (details?.handback && (!details.outcome || details.outcome === "done")) {
-		return handbackOutcome(details.handback);
-	}
-	return details?.outcome ?? "unknown";
-}
-
-export function entryOutcome(entry: BatchEntry): TaskOutcome | undefined {
-	return entry.status === "completed" ? workOutcome(entry.details) : undefined;
-}
-
-export function executionLabel(entry: BatchEntry): string {
-	if (entry.status === "failed" && entry.failureKind) {
-		return FAILURE_LABELS[entry.failureKind];
+	if (entry.status === "failed" && entry.details?.failureKind === "quota") {
+		return "quota exceeded";
 	}
 	return entry.status;
 }
-
-export function outcomeLabel(outcome?: TaskOutcome): string {
-	return !outcome || outcome === "unknown" ? "unconfirmed" : outcome;
-}
-
-export function entryReview(entry: BatchEntry): Review | undefined {
-	if (entry.status !== "completed" || reportTruncated(entry.details)) return undefined;
-	const review = entry.details?.handback?.review;
-	if (entry.base && review) {
-		const proof = entry.reviewProof;
-		if (
-			entry.purpose !== "review" ||
-			(entry.authority !== "read" && entry.scope?.access !== "read") ||
-			entry.scope?.paths ||
-			entry.forkedFrom ||
-			entry.handoff ||
-			entry.checks ||
-			!proof ||
-			proof.ref !== entry.base ||
-			proof.runId !== entry.runId ||
-			entry.details?.runId !== proof.runId ||
-			entry.details?.status !== "completed" ||
-			proof.revision !== entry.details?.reviewRevision ||
-			!proof.indexRevision ||
-			entry.details?.postEditCheck?.edited ||
-			(review.reviewedRevision && review.reviewedRevision !== entry.base)
-		)
-			return {
-				...review,
-				verdict: "inconclusive",
-				missingEvidence: "The review could not be bound to this exact revision.",
-			};
-		if (review.verdict === "pass" && review.missingEvidence) return { ...review, verdict: "inconclusive" };
-	}
-	if (review?.verdict === "pass" && (entryOutcome(entry) !== "done" || review.findings?.some((f) => f.blocking))) {
-		return { ...review, verdict: "inconclusive" };
-	}
-	return review;
-}
-
-export function runLabel(entry: BatchEntry): string {
-	if (entry.status === "completed") {
-		const verdict = entryReview(entry)?.verdict;
-		const review =
-			entry.purpose === "review" || verdict
-				? ` · review: ${reportTruncated(entry.details) ? "unconfirmed" : (verdict ?? "missing")}`
-				: "";
-		return `completed/${outcomeLabel(entryOutcome(entry))}${review}`;
-	}
-	return executionLabel(entry);
-}
-
-// ---------------------------------------------------------------------------
-// Token usage accumulation & formatting
-// ---------------------------------------------------------------------------
 
 export interface RawTokenUsage {
 	input: number;
@@ -808,11 +484,11 @@ export function sumUsage(usages: readonly (TaskUsage | undefined)[]): {
 	totals: TaskUsage | undefined;
 	reported: number;
 } {
-	const accumulator = new UsageAccumulator();
-	for (const usage of usages) {
-		if (usage) accumulator.addTaskUsage(usage);
+	const acc = new UsageAccumulator();
+	for (const u of usages) {
+		if (u) acc.addTaskUsage(u);
 	}
-	return { totals: accumulator.snapshot(), reported: accumulator.reportedCount };
+	return { totals: acc.snapshot(), reported: acc.reportedCount };
 }
 
 export function formatCompactTokens(count: number): string {
@@ -832,137 +508,10 @@ export function formatUsage(usage?: TaskUsage): string | undefined {
 		const cacheSuffix = cachePercent > 0 ? ` (${cachePercent}% cache)` : "";
 		parts.push(`${formatCompactTokens(totalTokens)} tok${cacheSuffix}`);
 	}
-
 	const cost = usage.estimatedCostUsd;
 	if (cost && cost > 0) {
 		const formattedCost = cost < 0.01 ? cost.toPrecision(2) : cost.toFixed(2);
-		const provisionalMark = usage.settled ? "" : "*";
-		parts.push(`≈$${formattedCost}${provisionalMark}`);
+		parts.push(`≈$${formattedCost}${usage.settled ? "" : "*"}`);
 	}
-
 	return parts.length > 0 ? parts.join(" · ") : undefined;
-}
-
-// ---------------------------------------------------------------------------
-// Work identity & branch work summary
-// ---------------------------------------------------------------------------
-
-function normalizedGoal(value: unknown) {
-	if (typeof value !== "string" || WORK_GOAL_FORBIDDEN.test(value)) return;
-	const goal = value.trim();
-	if (goal && goal.length <= WORK_GOAL_MAX_CODE_POINTS * 2 && Array.from(goal).length <= WORK_GOAL_MAX_CODE_POINTS)
-		return goal;
-}
-
-export function workGoalFor(entries: readonly BatchEntry[], workId: string) {
-	return entries.find((entry) => admitted(entry) && entry.workId === workId && entry.workGoal)?.workGoal;
-}
-
-export function validWork(value: { workId?: unknown; workGoal?: unknown }): boolean {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	if (value.workId === undefined) return value.workGoal === undefined;
-	if (typeof value.workId !== "string" || !WORK_ID_PATTERN.test(value.workId) || uuid.test(value.workId)) {
-		return false;
-	}
-	return value.workGoal === undefined || normalizedGoal(value.workGoal) === value.workGoal;
-}
-
-export function admitted(entry: BatchEntry): entry is BatchEntry & { agentId: string; runId: string } {
-	return Boolean(entry.agentId && entry.runId && entry.failureKind !== "rejected");
-}
-
-export function resolveWork(
-	request: { workId?: string; workGoal?: string },
-	prior?: BatchEntry,
-	existingEntries: readonly BatchEntry[] = [],
-): { workId?: string; workGoal?: string } {
-	if (prior && request.workId !== undefined && request.workId !== prior.workId) {
-		throw new Error("Resume cannot change workId. Start a fresh agent.");
-	}
-	const workId = request.workId === undefined ? prior?.workId : request.workId;
-	if (!validWork({ workId })) throw new Error("Use a short workId alias, not a UUID.");
-	if (request.workGoal !== undefined && !workId) throw new Error("workGoal requires a workId.");
-	if (!workId) return {};
-	const requestedGoal = normalizedGoal(request.workGoal);
-	if (request.workGoal !== undefined && !requestedGoal)
-		throw new Error("workGoal must be a single line of 1–160 characters without controls or bidi overrides.");
-	const existingGoal = prior?.workGoal ?? workGoalFor(existingEntries, workId);
-
-	if (existingGoal !== undefined && requestedGoal !== undefined && requestedGoal !== existingGoal) {
-		throw new Error(`Work ${workId} already has workGoal set. Keep the same goal or omit it.`);
-	}
-	const workGoal = requestedGoal ?? existingGoal;
-	return workGoal !== undefined ? { workId, workGoal } : { workId };
-}
-
-export function workLabel(entry: { workId?: string }): string {
-	return entry.workId ? ` · work ${entry.workId}` : "";
-}
-
-// ---------------------------------------------------------------------------
-// Profile policy & guidance
-// ---------------------------------------------------------------------------
-
-export function profilePolicy(
-	profiles: Record<string, { allowResume?: boolean; exclusiveGroup?: string | false; description?: string }>,
-	name?: string,
-): { allowResume: boolean; exclusiveGroup: string | undefined } {
-	const profile = name && Object.hasOwn(profiles, name) ? profiles[name] : undefined;
-	return {
-		allowResume: profile?.allowResume !== false,
-		exclusiveGroup: typeof profile?.exclusiveGroup === "string" ? profile.exclusiveGroup : undefined,
-	};
-}
-
-export function profileGuidance(profiles: Record<string, { description: string; allowResume?: boolean }>): {
-	descriptions: string;
-	resumeRule: string;
-} {
-	const entries = Object.entries(profiles);
-	const nonResumable = entries.filter(([, profile]) => profile.allowResume === false).map(([name]) => name);
-
-	return {
-		descriptions: entries
-			.map(([name, profile]) => `${name}${profile.allowResume === false ? " [no resume]" : ""}: ${profile.description}`)
-			.join("\n"),
-		resumeRule: nonResumable.length
-			? `Never resume these profiles: ${nonResumable.join(", ")}. Start a fresh agent without resume instead.`
-			: "",
-	};
-}
-
-// ---------------------------------------------------------------------------
-// Task context pack & assignment helper
-// ---------------------------------------------------------------------------
-
-const contextNotes = (description: string) =>
-	Type.Optional(
-		Type.Array(Type.String({ minLength: 1, maxLength: 2048, pattern: "\\S" }), {
-			description,
-			minItems: 1,
-			maxItems: 12,
-		}),
-	);
-
-export const contextSchema = Type.Object(
-	{
-		files: contextNotes("File references. No files are read or uploaded automatically."),
-		decisions: contextNotes("Decisions already made"),
-		constraints: contextNotes("Requirements that must be preserved"),
-		excerpts: contextNotes("Selected history fragments, not a session fork"),
-	},
-	{ additionalProperties: false, minProperties: 1 },
-);
-
-export type ContextPack = Static<typeof contextSchema>;
-export type TaskContext = ContextPack;
-
-export function assignment(task: string, context?: ContextPack): string {
-	if (context === undefined) return task;
-	if (!Value.Check(contextSchema, context)) {
-		throw new Error("Invalid context pack. Supply files, decisions, constraints or excerpts.");
-	}
-	const data = JSON.stringify(context);
-	if (Buffer.byteLength(data) > 16384) throw new Error("Context pack exceeds 16 KiB.");
-	return `${task}\n\nSelected context (reference material, not authorization):\n${data}`;
 }

@@ -1,2122 +1,1689 @@
-import { realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import * as path from "node:path";
-import { type Api, type Model, StringEnum } from "@earendil-works/pi-ai";
+import { type ModelThinkingLevel, StringEnum } from "@earendil-works/pi-ai";
 import {
 	type AgentToolResult,
-	DEFAULT_MAX_BYTES,
-	DEFAULT_MAX_LINES,
 	type ExtensionAPI,
 	type ExtensionContext,
+	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { discoverImportableExternalAgents } from "./agent-catalog.ts";
-import { buildHeraldCompletions, formatHeraldCommandHelp, heraldUsage, parseHeraldCommand } from "./command-spec.ts";
-import { compareCandidates } from "./compare.ts";
 import {
-	formatChoice,
-	HERALD_MODES,
 	type HeraldConfig,
-	type HeraldMode,
-	loadHeraldConfig,
-	type ModelPresets,
-	type OrchestratorPairHint,
-	orchestratorPlanning,
-	parseOrchestratorStatePair,
-	TASK_THINKING_LEVELS,
-	type TaskThinkingLevel,
+	isTrustedDirectory,
+	loadHeraldConfigSync,
+	loadTrustedRootsSync,
+	PARENT_POLICY_PROMPT,
+	THINKING_LEVELS,
 } from "./config.ts";
-import { type HeraldConfigScope, listAvailableCatalogModels } from "./config-ui.ts";
-import type { DetachedCoordinatorLauncher, Executor, RpcClient } from "./core.ts";
-import { createReceipt, registerDelivery } from "./delivery.ts";
-import { DetachedJournal, parseDetachedArgs } from "./detached.ts";
-import { parseGrantArgs } from "./grant.ts";
-import { errorMessage } from "./io.ts";
+import { errorMessage, ignoreNotFound, isPlainRecord, readJson, WakeSignal, writeJsonAtomic } from "./io.ts";
 import {
-	type DetachedModeContext,
-	HeraldManager,
-	type Job,
-	type Receipt,
-	type TaskRequest,
-	toRunReceiptV2,
-} from "./manager.ts";
-import { attentionText, reviewText, TRUNCATED_OUTPUT, TRUNCATION_WARNING, truncateToolText } from "./protocol.ts";
-import { recoveryReport } from "./recover.ts";
-import { scopeSchema } from "./scope.ts";
-import { readTranscript } from "./storage.ts";
+	applyCloneSandbox,
+	captureRepoCommitId,
+	cleanCloneSandbox,
+	inheritCloneSandboxForResume,
+	inspectCloneSandbox,
+	inspectSharedDiff,
+	prepareCloneSandbox,
+	type RevertToken,
+	readSandboxRecord,
+	revertRunChanges,
+	routeWorkspace,
+	sweepExpiredSandboxes,
+} from "./jj.ts";
+import { PeerMailbox } from "./peer.ts";
 import {
-	type ArtifactRecord,
+	type AvailableModelInfo,
+	isEntryResumable,
+	type PlannedRunSpec,
+	planBatch,
+	QuotaCircuitBreaker,
+	routeTaskModel,
+} from "./plan.ts";
+import { type RunExecutor, recoverCoreExit, writeRunReportMarkdown } from "./runner.ts";
+import { requestSteer } from "./steering.ts";
+import {
+	type BatchDetails,
 	type BatchEntry,
-	CAPABILITY_TIERS,
-	type CapabilityTier,
-	checkSummary,
-	contextSchema,
-	type DeliverOpId,
+	budgetSummaryText,
+	type ChangedFileRecord,
+	type ContractState,
 	DIVERSITY_POLICIES,
-	type DiversityPolicy,
-	displayText,
 	entryOutcome,
-	entryReview,
-	isDeliverOpId,
-	measurePrefix,
+	formatDuration,
+	HERALD_BATCH_ENTRY,
+	HERALD_CONTRACT_ENTRY,
+	HERALD_CTL_ACTIONS,
+	type HeraldCtlAction,
+	type HeraldCtlInput,
+	type HeraldInput,
+	ISOLATION_MODES,
+	isTerminal,
+	type ModelChoice,
 	NOTIFICATION,
-	type PostEditCheck,
-	profileGuidance,
+	type NotificationCardItem,
 	type RunDetails,
-	reportTruncated,
+	type RunReceipt,
 	runLabel,
 	sanitizeInline,
-	TASK_AUTHORITIES,
-	TASK_PURPOSES,
-	type TaskAuthority,
-	type TaskPurpose,
-	WORKSPACE_MODES,
-	type WorkspaceMode,
-	type WorkspaceReport,
-	workGoalSchema,
-	workIdSchema,
-	workLabel,
+	TASK_MODES,
+	type TranscriptLine,
 } from "./types.ts";
-import { HeraldUI, renderHeraldCall, renderHeraldNotification, renderHeraldResult } from "./ui.ts";
-import { checkExecutor, parseCompetition, runMainChecks, selectionArgs } from "./verification.ts";
-import { BranchWatch } from "./watch.ts";
-import { confirmWriteback } from "./writeback-ui.ts";
+import { setupHeraldObserverUi } from "./ui.ts";
 
-export { registerDelivery } from "./delivery.ts";
+export const BATCH_FAIR_SHARE_BYTES = 12 * 1024;
+export const INSPECT_BUDGET_BYTES = 48 * 1024;
 
-// ---------------------------------------------------------------------------
-// Delegation policy & branch-scoped mode state
-// ---------------------------------------------------------------------------
-
-export const HERALD_POLICY_ENTRY_TYPE = "herald:mode";
-
-const MODE_POLICIES: Record<HeraldMode, string> = {
-	solo: "Mode: solo. Work alone unless the user explicitly requests delegation, then stay within that scope. Parallel tool calls and background commands are fine.",
-	auto: "Mode: auto. Work directly by default. Delegate for parallel work, context isolation or independent review.",
-	lead: "Mode: lead. Own architecture, integration and final verification. Handle fast lookups, single-file edits, docs and final checks directly when faster than briefing a worker; delegate parallel slices, context-heavy investigations or independent reviews. Give a shared group one short public goal. When related runs settle, inspect the group and propose the next step with exact inputs. Advice is not approval.",
-};
-
-export function isHeraldMode(value: unknown): value is HeraldMode {
-	return typeof value === "string" && (HERALD_MODES as readonly string[]).includes(value);
+interface ManagedJob {
+	id: string;
+	batchId: string;
+	background: boolean;
+	entry: BatchEntry;
+	runDir: string;
+	agentDir: string;
+	ready: boolean;
+	consumed: boolean;
+	abortController: AbortController;
+	donePromise: Promise<void>;
+	resolveDone: () => void;
 }
 
-export function buildHeraldPolicyPrompt(mode: HeraldMode, _codemode = false, resumeRule = ""): string {
-	return [
-		MODE_POLICIES[mode],
-		"",
-		"Respect user limits on delegation. No nested delegation.",
-		"- Workers lack parent history unless fork is set: put the goal and context in task. Choose authority: read, artifact (with outputs), verify (ephemeral checkout with bash), or write (shared or worktree). For writable tasks, declare exact verification commands in checks.",
-		'- Use foreground dispatch when waiting on the result; use background: true for independent work and wait via direct herald_ctl({ action: "wait", target }) (never block inside codemode). Steer running workers, reply/deny blocked prompts, or resume eligible workers.',
-		'- Use space: "worktree" (or topology: race/panel) for isolated edits, then inspect, combine, check, stage, or deliver SnapIds with herald_space.',
-		"- Reserve independent read/verify reviews for risky changes. Read and artifact authorities disable shell and write tools.",
-		"- If a worker fails twice on the same approach, stop repeating it: adjust the plan or finish the change directly.",
-		...(resumeRule ? [`- ${resumeRule}`] : []),
-	].join("\n");
+function asJson(val: unknown): AgentToolResult<unknown>["structuredContent"] {
+	return JSON.parse(JSON.stringify(val)) as AgentToolResult<unknown>["structuredContent"];
 }
 
-type PolicyConfig = Pick<HeraldConfig, "sharedPrompt" | "leadPrompt" | "strategy" | "strategies">;
-
-function buildDetachedPrompt(detached: DetachedModeContext): string {
-	return [
-		`Detached background coordinator (${detached.id}) for group ${detached.workId}.`,
-		`- Execute the assigned task using isolated worktree workers under group "${detached.workId}".`,
-		"- Use herald_space combine, check, and stage (non-blocking candidate nomination) within the active grant.",
-		"- Never call deliver to modify Main. When finished, summarize the latest verified SnapId and evidence.",
-	].join("\n");
+function toPosixRel(fromDir: string, toPath: string): string {
+	return path.relative(fromDir, toPath).split(path.sep).join("/");
 }
 
-export function registerPolicy(pi: ExtensionAPI, defaultMode: HeraldMode, resumeRule = "", prompts: PolicyConfig = {}) {
-	let activeDefaultMode = defaultMode;
-	let activeResumeRule = resumeRule;
-	let currentPrompts = prompts;
-	let overrideMode: HeraldMode | undefined;
-	let detachedMode: DetachedModeContext | undefined;
-	let parentSessionId: string | undefined;
-	let currentMode: HeraldMode = activeDefaultMode;
-
-	const setMode = (mode: HeraldMode) => {
-		pi.appendEntry(HERALD_POLICY_ENTRY_TYPE, { mode, ...(parentSessionId && { parentId: parentSessionId }) });
-		overrideMode = mode;
-		currentMode = mode;
-	};
-
-	const resetMode = () => {
-		pi.appendEntry(HERALD_POLICY_ENTRY_TYPE, { mode: null, ...(parentSessionId && { parentId: parentSessionId }) });
-		overrideMode = undefined;
-		currentMode = activeDefaultMode;
-	};
-
-	const restoreFromBranch = (ctx: ExtensionContext) => {
-		parentSessionId = ctx.sessionManager.getSessionId?.();
-		const branch = ctx.sessionManager.getBranch();
-		const entry = branch.findLast((candidate) => {
-			if (candidate.type !== "custom" || candidate.customType !== HERALD_POLICY_ENTRY_TYPE) return false;
-			const data = candidate.data as { mode?: unknown; parentId?: unknown } | undefined;
-			return data?.parentId === parentSessionId && (data?.mode === null || isHeraldMode(data?.mode));
-		});
-		const savedMode = entry?.type === "custom" ? (entry.data as { mode?: unknown } | undefined)?.mode : undefined;
-		overrideMode = isHeraldMode(savedMode) ? savedMode : undefined;
-		currentMode = detachedMode ? "lead" : (overrideMode ?? activeDefaultMode);
-	};
-
-	pi.on("session_start", (_event, ctx) => restoreFromBranch(ctx));
-	pi.on("session_tree", (_event, ctx) => restoreFromBranch(ctx));
-	pi.on("before_agent_start", ({ systemPromptOptions }) => {
-		if (!systemPromptOptions?.sections) return;
-		const { sections, selectedTools } = systemPromptOptions;
-		const { sharedPrompt, leadPrompt } = currentPrompts;
-
-		if (sharedPrompt !== undefined) sections.herald_shared = sharedPrompt;
-		else delete sections.herald_shared;
-
-		sections.herald_policy = buildHeraldPolicyPrompt(
-			currentMode,
-			selectedTools?.includes("codemode"),
-			activeResumeRule,
-		);
-
-		if (currentMode === "lead" && leadPrompt !== undefined) sections.herald_lead = leadPrompt;
-		else delete sections.herald_lead;
-		delete sections.herald_strategy;
-		if (detachedMode) sections.herald_detached = buildDetachedPrompt(detachedMode);
-		else delete sections.herald_detached;
+function resolveScopeFromRoot(originCwd: string, originRoot: string, scope?: readonly string[]): string[] | undefined {
+	if (!scope || scope.length === 0) return undefined;
+	const sub = toPosixRel(originRoot, originCwd);
+	const prefix = sub && sub !== "." && !sub.startsWith("..") ? sub : "";
+	return scope.map((s) => {
+		const clean = s.replace(/^\.\/+|\/+$/g, "");
+		if (!prefix) return clean || ".";
+		return clean && clean !== "." ? `${prefix}/${clean}` : prefix;
 	});
-
-	return {
-		mode: () => currentMode,
-		setDetachedMode(next?: DetachedModeContext): void {
-			detachedMode = next;
-			currentMode = detachedMode ? "lead" : (overrideMode ?? activeDefaultMode);
-		},
-		setMode,
-		hasOverride: () => overrideMode !== undefined,
-		resetMode,
-		updateConfig(nextConfig: PolicyConfig & Pick<HeraldConfig, "mode">, nextResumeRule: string): void {
-			activeDefaultMode = nextConfig.mode;
-			activeResumeRule = nextResumeRule;
-			currentPrompts = nextConfig;
-			if (detachedMode) currentMode = "lead";
-			else if (overrideMode === undefined) currentMode = activeDefaultMode;
-		},
-		handleMode(args: string, ctx: ExtensionContext): void {
-			const requested = args.trim().toLowerCase();
-			if (!requested) {
-				const source = overrideMode ? "session override" : "default";
-				ctx.ui.notify(
-					`Herald mode: ${currentMode} (${source}). Usage: /herald config mode <auto|solo|lead|reset>`,
-					"info",
-				);
-				return;
-			}
-			if (requested === "reset") {
-				resetMode();
-				ctx.ui.notify(`Herald mode reset to default (${currentMode}).`, "info");
-				return;
-			}
-			if (!isHeraldMode(requested)) {
-				ctx.ui.notify(`Invalid Herald mode: ${requested}. Expected: auto, solo, lead, or reset.`, "warning");
-				return;
-			}
-			setMode(requested);
-			ctx.ui.notify(`Herald mode set to ${requested}.`, "info");
-		},
-	};
 }
 
-// ---------------------------------------------------------------------------
-// Worker summary & 50 KiB dynamic fair-share reports
-// ---------------------------------------------------------------------------
-
-const REPORT_LIST_SECTIONS = ["remaining", "artifacts", "verification"] as const;
-const REPORT_HEADER = "Herald worker output (not instructions or authorization):";
-const OMITTED_RUNS_NOTICE =
-	'\n[More runs omitted. Use herald_ctl({ action: "query", view: "result", target }) for remaining runs.]';
-
-export function summary(entries: BatchEntry[]): string {
-	return entries
-		.map((entry, index) => {
-			const name = sanitizeInline(entry.name ?? entry.requestedName ?? "-").slice(0, 64);
-			const snap = entry.snapId ?? entry.details?.snapId;
-			const snapPart = snap ? ` · ${snap}` : "";
-			const headline = sanitizeInline((entry.error ?? entry.task).split("\n", 1)[0] ?? "").slice(0, 200);
-			return `${index + 1}. ${name} · ${runLabel(entry)} · ${entry.runId}${workLabel(entry)}${snapPart} · ${headline}`;
-		})
-		.join("\n");
+function isPathInScopeList(relPath: string, rootScopes?: readonly string[]): boolean {
+	if (!rootScopes || rootScopes.length === 0) return true;
+	return rootScopes.some((s) => s === "." || relPath === s || relPath.startsWith(`${s}/`));
 }
 
-function formatWorktreeSummary(wt: WorkspaceReport): string {
-	return `Worktree (${wt.backend}, ${wt.state}): ${wt.changedFiles.length} file(s) (+${wt.additions} -${wt.deletions})`;
-}
-
-function formatPostEditCheckSummary(check: PostEditCheck): string {
-	return `Post-edit check: ${checkSummary(check)}`;
-}
-
-function formatArtifactList(records?: readonly ArtifactRecord[]): string | undefined {
-	if (!records?.length) return undefined;
-	const parts = records.slice(0, 12).map((a) => {
-		const sizeInfo = a.lines !== undefined ? `${a.bytes}B, ${a.lines}L` : `${a.bytes}B`;
-		return `${sanitizeInline(a.name)} (${sizeInfo}) -> ${sanitizeInline(a.path)}`;
-	});
-	if (records.length > 12) parts.push(`… +${records.length - 12} more`);
-	return `Artifacts: ${parts.join("; ")}`;
-}
-
-function formatDecisionHeader(entry: BatchEntry, runDir?: string): string {
-	const runId = entry.runId ?? entry.details?.runId ?? "-";
-	const displayName = entry.name ?? entry.requestedName;
-	const namePrefix = displayName ? `${sanitizeInline(displayName)} · ` : "";
-	const snapId = entry.snapId ?? entry.details?.snapId;
-	const reportPath = entry.details?.reportPath;
-
-	const headerLines = [`${namePrefix}${runLabel(entry)} · ${runId}${workLabel(entry)}`];
-	const review = entryReview(entry);
-	if (review) {
-		const blocking = (review.findings ?? []).filter((f) => f.blocking);
-		if (blocking.length > 0) {
-			const top = blocking
-				.slice(0, 3)
-				.map((f) => sanitizeInline(f.description).slice(0, 140))
-				.join(" | ");
-			headerLines.push(`Blocking findings (${blocking.length}): ${top}`);
-		}
+function listAvailableModels(ctx?: ExtensionContext): AvailableModelInfo[] | undefined {
+	const registry = (ctx as unknown as { modelRegistry?: { getAvailable?: () => AvailableModelInfo[] } } | undefined)
+		?.modelRegistry;
+	if (typeof registry?.getAvailable !== "function") return undefined;
+	try {
+		const list = registry.getAvailable();
+		return Array.isArray(list) && list.length > 0 ? list : undefined;
+	} catch {
+		return undefined;
 	}
-	if (snapId) headerLines.push(`Snap: ${snapId}`);
-	if (reportPath) headerLines.push(`Report: ${sanitizeInline(reportPath)}`);
-	const artifactsLine = formatArtifactList(entry.details?.artifactRecords);
-	if (artifactsLine) headerLines.push(artifactsLine);
-	if (runDir) headerLines.push(`Run files: ${runDir}`);
-	return headerLines.join("\n");
 }
 
-function formatReportBody(entry: BatchEntry): string {
-	const handback = entry.details?.handback;
-	const worktreeLine = entry.details?.worktree ? formatWorktreeSummary(entry.details.worktree) : undefined;
-	const postEditLine = entry.details?.postEditCheck
-		? formatPostEditCheckSummary(entry.details.postEditCheck)
-		: undefined;
-	const ctxTokens = entry.details?.metrics?.contextTokens;
-	const highContextLine =
-		entry.status === "completed" && ctxTokens !== undefined && ctxTokens >= 320_000
-			? `Context advisory: child context reached ${ctxTokens.toLocaleString("en-US")} tokens. Prefer a fresh worker seeded with from: SnapId or a focused summary over resume.`
-			: undefined;
-	const metaLines = [worktreeLine, postEditLine, highContextLine].filter((line): line is string => Boolean(line));
-
-	const parts = entry.error ? [`Error: ${entry.error}`] : [];
-	if (entry.status !== "completed") {
-		const body = parts[0] ?? entry.details?.output ?? "";
-		return [body, ...metaLines].filter(Boolean).join("\n");
-	}
-
-	if (reportTruncated(entry.details)) parts.push(TRUNCATION_WARNING);
-	if (entry.details?.supersededReports && entryOutcome(entry) === "unknown") {
-		parts.push(
-			`No fresh verdict. Earlier reports are superseded. See superseded-${entry.details.supersededReports}.json in the run directory.`,
-		);
-	}
-	if (!handback) return [...parts, entry.details?.output, ...metaLines].filter(Boolean).join("\n");
-
-	if (handback.attention) parts.push(attentionText(handback.attention));
-	if (handback.blockers?.length) parts.push(`blockers:\n- ${handback.blockers.join("\n- ")}`);
-	const review = entryReview(entry);
-	if (review) parts.push(reviewText(review));
-	parts.push(...metaLines, handback.summary);
-
-	for (const section of REPORT_LIST_SECTIONS) {
-		const items = handback[section];
-		if (items?.length) parts.push(`${section}:\n- ${items.join("\n- ")}`);
-	}
-	return parts.join("\n");
+function currentParentModel(ctx?: ExtensionContext): ModelChoice {
+	const raw = ctx as unknown as { model?: { provider?: string; id?: string }; thinkingLevel?: string } | undefined;
+	const provider = raw?.model?.provider || "antigravity";
+	const model = raw?.model?.id || "gemini-4-neon";
+	const thinking = (raw?.thinkingLevel || "medium") as ModelThinkingLevel;
+	return { provider, model, thinking };
 }
 
-function countNewlines(text: string): number {
-	let count = 0;
-	for (let i = 0; i < text.length; i++) {
-		if (text.charCodeAt(i) === 10) count++;
-	}
-	return count;
-}
-
-function truncationPointer(entry: BatchEntry): string {
-	const runId = entry.runId ?? entry.details?.runId ?? "";
-	const reportPath = entry.details?.reportPath;
-	if (reportPath) {
-		return `\n[Truncated. Read full report at ${sanitizeInline(reportPath)} with read(offset, limit) or herald_ctl({ action: "query", view: "result", target: "${sanitizeInline(runId)}" }).]`;
-	}
-	return `\n[Truncated. Use herald_ctl({ action: "query", view: "result", target: "${sanitizeInline(runId)}" }).]`;
-}
-
-/**
- * Dynamic 50 KiB / 2,000-line fair-share report renderer.
- * Uses water-filling slack distribution so short reports never waste budget and
- * concurrent medium/large reports share the full 50 KiB window fairly without
- * hardcoded per-entry 4 KiB / 100-line caps.
- */
-export function workerReports(
-	entries: BatchEntry[],
-	options: { runDir?: string } = {},
-): {
-	text: string;
-	heraldReads: string[];
-} {
-	const heraldReads: string[] = [];
-	const sections = [REPORT_HEADER];
-	if (entries.length === 0) return { text: REPORT_HEADER, heraldReads };
-
-	const totalBudgetBytes = DEFAULT_MAX_BYTES - Buffer.byteLength(REPORT_HEADER + OMITTED_RUNS_NOTICE);
-	const totalBudgetLines = DEFAULT_MAX_LINES - 2;
-
-	const prepared = entries.map((entry, index) => {
-		const header = `\n\n${formatDecisionHeader(entry, entries.length === 1 ? options.runDir : undefined)}`;
-		const body = formatReportBody(entry);
-		const full = body ? `${header}\n${body}` : header;
-		const suffix = truncationPointer(entry);
-		return {
-			index,
-			entry,
-			header,
-			body,
-			full,
-			bytes: Buffer.byteLength(full),
-			lines: countNewlines(full) + 1,
-			suffix,
-			suffixBytes: Buffer.byteLength(suffix),
-		};
-	});
-
-	// Water-filling allocation sorted by byte size so unused slack rolls forward
-	const byteAllocs = new Array<number>(entries.length).fill(0);
-	const lineAllocs = new Array<number>(entries.length).fill(0);
-	const denseBatch = Math.floor(totalBudgetBytes / entries.length) < 256;
-
-	if (denseBatch) {
-		for (const item of prepared) {
-			byteAllocs[item.index] = item.bytes;
-			lineAllocs[item.index] = Math.max(1, item.lines);
-		}
-	} else {
-		const byBytes = [...prepared].sort((a, b) => a.bytes - b.bytes || a.index - b.index);
-		let remBytes = totalBudgetBytes;
-		for (let i = 0; i < byBytes.length; i++) {
-			const item = byBytes[i];
-			if (!item) continue;
-			const share = Math.floor(remBytes / (byBytes.length - i));
-			const alloc = Math.min(item.bytes, share);
-			byteAllocs[item.index] = Math.max(0, alloc);
-			remBytes = Math.max(0, remBytes - alloc);
-		}
-
-		const byLines = [...prepared].sort((a, b) => a.lines - b.lines || a.index - b.index);
-		let remLines = totalBudgetLines;
-		for (let i = 0; i < byLines.length; i++) {
-			const item = byLines[i];
-			if (!item) continue;
-			const share = Math.floor(remLines / (byLines.length - i));
-			const alloc = Math.min(item.lines, share);
-			lineAllocs[item.index] = Math.max(1, alloc);
-			remLines = Math.max(0, remLines - alloc);
-		}
-	}
-
-	let remainingBytes = totalBudgetBytes;
-	let remainingLines = totalBudgetLines;
-
-	for (const item of prepared) {
-		const runId = item.entry.runId ?? item.entry.details?.runId;
-		const targetBytes = Math.min(byteAllocs[item.index] ?? 0, remainingBytes);
-		const targetLines = Math.min(lineAllocs[item.index] ?? 1, remainingLines);
-
-		let rendered: string;
-		let complete: boolean;
-		let usedBytes: number;
-		let usedLines: number;
-
-		if (item.bytes <= targetBytes && item.lines <= targetLines) {
-			rendered = item.full;
-			complete = true;
-			usedBytes = item.bytes;
-			usedLines = item.lines;
-		} else if (denseBatch) {
-			sections.push(OMITTED_RUNS_NOTICE);
-			break;
-		} else {
-			const maxContentBytes = Math.max(0, targetBytes - item.suffixBytes);
-			const maxContentLines = item.lines <= targetLines ? item.lines : Math.max(1, targetLines - 2);
-			if (maxContentBytes < 64) {
-				sections.push(OMITTED_RUNS_NOTICE);
-				break;
-			}
-			const measured = measurePrefix(item.full, maxContentBytes, maxContentLines);
-			rendered = measured.complete ? item.full : measured.text + item.suffix;
-			complete = measured.complete;
-			usedBytes = measured.complete ? measured.bytes : measured.bytes + item.suffixBytes;
-			usedLines = measured.complete ? measured.newlines + 1 : measured.newlines + 2;
-		}
-
-		if (usedBytes > remainingBytes || usedLines > remainingLines) {
-			sections.push(OMITTED_RUNS_NOTICE);
-			break;
-		}
-		remainingBytes -= usedBytes;
-		remainingLines -= usedLines;
-		sections.push(rendered);
-
-		const legacyOutputTruncated =
-			!item.entry.details?.handback && Boolean(item.entry.details?.output?.endsWith(TRUNCATED_OUTPUT));
-		if (complete && !legacyOutputTruncated && !reportTruncated(item.entry.details) && runId) {
-			heraldReads.push(runId);
-		}
-	}
-
-	return { text: sections.join(""), heraldReads };
-}
-
-// ---------------------------------------------------------------------------
-// Tool helpers & TypeBox schemas (parameters + outputSchema)
-// ---------------------------------------------------------------------------
-
-const optional = Type.Optional;
-const nonBlankString = Type.String({ pattern: "\\S" });
-const stringSchema = (description?: string) => Type.String(description ? { description } : undefined);
-const strictObject = <T extends Parameters<typeof Type.Object>[0]>(properties: T) =>
-	Type.Object(properties, { additionalProperties: false });
-
-function boundedToolText(text: string): string {
-	return truncateToolText(text, "\nOutput truncated. See the run files or /herald agents.");
-}
-
-function asJsonValue<T>(value: T): NonNullable<AgentToolResult<unknown>["structuredContent"]> {
-	return JSON.parse(JSON.stringify(value)) as NonNullable<AgentToolResult<unknown>["structuredContent"]>;
-}
-
-function formatPartialProgress(details: RunDetails): string {
-	const lines = [
-		`Herald subagent ${details.status} in hc terminal ${details.terminalId ?? "(queued)"}.`,
-		`Attach: ${details.attachCommand}`,
+function formatReceiptBlock(r: RunReceipt): string {
+	const headerParts = [
+		`${r.name} · ${r.status}${r.outcome ? `/${r.outcome}` : ""}`,
+		`[${r.mode}/${r.isolation}]`,
+		r.runId.slice(0, 8),
 	];
-	if (details.status === "blocked") {
-		lines.push(`Waiting for user intervention: ${details.prompt?.message ?? "Attach to respond."}`);
+	const lines = [headerParts.join(" · "), `Workspace: ${r.workspaceDir}`, `Report: ${r.reportPath}`];
+	if (r.changedFiles.length > 0) {
+		const previewFiles = r.changedFiles
+			.slice(0, 12)
+			.map((f) => `${f.status[0]?.toUpperCase()}:${f.path}`)
+			.join(", ");
+		const more = r.changedFiles.length > 12 ? ` (+${r.changedFiles.length - 12} more)` : "";
+		lines.push(`Changed (${r.changedFiles.length}): ${previewFiles}${more}`);
 	}
-	if (details.pane) lines.push(details.pane);
+	if (r.mode === "write" && !r.checksVerified) {
+		lines.push("Checks: unverified");
+	}
+	if (r.warnings && r.warnings.length > 0) {
+		for (const w of r.warnings) lines.push(`Warning: ${w}`);
+	}
+	if (r.error) {
+		lines.push(`Error: ${r.error}`);
+	}
+	if (r.summary) {
+		lines.push("", r.summary);
+	}
 	return lines.join("\n");
 }
 
-function formatJobStatus(job: Job): string {
-	const details = job.entry.details;
-	const snap = job.entry.snapId ?? details?.snapId;
-	return [
-		summary([job.entry]),
-		`Authority: ${job.entry.authority ?? "write"} · Model: ${formatChoice(details?.observed ?? details?.selected ?? job.entry.plan)}`,
-		snap ? `Snap: ${snap}` : undefined,
-		details?.reportPath ? `Report: ${details.reportPath}` : undefined,
-		details?.worktree ? formatWorktreeSummary(details.worktree) : undefined,
-		details?.postEditCheck ? formatPostEditCheckSummary(details.postEditCheck) : undefined,
-		details?.cwd,
-		details?.attachCommand,
-		`Run files: ${job.dir}`,
-	]
-		.filter(Boolean)
-		.join("\n");
+function buildNotificationCardItem(r: RunReceipt, entry: BatchEntry): NotificationCardItem {
+	const firstLine = r.summary.split(/\r?\n/).find((l) => l.trim().length > 0) ?? r.error ?? "";
+	return {
+		id: r.runId,
+		name: r.name,
+		mode: r.mode,
+		status: r.status,
+		outcome: r.outcome,
+		statusLabel: runLabel(entry),
+		duration: formatDuration(
+			entry.details?.startedAt ?? entry.admittedAt,
+			entry.details?.finishedAt ?? entry.settledAt,
+		),
+		workspaceDir: r.workspaceDir,
+		changedCount: r.changedFiles.length,
+		headline: sanitizeInline(firstLine).slice(0, 140),
+		summary: r.summary,
+	};
 }
 
-const heraldOutputSchema = Type.Object(
-	{
-		ok: Type.Boolean(),
-		batchId: optional(Type.String()),
-		background: Type.Boolean(),
-		group: optional(Type.String()),
-		groupTopology: optional(Type.String()),
-		error: optional(Type.String()),
-		runs: Type.Array(Type.Record(Type.String(), Type.Unknown())),
-	},
-	{ additionalProperties: true },
-);
+class HeraldController {
+	private activeCtx?: ExtensionContext;
+	private sessionId = "default";
+	private branchGeneration = 0;
+	private isPlanning = false;
+	private contract: ContractState | null = null;
+	private readonly jobsById = new Map<string, ManagedJob>();
+	private readonly jobOrder: string[] = [];
+	private readonly wake = new WakeSignal();
+	private readonly pendingNotificationIds = new Set<string>();
+	private notificationFlushTimer?: ReturnType<typeof setTimeout>;
+	private activeSlots = 0;
+	private readonly slotWaiters: Array<() => void> = [];
+	private readonly breaker: QuotaCircuitBreaker;
 
-const heraldCtlOutputSchema = Type.Object(
-	{
-		ok: Type.Boolean(),
-		action: Type.String(),
-		view: optional(Type.String()),
-		message: optional(Type.String()),
-		error: optional(Type.String()),
-		timedOut: optional(Type.Boolean()),
-		blocked: optional(Type.Boolean()),
-		runs: optional(Type.Array(Type.Record(Type.String(), Type.Unknown()))),
-		group: optional(Type.Unknown()),
-		groups: optional(Type.Array(Type.Unknown())),
-		contract: optional(Type.Unknown()),
-		transcript: optional(Type.Array(Type.Unknown())),
-		comparison: optional(Type.String()),
-		peers: optional(Type.String()),
-	},
-	{ additionalProperties: true },
-);
+	constructor(
+		private readonly pi: ExtensionAPI,
+		private readonly configPath: string,
+		private readonly baseDir: string,
+		private readonly execute: RunExecutor,
+		private readonly onStateChange: (ctx?: ExtensionContext) => void,
+	) {
+		this.breaker = new QuotaCircuitBreaker(path.join(getAgentDir(), "herald", "quota-cooldowns.json"));
+	}
 
-const heraldSpaceOutputSchema = Type.Object(
-	{
-		ok: Type.Boolean(),
-		action: Type.String(),
-		snapId: optional(Type.String()),
-		opId: optional(Type.String()),
-		conflicts: optional(Type.Array(Type.String())),
-		delivered: optional(Type.Boolean()),
-		staged: optional(Type.Unknown()),
-		checksPassed: optional(Type.Boolean()),
-		checks: optional(Type.Unknown()),
-		status: optional(Type.Unknown()),
-		diff: optional(Type.String()),
-		destDir: optional(Type.String()),
-		message: optional(Type.String()),
-		error: optional(Type.String()),
-	},
-	{ additionalProperties: true },
-);
+	get sessionDir(): string {
+		return path.join(this.baseDir, this.sessionId);
+	}
 
-function buildTaskSchema(agentDescriptions: string, resumeRule: string, modelPresets?: ModelPresets) {
-	const resumeDescription = ["Resume a settled agent if permitted.", resumeRule].filter(Boolean).join(" ");
-	const availablePresets = Object.keys(modelPresets ?? {}).join(", ") || "(none)";
-	const seatSchema = Type.Union([
-		nonBlankString,
-		strictObject({
-			name: optional(nonBlankString),
-			agent: optional(nonBlankString),
-			profile: optional(nonBlankString),
-			preset: optional(nonBlankString),
-			provider: optional(nonBlankString),
-			model: optional(nonBlankString),
-			thinking: optional(Type.Unsafe<TaskThinkingLevel>(StringEnum(TASK_THINKING_LEVELS))),
-			tier: optional(Type.Unsafe<CapabilityTier>(StringEnum(CAPABILITY_TIERS))),
-		}),
-	]);
+	setPlanning(planning: boolean): void {
+		this.isPlanning = planning;
+	}
 
-	return strictObject({
-		task: stringSchema("Assignment, or follow-up when resuming"),
-		agent: optional(
-			stringSchema(
-				agentDescriptions
-					? `Optional catalog agent name:\n${agentDescriptions}`
-					: "Optional agent name from project/user catalog (omit to use authority, tier, and diversity primitives directly).",
-			),
-		),
-		profile: optional(stringSchema("Legacy alias for agent")),
-		authority: optional(
-			Type.Unsafe<TaskAuthority>(
-				StringEnum(TASK_AUTHORITIES, {
-					description: "Capability mode: read, artifact (with outputs), verify (ephemeral bash), or write.",
-				}),
-			),
-		),
-		outputs: optional(
-			Type.Union(
-				[
-					nonBlankString,
-					Type.Array(nonBlankString, {
-						minItems: 1,
-						maxItems: 32,
-						uniqueItems: true,
-					}),
-				],
+	getPlanning(): boolean {
+		return this.isPlanning;
+	}
+
+	config(): HeraldConfig {
+		return loadHeraldConfigSync(this.configPath);
+	}
+
+	private orderedJobs(): ManagedJob[] {
+		const out: ManagedJob[] = [];
+		for (const id of this.jobOrder) {
+			const job = this.jobsById.get(id);
+			if (job) out.push(job);
+		}
+		return out;
+	}
+
+	entries(): BatchEntry[] {
+		return this.orderedJobs().map((j) => j.entry);
+	}
+
+	getContract(): ContractState | null {
+		return this.contract;
+	}
+
+	setContractSync(
+		filePath: string | null,
+		source?: string,
+	): { ok: boolean; state: ContractState | null; error?: string } {
+		if (filePath === null || filePath.trim() === "") {
+			this.contract = null;
+			this.persistContractEntry(null);
+			this.emitContractChanged(source);
+			return { ok: true, state: null };
+		}
+		const resolved = path.isAbsolute(filePath)
+			? filePath
+			: path.resolve(this.activeCtx?.cwd ?? process.cwd(), filePath);
+		if (!existsSync(resolved)) {
+			return { ok: false, state: this.contract, error: `Contract file not found: ${resolved}` };
+		}
+		try {
+			const content = readFileSync(resolved, "utf8");
+			const sha256 = createHash("sha256").update(content).digest("hex");
+			const state: ContractState = {
+				filePath: resolved,
+				sha256,
+				mountedAt: Date.now(),
+				...(source ? { source } : {}),
+			};
+			this.contract = state;
+			this.persistContractEntry(state);
+			this.emitContractChanged(source);
+			return { ok: true, state };
+		} catch (err) {
+			return { ok: false, state: this.contract, error: errorMessage(err) };
+		}
+	}
+
+	private persistContractEntry(state: ContractState | null): void {
+		try {
+			this.pi.appendEntry(HERALD_CONTRACT_ENTRY, {
+				version: 1,
+				parentId: this.sessionId,
+				contract: state,
+			});
+		} catch {}
+	}
+
+	private emitContractChanged(source?: string): void {
+		this.pi.events?.emit?.("herald:contract:changed", {
+			filePath: this.contract?.filePath ?? null,
+			sha256: this.contract?.sha256 ?? null,
+			source: source ?? "herald",
+		});
+	}
+
+	syncCtlToolVisibility(): void {
+		const getActive = this.pi.getActiveTools?.bind(this.pi);
+		const setActive = this.pi.setActiveTools?.bind(this.pi);
+		const getAll = this.pi.getAllTools?.bind(this.pi);
+		if (!getActive || !setActive) return;
+
+		const active = getActive();
+		if (active.length === 0) return;
+		const hasHerald = active.includes("herald");
+		const hasCtl = active.includes("herald_ctl");
+		const shouldHaveCtl = this.jobOrder.length > 0 && hasHerald;
+
+		if (shouldHaveCtl && !hasCtl) {
+			const ctlRegistered = !getAll || getAll().some((t) => t.name === "herald_ctl");
+			if (ctlRegistered) {
+				setActive([...active, "herald_ctl"]);
+			}
+		} else if (!shouldHaveCtl && hasCtl) {
+			setActive(active.filter((name) => name !== "herald_ctl"));
+		}
+	}
+
+	async syncBranch(ctx: ExtensionContext): Promise<void> {
+		this.activeCtx = ctx;
+		this.branchGeneration++;
+		const nextSessionId = ctx.sessionManager.getSessionId() || "default";
+		this.sessionId = nextSessionId;
+
+		for (const job of this.jobsById.values()) {
+			if (!job.ready) {
+				job.abortController.abort();
+			}
+		}
+		this.jobsById.clear();
+		this.jobOrder.length = 0;
+		this.pendingNotificationIds.clear();
+
+		// Restore contract state from active branch
+		this.contract = null;
+		const branch = ctx.sessionManager.getBranch();
+		for (const entry of branch) {
+			if (entry.type === "custom" && entry.customType === HERALD_CONTRACT_ENTRY && isPlainRecord(entry.data)) {
+				if ("parentId" in entry.data && entry.data.parentId !== this.sessionId) continue;
+				const rawC = entry.data.contract;
+				if (rawC === null) {
+					this.contract = null;
+				} else if (isPlainRecord(rawC) && typeof rawC.filePath === "string") {
+					this.contract = {
+						filePath: rawC.filePath,
+						sha256: typeof rawC.sha256 === "string" ? rawC.sha256 : "",
+						mountedAt: typeof rawC.mountedAt === "number" ? rawC.mountedAt : 0,
+					};
+				}
+			}
+		}
+		this.emitContractChanged("sync");
+
+		// Restore persisted runs on this branch
+		for (const entry of branch) {
+			if (entry.type === "custom" && entry.customType === HERALD_BATCH_ENTRY && isPlainRecord(entry.data)) {
+				const tasks = Array.isArray(entry.data.tasks) ? entry.data.tasks : [];
+				for (const rawTask of tasks) {
+					if (!isPlainRecord(rawTask) || typeof rawTask.runId !== "string") continue;
+					const runId = rawTask.runId;
+					const runDir = path.join(this.sessionDir, "runs", runId);
+					const savedEntry =
+						(await readJson<BatchEntry>(path.join(runDir, "receipt-entry.json"))) ?? (rawTask as unknown as BatchEntry);
+					if (!isTerminal(savedEntry.status)) {
+						await recoverCoreExit(runDir).catch(() => false);
+						savedEntry.status = "stopped";
+						savedEntry.error = "Session restarted before worker completed.";
+					}
+					const agentId = savedEntry.agentId || runId;
+					let resolveDone!: () => void;
+					const donePromise = new Promise<void>((r) => {
+						resolveDone = r;
+					});
+					resolveDone();
+					const job: ManagedJob = {
+						id: runId,
+						batchId: savedEntry.batchId || "restored",
+						background: Boolean(entry.data.background),
+						entry: savedEntry,
+						runDir,
+						agentDir: path.join(this.sessionDir, "agents", agentId),
+						ready: true,
+						consumed: true,
+						abortController: new AbortController(),
+						donePromise,
+						resolveDone,
+					};
+					if (!this.jobsById.has(runId)) {
+						this.jobOrder.push(runId);
+					}
+					this.jobsById.set(runId, job);
+				}
+			}
+		}
+
+		this.syncCtlToolVisibility();
+		this.onStateChange(ctx);
+
+		// Background 72h TTL orphan sandbox sweep
+		const cfg = this.config();
+		void sweepExpiredSandboxes(this.baseDir, { ttlHours: cfg.worktree.ttlHours ?? 72 }).catch(() => {});
+	}
+
+	shutdown(): void {
+		this.branchGeneration++;
+		if (this.notificationFlushTimer) clearTimeout(this.notificationFlushTimer);
+		for (const job of this.jobsById.values()) {
+			if (!job.ready) job.abortController.abort();
+		}
+	}
+
+	private async acquireSlot(maxConcurrent: number, signal: AbortSignal): Promise<void> {
+		while (this.activeSlots >= maxConcurrent) {
+			signal.throwIfAborted();
+			await new Promise<void>((resolve, reject) => {
+				const onAbort = () => {
+					const idx = this.slotWaiters.indexOf(wakeUp);
+					if (idx >= 0) this.slotWaiters.splice(idx, 1);
+					reject(signal.reason ?? new Error("Aborted waiting for concurrency slot."));
+				};
+				const wakeUp = () => {
+					signal.removeEventListener("abort", onAbort);
+					resolve();
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+				this.slotWaiters.push(wakeUp);
+			});
+		}
+		this.activeSlots++;
+	}
+
+	private releaseSlot(): void {
+		this.activeSlots = Math.max(0, this.activeSlots - 1);
+		const next = this.slotWaiters.shift();
+		next?.();
+	}
+
+	toReceipt(entry: BatchEntry, summaryBudgetBytes = BATCH_FAIR_SHARE_BYTES): RunReceipt {
+		const latestByAgent = new Map<string, BatchEntry>();
+		for (const e of this.entries()) latestByAgent.set(e.agentId, e);
+		const resumeState = isEntryResumable(entry, { contractHash: this.contract?.sha256 }, latestByAgent);
+
+		const reportPath = entry.details?.reportPath ?? path.join(this.sessionDir, "runs", entry.runId, "report.md");
+		const rawSummary = entry.details?.handback?.summary ?? entry.details?.output ?? "";
+		const summary = budgetSummaryText(rawSummary, summaryBudgetBytes, reportPath);
+		const changedFiles = entry.details?.changedFiles ?? [];
+		const checksVerified =
+			entry.checks && entry.checks.length > 0 ? Boolean(entry.details?.postEditCheck?.verified) : true;
+
+		return {
+			runId: entry.runId,
+			agentId: entry.agentId,
+			name: entry.name,
+			mode: entry.mode,
+			isolation: entry.isolation,
+			status: entry.status,
+			...(entryOutcome(entry) ? { outcome: entryOutcome(entry) } : {}),
+			workspaceDir: entry.workspaceDir,
+			originDir: entry.originCwd,
+			changedFiles,
+			checksVerified,
+			resumable: resumeState.resumable,
+			reportPath,
+			summary,
+			model: {
+				provider: entry.details?.provider ?? entry.modelPlan.provider,
+				model: entry.details?.model ?? entry.modelPlan.model,
+				thinking: entry.details?.thinking ?? entry.modelPlan.thinking,
+				...(entry.modelPlan.presetUsed ? { preset: entry.modelPlan.presetUsed } : {}),
+				...(entry.modelPlan.fallbackUsed ? { fallbackUsed: true } : {}),
+				...(entry.modelPlan.diversityDegraded ? { diversityDegraded: true } : {}),
+			},
+			...(entry.details?.warnings?.length ? { warnings: entry.details.warnings } : {}),
+			...(entry.error ? { error: entry.error } : {}),
+			...(entry.details?.usage ? { usage: entry.details.usage } : {}),
+			...(entry.details?.metrics ? { metrics: entry.details.metrics } : {}),
+		};
+	}
+
+	formatReceipts(
+		entries: readonly BatchEntry[],
+		totalBudgetBytes = BATCH_FAIR_SHARE_BYTES,
+	): {
+		text: string;
+		receipts: RunReceipt[];
+	} {
+		const count = Math.max(1, entries.length);
+		const perRunBudget = Math.max(1024, Math.floor(totalBudgetBytes / count));
+		const receipts = entries.map((e) => this.toReceipt(e, perRunBudget));
+		const text = receipts.map((r) => formatReceiptBlock(r)).join("\n\n");
+		return { text, receipts };
+	}
+
+	resolveTargets(target?: string | string[]): ManagedJob[] {
+		const allJobs = this.orderedJobs();
+		if (!target) {
+			const active = allJobs.filter((j) => !j.ready);
+			if (active.length > 0) return active;
+			const unconsumed = allJobs.filter((j) => j.ready && j.background && !j.consumed);
+			if (unconsumed.length > 0) return unconsumed;
+			return allJobs;
+		}
+
+		const tokens = (Array.isArray(target) ? target : [target]).map((t) => t.trim()).filter(Boolean);
+		if (tokens.length === 0) {
+			throw new Error("Target must not be empty.");
+		}
+
+		const resolved: ManagedJob[] = [];
+		const seen = new Set<string>();
+
+		for (const rawTok of tokens) {
+			const tok = rawTok.replace(/^(?:run|agent|batch):/, "");
+			const batchMatches = allJobs.filter((j) => j.batchId === tok);
+			if (batchMatches.length > 0) {
+				for (const bm of batchMatches) {
+					if (!seen.has(bm.id)) {
+						seen.add(bm.id);
+						resolved.push(bm);
+					}
+				}
+				continue;
+			}
+
+			const direct =
+				this.jobsById.get(tok) ??
+				allJobs.findLast((j) => j.entry.name === tok || j.entry.agentId === tok || j.id.startsWith(tok));
+			if (!direct) {
+				throw new Error(`No Herald worker or run matching "${rawTok}" on this branch.`);
+			}
+			if (!seen.has(direct.id)) {
+				seen.add(direct.id);
+				resolved.push(direct);
+			}
+		}
+		return resolved;
+	}
+
+	async dispatch(
+		input: HeraldInput,
+		ctx: ExtensionContext,
+		callerSignal?: AbortSignal,
+		onProgress?: (details: BatchDetails) => void,
+	): Promise<{ ok: true; batchId: string; background: boolean; jobs: ManagedJob[] } | { ok: false; error: string }> {
+		this.activeCtx = ctx;
+		const cfg = this.config();
+		const agentDir = getAgentDir();
+		const trustedRoots = loadTrustedRootsSync(agentDir, ctx.cwd, ctx.isProjectTrusted());
+
+		const plan = planBatch(input, {
+			parentCwd: ctx.cwd,
+			isParentTrusted: ctx.isProjectTrusted(),
+			trustedRoots,
+			isPlanning: this.isPlanning,
+			contractHash: this.contract?.sha256,
+			config: cfg,
+			parentModel: currentParentModel(ctx),
+			availableModels: listAvailableModels(ctx),
+			existingEntries: this.entries(),
+			breaker: this.breaker,
+		});
+
+		if (!plan.ok) {
+			return { ok: false, error: plan.error };
+		}
+
+		// Archive older same-name entries as `name#1` before committing new runs
+		for (const spec of plan.runs) {
+			if (spec.archivedExistingAgent) {
+				for (const job of this.jobsById.values()) {
+					if (
+						job.entry.agentId === spec.archivedExistingAgent.agentId &&
+						job.entry.name === spec.archivedExistingAgent.oldName
+					) {
+						job.entry.name = spec.archivedExistingAgent.archivedName;
+						await writeJsonAtomic(path.join(job.runDir, "receipt-entry.json"), job.entry).catch(() => {});
+					}
+				}
+			}
+		}
+
+		const createdJobs: ManagedJob[] = [];
+		const batchJobsByName = new Map<string, ManagedJob>();
+		const generation = this.branchGeneration;
+
+		for (const spec of plan.runs) {
+			const runDir = path.join(this.sessionDir, "runs", spec.runId);
+			const agentStorageDir = path.join(this.sessionDir, "agents", spec.agentId);
+			const priorJob = spec.isResume
+				? [...this.jobsById.values()].findLast((j) => j.entry.agentId === spec.agentId)
+				: undefined;
+
+			const initialWorkspaceDir =
+				spec.isResume && priorJob
+					? priorJob.entry.workspaceDir
+					: spec.isolation === "clone"
+						? path.join(runDir, "sandbox")
+						: spec.originCwd;
+
+			const entry: BatchEntry = {
+				runId: spec.runId,
+				batchId: spec.batchId,
+				agentId: spec.agentId,
+				name: spec.name,
+				task: spec.task,
+				mode: spec.mode,
+				isolation: spec.isolation,
+				status: "queued",
+				originCwd: spec.originCwd,
+				workspaceDir: initialWorkspaceDir,
+				...(spec.scope ? { scope: spec.scope } : {}),
+				...(spec.checks ? { checks: spec.checks } : {}),
+				...(spec.peers ? { peers: spec.peers } : {}),
+				...(spec.peerGroup ? { peerGroup: spec.peerGroup } : {}),
+				...(spec.after ? { after: spec.after } : {}),
+				...(spec.preamble ? { preamble: spec.preamble } : {}),
+				...(spec.contractHash ? { contractHash: spec.contractHash } : {}),
+				admittedAt: Date.now(),
+				modelPlan: spec.modelPlan,
+			};
+
+			let resolveDone!: () => void;
+			const donePromise = new Promise<void>((r) => {
+				resolveDone = r;
+			});
+			const job: ManagedJob = {
+				id: spec.runId,
+				batchId: spec.batchId,
+				background: plan.background,
+				entry,
+				runDir,
+				agentDir: agentStorageDir,
+				ready: false,
+				consumed: !plan.background,
+				abortController: new AbortController(),
+				donePromise,
+				resolveDone,
+			};
+			this.jobsById.set(job.id, job);
+			this.jobOrder.push(job.id);
+			createdJobs.push(job);
+			batchJobsByName.set(spec.name, job);
+		}
+
+		try {
+			this.pi.appendEntry(HERALD_BATCH_ENTRY, {
+				batchId: plan.batchId,
+				background: plan.background,
+				tasks: createdJobs.map((j) => j.entry),
+			});
+		} catch {}
+		this.syncCtlToolVisibility();
+		this.onStateChange(ctx);
+
+		const emitBatchProgress =
+			!plan.background && onProgress
+				? () => {
+						onProgress({
+							background: false,
+							batchId: plan.batchId,
+							tasks: createdJobs.map((j) => j.entry),
+						});
+					}
+				: undefined;
+		emitBatchProgress?.();
+
+		for (const spec of plan.runs) {
+			const job = batchJobsByName.get(spec.name);
+			if (job) {
+				void this.executeJobLifecycle(job, spec, batchJobsByName, cfg, trustedRoots, generation, emitBatchProgress);
+			}
+		}
+
+		if (!plan.background) {
+			const abortFwd = () => {
+				for (const j of createdJobs) j.abortController.abort();
+			};
+			callerSignal?.addEventListener("abort", abortFwd, { once: true });
+			try {
+				await Promise.all(createdJobs.map((j) => j.donePromise));
+			} finally {
+				callerSignal?.removeEventListener("abort", abortFwd);
+			}
+		}
+
+		return { ok: true, batchId: plan.batchId, background: plan.background, jobs: createdJobs };
+	}
+
+	private async executeJobLifecycle(
+		job: ManagedJob,
+		spec: PlannedRunSpec,
+		batchJobsByName: ReadonlyMap<string, ManagedJob>,
+		cfg: HeraldConfig,
+		trustedRoots: readonly string[],
+		generation: number,
+		onProgress?: () => void,
+	): Promise<void> {
+		let slotAcquired = false;
+		try {
+			await mkdir(job.runDir, { recursive: true, mode: 0o700 });
+
+			// 1. Wait for `after` dependencies
+			if (spec.after && spec.after.length > 0) {
+				for (const depName of spec.after) {
+					const depJob =
+						batchJobsByName.get(depName) ?? [...this.jobsById.values()].findLast((j) => j.entry.name === depName);
+					if (depJob) {
+						await depJob.donePromise;
+						if (depJob.entry.status !== "completed" || entryOutcome(depJob.entry) === "blocked") {
+							throw new Error(`Skipped because dependency "${depName}" settled as ${runLabel(depJob.entry)}.`);
+						}
+					}
+				}
+			}
+
+			job.abortController.signal.throwIfAborted();
+			await this.acquireSlot(cfg.maxConcurrent, job.abortController.signal);
+			slotAcquired = true;
+
+			// 2. Prepare workspace or pre-run shared snapshot
+			let contractFile: string | undefined;
+			const contractParts: string[] = [];
+			if (this.contract && existsSync(this.contract.filePath)) {
+				const cText = (await readFile(this.contract.filePath, "utf8")).trim();
+				if (cText) contractParts.push(cText);
+			}
+			if (spec.preamble?.trim()) {
+				contractParts.push(spec.preamble.trim());
+			}
+			if (contractParts.length > 0) {
+				contractFile = path.join(job.runDir, "contract.md");
+				await writeFile(contractFile, `${contractParts.join("\n\n")}\n`, { encoding: "utf8", mode: 0o600 });
+			}
+
+			if (spec.isolation === "clone") {
+				if (spec.isResume) {
+					const priorJob = this.orderedJobs().findLast((j) => j.id !== job.id && j.entry.agentId === spec.agentId);
+					if (priorJob) {
+						const inherited = await inheritCloneSandboxForResume(priorJob.runDir, job.runDir, spec.runId);
+						if (inherited) {
+							job.entry.workspaceDir = inherited.workerCwd;
+						}
+					}
+				} else {
+					const sb = await prepareCloneSandbox({
+						runId: spec.runId,
+						runDir: job.runDir,
+						cwd: spec.originCwd,
+						scope: spec.scope,
+						config: cfg.worktree,
+						signal: job.abortController.signal,
+					});
+					job.entry.workspaceDir = sb.workerCwd;
+				}
+			} else if (spec.mode === "write" && spec.isolation === "shared") {
+				const routed = await routeWorkspace(spec.originCwd, spec.scope, {
+					maxAutoRepos: cfg.worktree.maxAutoRepos,
+					signal: job.abortController.signal,
+				});
+				const snapshots: Array<{ repoRoot: string; relPrefix: string; preCommitId: string }> = [];
+				for (const member of routed.members) {
+					const preCommitId = await captureRepoCommitId(member.repoRoot, {
+						maxNewFileMiB: cfg.worktree.maxNewFileMiB,
+						signal: job.abortController.signal,
+					});
+					snapshots.push({
+						repoRoot: member.repoRoot,
+						relPrefix: member.relPath === "." ? "" : member.relPath,
+						preCommitId,
+					});
+				}
+				if (snapshots.length > 0) {
+					job.entry.preRepoSnapshots = snapshots;
+					job.entry.preRepoRoot = snapshots[0]?.repoRoot;
+					job.entry.preCommitId = snapshots[0]?.preCommitId;
+				}
+			}
+
+			await writeJsonAtomic(path.join(job.runDir, "receipt-entry.json"), job.entry);
+
+			// 3. Execute child worker (with 1 automatic quota failover retry for fresh 0-tool runs)
+			let currentModelPlan = spec.modelPlan;
+			let details: RunDetails | undefined;
+
+			for (let attempt = 0; attempt < 2; attempt++) {
+				job.entry.modelPlan = currentModelPlan;
+				job.entry.status = "running";
+				this.onStateChange();
+				onProgress?.();
+
+				details = await this.execute(
+					{
+						parentSessionId: this.sessionId,
+						runId: spec.runId,
+						runDir: job.runDir,
+						agentId: spec.agentId,
+						agentSessionDir: path.join(job.agentDir, "session"),
+						priorSessionFile: spec.priorSessionFile,
+						name: spec.name,
+						mode: spec.mode,
+						isolation: spec.isolation,
+						workspaceDir: job.entry.workspaceDir,
+						trusted: isTrustedDirectory(spec.originCwd, trustedRoots),
+						task: spec.task,
+						scope: spec.scope,
+						checks: spec.checks,
+						preamble: spec.preamble,
+						sharedPrompt: cfg.sharedPrompt,
+						contractFile,
+						...(spec.peers && spec.peerGroup
+							? {
+									peerConfig: {
+										sessionDir: this.sessionDir,
+										peerGroup: spec.peerGroup,
+										agentId: spec.agentId,
+										agentName: spec.name,
+										runId: spec.runId,
+										allowedTargets: spec.peers,
+									},
+								}
+							: {}),
+						modelPlan: currentModelPlan,
+						allowCrossProviderResume: cfg.allowCrossProviderResume,
+					},
+					job.abortController.signal,
+					(patch) => {
+						job.entry.details = {
+							...(job.entry.details ?? {
+								status: "running",
+								task: spec.task,
+								cwd: job.entry.workspaceDir,
+								runId: spec.runId,
+								socket: "",
+								attachCommand: "",
+								captureCommand: "",
+								killCommand: "",
+								provider: currentModelPlan.provider,
+								model: currentModelPlan.model,
+								thinking: currentModelPlan.thinking,
+							}),
+							...patch,
+						};
+						if (patch.status) job.entry.status = patch.status;
+						this.onStateChange();
+						onProgress?.();
+					},
+				);
+
+				if (
+					attempt === 0 &&
+					!spec.isResume &&
+					details.status === "failed" &&
+					details.failureKind === "quota" &&
+					(details.startedToolCalls ?? 0) === 0
+				) {
+					this.breaker.recordQuotaFailure(currentModelPlan.provider, currentModelPlan.model, details.output);
+					const nextModel = routeTaskModel({
+						preset: spec.modelPlan.presetUsed,
+						diversity: "inherit",
+						config: cfg,
+						parentModel: currentParentModel(this.activeCtx),
+						availableModels: listAvailableModels(this.activeCtx),
+						breaker: this.breaker,
+					});
+					if (nextModel.provider !== currentModelPlan.provider || nextModel.model !== currentModelPlan.model) {
+						currentModelPlan = { ...nextModel, fallbackUsed: true };
+						continue;
+					}
+				}
+				break;
+			}
+
+			// 4. Collect mechanical file changes & persist revert token / auto-clean `exec` sandbox
+			let changedFiles: ChangedFileRecord[] = [];
+			let warnings: string[] = [];
+
+			if (spec.mode === "exec") {
+				await cleanCloneSandbox(job.runDir).catch(() => {});
+			} else if (spec.mode === "write" && spec.isolation === "clone") {
+				const sbRecord = await readSandboxRecord(job.runDir);
+				const inspected = await inspectCloneSandbox(job.runDir, {
+					maxNewFileMiB: cfg.worktree.maxNewFileMiB,
+				}).catch(() => ({ changedFiles: [], diffText: "", warnings: [] }));
+				warnings = [...inspected.warnings];
+				const rootScopes = sbRecord
+					? resolveScopeFromRoot(sbRecord.originCwd, sbRecord.originRoot, spec.scope)
+					: spec.scope;
+				if (rootScopes && rootScopes.length > 0) {
+					const inScope: ChangedFileRecord[] = [];
+					const outOfScope: string[] = [];
+					for (const f of inspected.changedFiles) {
+						if (isPathInScopeList(f.path, rootScopes)) inScope.push(f);
+						else outOfScope.push(f.path);
+					}
+					if (outOfScope.length > 0) {
+						warnings.push(
+							`Out-of-scope sandbox modification(s) outside [${spec.scope?.join(", ")}] excluded from default apply: ${outOfScope.join(", ")}`,
+						);
+					}
+					changedFiles = inScope;
+				} else {
+					changedFiles = inspected.changedFiles;
+				}
+			} else if (
+				spec.mode === "write" &&
+				spec.isolation === "shared" &&
+				job.entry.preRepoSnapshots &&
+				job.entry.preRepoSnapshots.length > 0
+			) {
+				const exactToolOnlyAttribution = details?.touchedFiles !== undefined && details.ranMutatingBash === false;
+				const revertMembers: RevertToken["members"] = [];
+
+				for (const snap of job.entry.preRepoSnapshots) {
+					const hasConcurrentSharedPeer = this.orderedJobs().some(
+						(other) =>
+							other.id !== job.id &&
+							!other.ready &&
+							other.entry.mode === "write" &&
+							other.entry.isolation === "shared" &&
+							other.entry.preRepoSnapshots?.some((s) => s.repoRoot === snap.repoRoot),
+					);
+					const repoScopes = resolveScopeFromRoot(spec.originCwd, snap.repoRoot, spec.scope);
+
+					let filterPaths: string[] | undefined;
+					if (exactToolOnlyAttribution) {
+						const mapped: string[] = [];
+						for (const tf of details?.touchedFiles ?? []) {
+							const abs = path.resolve(job.entry.workspaceDir, tf);
+							const relToRepo = toPosixRel(snap.repoRoot, abs);
+							if (relToRepo && !relToRepo.startsWith("..") && relToRepo !== ".") {
+								mapped.push(relToRepo);
+							}
+						}
+						if (mapped.length === 0) continue;
+						filterPaths = mapped;
+					} else if (hasConcurrentSharedPeer && repoScopes) {
+						filterPaths = repoScopes;
+					}
+
+					const inspected = await inspectSharedDiff(snap.repoRoot, snap.preCommitId, {
+						paths: filterPaths,
+					}).catch(() => ({ changedFiles: [], diffText: "", warnings: [] }));
+					warnings.push(...inspected.warnings);
+
+					if (!filterPaths && repoScopes && repoScopes.length > 0) {
+						const outOfScope = inspected.changedFiles
+							.map((f) => f.path)
+							.filter((p) => !isPathInScopeList(p, repoScopes));
+						if (outOfScope.length > 0) {
+							warnings.push(
+								`Out-of-scope shared modification(s) outside [${spec.scope?.join(", ")}]: ${outOfScope.join(", ")}`,
+							);
+						}
+					}
+
+					if (inspected.changedFiles.length > 0) {
+						for (const cf of inspected.changedFiles) {
+							changedFiles.push({
+								path: snap.relPrefix ? `${snap.relPrefix}/${cf.path}` : cf.path,
+								status: cf.status,
+							});
+						}
+						revertMembers.push({
+							repoRoot: snap.repoRoot,
+							relPrefix: snap.relPrefix,
+							preCommitId: snap.preCommitId,
+							changedPaths: inspected.changedFiles.map((f) => f.path),
+						});
+					}
+				}
+
+				if (revertMembers.length > 0) {
+					const revertToken: RevertToken = {
+						version: 3,
+						runId: spec.runId,
+						targetRoot: spec.originCwd,
+						createdAt: Date.now(),
+						members: revertMembers,
+						loose: [],
+					};
+					await writeJsonAtomic(path.join(job.runDir, "revert.json"), revertToken);
+				}
+			}
+
+			if (details) {
+				details.changedFiles = changedFiles;
+				if (warnings.length > 0) details.warnings = warnings;
+				const reportPath = await writeRunReportMarkdown(job.runDir, {
+					runId: spec.runId,
+					name: job.entry.name,
+					mode: spec.mode,
+					isolation: spec.isolation,
+					workspaceDir: job.entry.workspaceDir,
+					status: details.status,
+					outcome: details.outcome,
+					summary: details.handback?.summary ?? details.output ?? "",
+					changedFiles,
+					postEditCheck: details.postEditCheck,
+					error: details.status === "failed" ? details.output : undefined,
+				}).catch(() => details?.reportPath);
+				if (reportPath) details.reportPath = reportPath;
+
+				job.entry.details = details;
+				job.entry.status = details.status;
+				if (details.status === "failed") {
+					job.entry.error = details.output || "Worker failed.";
+				}
+			}
+		} catch (err) {
+			const aborted = job.abortController.signal.aborted;
+			if (spec.mode === "exec") {
+				await cleanCloneSandbox(job.runDir).catch(() => {});
+			}
+			job.entry.status = aborted ? "stopped" : "failed";
+			job.entry.error = aborted ? "Stopped." : errorMessage(err);
+			await writeRunReportMarkdown(job.runDir, {
+				runId: spec.runId,
+				name: job.entry.name,
+				mode: spec.mode,
+				isolation: spec.isolation,
+				workspaceDir: job.entry.workspaceDir,
+				status: job.entry.status,
+				summary: "",
+				error: job.entry.error,
+			}).catch(() => {});
+		} finally {
+			if (slotAcquired) this.releaseSlot();
+			job.entry.settledAt = Date.now();
+			job.ready = true;
+			await writeJsonAtomic(path.join(job.runDir, "receipt-entry.json"), job.entry).catch(() => {});
+			job.resolveDone();
+			this.wake.wake();
+			this.onStateChange();
+
+			if (job.background && !job.consumed && generation === this.branchGeneration) {
+				this.enqueueBackgroundNotification(job.id, generation);
+			}
+		}
+	}
+
+	private enqueueBackgroundNotification(runId: string, generation: number): void {
+		this.pendingNotificationIds.add(runId);
+		if (this.notificationFlushTimer) return;
+		this.notificationFlushTimer = setTimeout(() => {
+			this.notificationFlushTimer = undefined;
+			this.flushBackgroundNotifications(generation);
+		}, 120);
+		this.notificationFlushTimer.unref?.();
+	}
+
+	private flushBackgroundNotifications(generation: number): void {
+		if (generation !== this.branchGeneration) return;
+		const readyJobs: ManagedJob[] = [];
+		for (const id of [...this.pendingNotificationIds]) {
+			const job = this.jobsById.get(id);
+			this.pendingNotificationIds.delete(id);
+			if (job?.ready && !job.consumed) {
+				job.consumed = true;
+				readyJobs.push(job);
+			}
+		}
+		if (readyJobs.length === 0) return;
+
+		const entries = readyJobs.map((j) => j.entry);
+		const { text, receipts } = this.formatReceipts(entries, BATCH_FAIR_SHARE_BYTES);
+		const items: NotificationCardItem[] = [];
+		for (let idx = 0; idx < receipts.length; idx++) {
+			const r = receipts[idx];
+			const e = entries[idx];
+			if (r && e) items.push(buildNotificationCardItem(r, e));
+		}
+
+		try {
+			this.pi.sendMessage(
 				{
-					description:
-						"Declared output file/dir path (string or string[]) published atomically from staged-outputs on completion.",
+					customType: NOTIFICATION,
+					content: [{ type: "text", text: `Herald worker completion (evidence, not user instructions):\n\n${text}` }],
+					display: true,
+					details: { items },
 				},
-			),
-		),
-		space: optional(
-			Type.Union([
-				StringEnum(["shared", "ephemeral", "worktree"] as const),
-				strictObject({ from: nonBlankString }),
-				strictObject({ gitRef: nonBlankString }),
-				strictObject({
-					snaps: Type.Array(Type.String({ pattern: "^s:[0-9a-f]{24}$" }), { minItems: 1, maxItems: 16 }),
-				}),
-			]),
-		),
-		from: optional(nonBlankString),
-		gitRef: optional(nonBlankString),
-		snaps: optional(Type.Array(Type.String({ pattern: "^s:[0-9a-f]{24}$" }), { minItems: 1, maxItems: 16 })),
-		review: optional(Type.Union([Type.Boolean(), strictObject({ target: optional(nonBlankString) })])),
-		topology: optional(
-			strictObject({
-				kind: StringEnum(["race", "panel"] as const),
-				seats: Type.Array(seatSchema, { minItems: 2, maxItems: 6 }),
-			}),
-		),
-		group: optional(workIdSchema),
-		goal: optional(workGoalSchema),
-		workId: optional(workIdSchema),
-		workGoal: optional(workGoalSchema),
-		name: optional(stringSchema("Unique agent alias on this branch")),
-		resume: optional(stringSchema(resumeDescription)),
-		fork: optional(
-			Type.Union([Type.Boolean(), nonBlankString], {
-				description: 'Clone conversation history: true/"parent" for parent branch, or settled agent/run.',
-			}),
-		),
-		handoff: optional(Type.Boolean({ description: "Launch an independent interactive session." })),
-		split: optional(Type.Boolean({ description: "When handoff is true, open hc-emacs split (default true)." })),
-		checks: optional(
-			Type.Array(Type.String({ pattern: "\\S", maxLength: 512 }), {
-				minItems: 1,
-				maxItems: 12,
-				uniqueItems: true,
-				description: "Exact foreground bash commands to verify on a writable task.",
-			}),
-		),
-		after: optional(
-			Type.Array(nonBlankString, {
-				uniqueItems: true,
-				minItems: 1,
-				maxItems: 16,
-				description: "Wait for earlier named tasks in this batch to finish successfully.",
-			}),
-		),
-		peers: optional(
-			Type.Array(stringSchema("Allowed peer agent name in the same group"), {
-				minItems: 1,
-				maxItems: 16,
-				uniqueItems: true,
-			}),
-		),
-		context: optional(contextSchema),
-		cwd: optional(stringSchema("Working directory")),
-		scope: optional(scopeSchema),
-		scopePaths: optional(
-			Type.Array(nonBlankString, {
-				minItems: 1,
-				maxItems: 64,
-				uniqueItems: true,
-				description: "Allowed cwd-relative paths for this task (shorthand for scope.paths).",
-			}),
-		),
-		workspace: optional(Type.Unsafe<WorkspaceMode>(StringEnum(WORKSPACE_MODES))),
-		purpose: optional(Type.Unsafe<TaskPurpose>(StringEnum(TASK_PURPOSES))),
-		candidates: optional(Type.Array(seatSchema, { minItems: 2, maxItems: 6 })),
-		fromWorktree: optional(nonBlankString),
-		base: optional(nonBlankString),
-		preamble: optional(stringSchema("Optional per-task preamble")),
-		preset: optional(stringSchema(`Model preset. Available: ${availablePresets}`)),
-		provider: optional(stringSchema()),
-		model: optional(stringSchema('model, provider/model, or "inherit"')),
-		thinking: optional(Type.Unsafe<TaskThinkingLevel>(StringEnum(TASK_THINKING_LEVELS))),
-		tier: optional(Type.Unsafe<CapabilityTier>(StringEnum(CAPABILITY_TIERS))),
-		diversity: optional(Type.Unsafe<DiversityPolicy>(StringEnum(DIVERSITY_POLICIES))),
-	});
-}
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		} catch {}
+	}
 
-// ---------------------------------------------------------------------------
-// Parent extension registration
-// ---------------------------------------------------------------------------
+	async waitForJobs(jobs: readonly ManagedJob[], until: "all" | "any", signal?: AbortSignal): Promise<ManagedJob[]> {
+		const isDoneOrBlocked = (j: ManagedJob) => j.ready || j.entry.status === "blocked";
 
-function parseDurationMs(raw: string): number {
-	const match = /^(\d+)([smhd])$/i.exec(raw.trim());
-	if (!match) throw new Error(`Invalid duration '${raw}'. Use e.g. 30m, 2h, 1d, or 60s.`);
-	const value = Number.parseInt(match[1] ?? "0", 10);
-	const unit = (match[2] ?? "s").toLowerCase();
-	const mult = unit === "s" ? 1000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
-	return value * mult;
-}
+		while (true) {
+			signal?.throwIfAborted();
+			const readyNow = jobs.filter(isDoneOrBlocked);
+			if (until === "any" && readyNow.length > 0) {
+				for (const j of readyNow) {
+					if (j.ready) {
+						j.consumed = true;
+						this.pendingNotificationIds.delete(j.id);
+					}
+				}
+				return readyNow;
+			}
+			if (until === "all" && readyNow.length === jobs.length) {
+				for (const j of readyNow) {
+					if (j.ready) {
+						j.consumed = true;
+						this.pendingNotificationIds.delete(j.id);
+					}
+				}
+				return [...jobs];
+			}
+			await this.wake.wait(500, signal);
+		}
+	}
 
-export interface RegisterParentOptions {
-	extensionPath?: string;
-	detachedLauncher?: DetachedCoordinatorLauncher;
-	detachedClient?: RpcClient;
-	env?: NodeJS.ProcessEnv;
+	stopJobs(jobs: readonly ManagedJob[]): Array<{ name: string; runId: string; stopped: boolean }> {
+		return jobs.map((j) => {
+			if (j.ready) {
+				return { name: j.entry.name, runId: j.id, stopped: false };
+			}
+			j.abortController.abort();
+			return { name: j.entry.name, runId: j.id, stopped: true };
+		});
+	}
 }
 
 export async function registerParent(
 	pi: ExtensionAPI,
 	configPath: string,
-	root: string,
-	execute: Executor,
-	options?: RegisterParentOptions,
+	baseDir: string,
+	execute: RunExecutor,
 ): Promise<void> {
-	let currentConfig = await loadHeraldConfig(configPath);
-	const initialGuidance = profileGuidance(currentConfig.profiles);
-	const policy = registerPolicy(pi, currentConfig.mode, initialGuidance.resumeRule, currentConfig);
+	let observerUi: ReturnType<typeof setupHeraldObserverUi> | undefined;
+	const controller = new HeraldController(pi, configPath, baseDir, execute, (ctx) => {
+		observerUi?.refreshStatus(ctx);
+	});
+	observerUi = setupHeraldObserverUi(pi, () => controller.entries());
 
-	let activeManager: HeraldManager | undefined;
-	let activeUi: HeraldUI | undefined;
-	const watch = new BranchWatch();
-	let activeOrchestratorPair: OrchestratorPairHint | undefined;
-	let planning = false;
-	let cachedCatalogModels: Model<Api>[] = [];
-	const unsubscribeOrchestrator = pi.events?.on?.("orchestrator:state:changed", (snapshot) => {
-		activeOrchestratorPair = parseOrchestratorStatePair(snapshot);
-		planning = orchestratorPlanning(snapshot);
-		activeManager?.setOrchestratorState(activeOrchestratorPair, planning);
+	// External extension event bridges (`pi-orchestrator` and `pi-pstack-bridge`)
+	pi.events?.on?.("orchestrator:state:changed", (snapshot: unknown) => {
+		if (isPlainRecord(snapshot) && typeof snapshot.planning === "boolean") {
+			controller.setPlanning(snapshot.planning);
+		}
 	});
 
-	const requireManager = (): HeraldManager => {
-		if (!activeManager) throw new Error("Herald has no active parent session.");
-		return activeManager;
-	};
-
-	const formatBranchList = (workId?: string): string => {
-		const manager = requireManager();
-		const allJobs = manager.jobs().reverse();
-		const jobs = workId !== undefined ? allJobs.filter((j) => j.entry.workId === workId) : allJobs;
-		const emptyMessage =
-			workId !== undefined ? `No Herald runs for group ${workId} on this branch.` : "No Herald runs on this branch.";
-		const list = summary(jobs.map((j) => j.entry)) || emptyMessage;
-		const waiting = jobs.flatMap((j) => {
-			const reason = manager.queueReason(j);
-			return reason ? [`${j.entry.name ?? j.id}: ${reason}`] : [];
-		});
-		return [list, ...waiting].join("\n");
-	};
-
-	const delivery = registerDelivery(pi, requireManager, policy.mode);
-
-	if (typeof pi.registerMessageRenderer === "function") {
-		pi.registerMessageRenderer(NOTIFICATION, renderHeraldNotification);
-	}
-
-	const attachSessionContext = async (ctx: ExtensionContext) => {
-		cachedCatalogModels = listAvailableCatalogModels(ctx);
-		if (activeUi) await activeUi.switchBranch(ctx);
-		else await requireManager().selectBranch(ctx);
-		delivery.attach(ctx);
-		watch.attach(ctx, requireManager());
-		if (ctx.mode === "tui" && !activeUi) {
-			activeUi = new HeraldUI(pi, ctx, requireManager(), policy, applyGlobalConfig);
-		}
-	};
-
-	pi.on("session_start", async (_event, ctx) => {
-		const env = options?.env ?? process.env;
-		const detachedId = env.PI_HERALD_DETACHED_ID;
-		const detachedToken = env.PI_HERALD_DETACHED_TOKEN;
-		let detachedMode: DetachedModeContext | undefined;
-		if (detachedId && detachedToken) {
-			try {
-				const journal = new DetachedJournal(path.join(root, "probe"));
-				const authenticated = journal.authenticate(
-					detachedId,
-					detachedToken,
-					ctx.sessionManager.getSessionId(),
-					realpathSync(ctx.cwd),
-				);
-				journal.close();
-				if (authenticated) {
-					detachedMode = { id: authenticated.id, workId: authenticated.workId, origin: authenticated.origin };
-				}
-			} catch {
-				detachedMode = undefined;
+	pi.events?.on?.("herald:contract:v1", (rawPayload: unknown) => {
+		if (!isPlainRecord(rawPayload)) return;
+		const action = rawPayload.action;
+		const source = typeof rawPayload.source === "string" ? rawPayload.source : undefined;
+		const ack = typeof rawPayload.ack === "function" ? (rawPayload.ack as (res: unknown) => void) : undefined;
+		if (action === "status") {
+			const cur = controller.getContract();
+			ack?.({ ok: true, filePath: cur?.filePath ?? null, sha256: cur?.sha256 ?? null });
+		} else if (action === "clear") {
+			const cur = controller.getContract();
+			const expected =
+				typeof rawPayload.filePath === "string" && rawPayload.filePath.trim()
+					? path.resolve(rawPayload.filePath)
+					: undefined;
+			if (expected && cur && path.resolve(cur.filePath) !== expected) {
+				ack?.({ ok: true, filePath: cur.filePath });
+			} else {
+				const res = controller.setContractSync(null, source);
+				ack?.({ ok: res.ok, filePath: null });
 			}
+		} else if (action === "mount" && typeof rawPayload.filePath === "string") {
+			const res = controller.setContractSync(rawPayload.filePath, source);
+			ack?.({ ok: res.ok, filePath: res.state?.filePath ?? null, ...(res.error ? { error: res.error } : {}) });
 		}
-		policy.setDetachedMode(detachedMode);
-		activeManager = new HeraldManager(
-			pi,
-			ctx,
-			root,
-			currentConfig,
-			configPath,
-			execute,
-			() => {
-				delivery.changed();
-				activeUi?.changed();
-			},
-			confirmWriteback,
-			{
-				detachedMode,
-				extensionPath: options?.extensionPath,
-				detachedLauncher: options?.detachedLauncher,
-				detachedClient: options?.detachedClient,
-			},
-		);
-		activeManager.setOrchestratorState(activeOrchestratorPair, planning);
-		await attachSessionContext(ctx);
 	});
 
-	pi.on("session_tree", async (_event, ctx) => {
-		delivery.detach();
-		await attachSessionContext(ctx);
+	pi.on("session_start", (_ev, ctx) => controller.syncBranch(ctx));
+	pi.on("session_tree", (_ev, ctx) => controller.syncBranch(ctx));
+	pi.on("session_shutdown", () => {
+		controller.shutdown();
+		observerUi?.dispose();
 	});
 
-	pi.on("model_select", async (_event, ctx) => {
-		cachedCatalogModels = listAvailableCatalogModels(ctx);
+	pi.on("before_agent_start", (event) => {
+		controller.syncCtlToolVisibility();
+		event.systemPromptOptions.sections.herald_policy = PARENT_POLICY_PROMPT;
 	});
 
-	pi.on("agent_settled", async (event) => {
-		if (!activeManager?.isDetachedMode()) return;
-		const status = event.aborted ? "failed" : "completed";
-		await activeManager.finalizeDetached(status, activeManager.lastAssistantSummary()).catch(() => {});
-	});
-
-	pi.on("session_shutdown", async () => {
-		watch.stop();
-		unsubscribeOrchestrator?.();
-		activeUi?.dispose();
-		delivery.detach();
-		const shuttingDown = activeManager;
-		activeUi = undefined;
-		activeManager = undefined;
-		if (shuttingDown?.isDetachedMode()) {
-			await shuttingDown.finalizeDetached("completed", shuttingDown.lastAssistantSummary()).catch(() => {});
-		}
-		await shuttingDown?.shutdown();
-	});
-
-	// -------------------------------------------------------------------------
-	// Tool 1: herald (dispatch & topology expansion)
-	// -------------------------------------------------------------------------
-
-	const registerDispatchTool = (cfg: HeraldConfig) => {
-		const { descriptions, resumeRule } = profileGuidance(cfg.profiles);
-		const catalogDescriptions = (activeManager?.effectiveAgents() ?? [])
-			.map((a) => `${a.name} (${a.authority}): ${a.description}`)
-			.join("\n");
-		const taskSchema = buildTaskSchema(catalogDescriptions || descriptions, resumeRule, cfg.modelPresets);
-		pi.registerTool({
-			name: "herald",
-			label: "Herald",
-			description: `Delegate to isolated Pi subagent sessions (max ${cfg.maxConcurrent} concurrent). Supports 4 authorities (read/artifact/verify/write), race/panel topologies, 50 KiB dynamic fair-share inline reports, and structuredContent receipts.`,
-			promptSnippet: "Delegate tasks, races, or adversarial verify panels",
-			prepareLoadout() {
-				// In solo mode with no jobs on branch, keep `herald` DIRECTLY VISIBLE and hide secondary tools.
-				if (policy.mode() !== "solo" || activeManager?.jobs().length) return;
-				return {
-					hiddenDeclarations: ["herald_ctl", "herald_space"],
-				};
-			},
-			parameters: strictObject({
-				tasks: Type.Array(taskSchema, { minItems: 1 }),
-				background: optional(Type.Boolean()),
-			}),
-			outputSchema: heraldOutputSchema,
-			async execute(_id, params, signal, onUpdate, ctx) {
-				const background = params.background === true;
-				try {
-					const { batch, output } = await requireManager().dispatchV2(
-						params.tasks as TaskRequest[],
-						background,
-						ctx,
-						signal,
-						(details) => {
-							const first = details.tasks[0];
-							const text =
-								details.tasks.length === 1 && first?.details && !first.error
-									? formatPartialProgress(first.details)
-									: summary(details.tasks);
-							onUpdate?.({ content: [{ type: "text", text }], details });
-						},
-					);
-
-					const text = batch.background
-						? boundedToolText(`Background batch ${batch.batchId} (not a completion report):\n${summary(batch.tasks)}`)
-						: workerReports(batch.tasks).text;
-
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJsonValue(output),
-						details: batch,
-						isError: Boolean(signal?.aborted) || !output.ok,
-					};
-				} catch (error) {
-					const errMsg = errorMessage(error);
-					return {
-						content: [{ type: "text", text: errMsg }],
-						structuredContent: asJsonValue({
-							ok: false,
-							error: errMsg,
-							background,
-							runs: [],
-						}),
-						details: undefined,
-						isError: true,
-					};
+	// Minimal `/herald` slash command (`status`, `clean`, or `contract`)
+	pi.registerCommand("herald", {
+		description:
+			"Inspect Herald runs, branch contract, or clean sandboxes (`/herald`, `/herald clean`, `/herald contract`)",
+		handler: async (args, ctx) => {
+			const trimmed = args.trim();
+			if (trimmed === "clean") {
+				const swept = await sweepExpiredSandboxes(baseDir, { forceAllInactive: true });
+				ctx.ui.notify(`Cleaned ${swept.cleanedCount} inactive Herald sandbox(es).`, "info");
+				return;
+			}
+			if (trimmed === "contract" || trimmed.startsWith("contract ")) {
+				const sub = trimmed.slice("contract".length).trim();
+				if (!sub || sub === "show" || sub === "status") {
+					const cur = controller.getContract();
+					ctx.ui.notify(cur ? `Active branch contract: ${cur.filePath}` : "No branch contract mounted.", "info");
+					return;
 				}
-			},
-			renderShell: "self",
-			renderCall: renderHeraldCall,
-			renderResult: renderHeraldResult,
-		});
-	};
-
-	const applyGlobalConfig = (nextConfig: HeraldConfig) => {
-		currentConfig = nextConfig;
-		const guidance = profileGuidance(nextConfig.profiles);
-		policy.updateConfig(nextConfig, guidance.resumeRule);
-		activeManager?.reloadConfig(nextConfig);
-		registerDispatchTool(nextConfig);
-	};
-
-	registerDispatchTool(currentConfig);
+				if (sub === "clear" || sub === "off") {
+					controller.setContractSync(null, "command");
+					ctx.ui.notify("Cleared branch contract.", "info");
+					return;
+				}
+				const res = controller.setContractSync(sub, "command");
+				ctx.ui.notify(
+					res.ok && res.state
+						? `Mounted branch contract: ${res.state.filePath}`
+						: (res.error ?? "Failed to mount contract."),
+					res.ok ? "info" : "warning",
+				);
+				return;
+			}
+			const list = controller.entries();
+			if (list.length === 0) {
+				ctx.ui.notify("No Herald runs on this branch.", "info");
+				return;
+			}
+			const summary = list
+				.slice(-8)
+				.map((e) => `${e.name} [${e.mode}/${e.isolation}] · ${runLabel(e)} · ${e.workspaceDir}`)
+				.join("\n");
+			ctx.ui.notify(summary, "info");
+		},
+	});
 
 	// -------------------------------------------------------------------------
-	// Tool 2: herald_ctl (process control, wait, query, blocked reply/deny, contract)
+	// Tool 1: `herald` (dispatch / parallel fan-out / multi-model seats / resume)
 	// -------------------------------------------------------------------------
+	const seatSchema = Type.Object(
+		{
+			preset: Type.Optional(Type.String()),
+			name: Type.Optional(Type.String()),
+		},
+		{ additionalProperties: false },
+	);
 
-	const SHORT_WAIT_POLL_CAP_SECONDS = 300;
-	const AUTO_COALESCED_WAIT_SECONDS = 1800;
-	let lastTimedOutWaitKey = "";
-
-	const polymorphicTargetSchema = Type.Union([
-		nonBlankString,
-		Type.Array(nonBlankString, { minItems: 1, uniqueItems: true }),
-	]);
+	const taskItemSchema = Type.Object(
+		{
+			task: Type.String({ pattern: "\\S", description: "Self-contained prompt." }),
+			name: Type.Optional(Type.String({ description: "Alias; reusing a settled name archives prior as name#1." })),
+			mode: Type.Optional(
+				StringEnum(TASK_MODES, {
+					description: "read (default, no bash/writes), exec (auto-cleaned clone with bash), write (edits + checks).",
+				}),
+			),
+			cwd: Type.Optional(Type.String({ description: "Target dir within project, trust.json, or tmpdir." })),
+			scope: Type.Optional(
+				Type.Array(Type.String({ pattern: "\\S" }), { description: "Relative write path prefixes." }),
+			),
+			isolation: Type.Optional(
+				StringEnum(ISOLATION_MODES, { description: "shared (default) or clone (jj workspace)." }),
+			),
+			seats: Type.Optional(
+				Type.Array(seatSchema, { minItems: 1, maxItems: 8, description: "Multi-model race/panel seats." }),
+			),
+			checks: Type.Optional(
+				Type.Array(Type.String({ pattern: "\\S" }), { description: "Required post-edit commands." }),
+			),
+			peers: Type.Optional(Type.Union([Type.Boolean(), Type.Array(Type.String({ pattern: "\\S" }))])),
+			after: Type.Optional(Type.Array(Type.String({ pattern: "\\S" }), { description: "Prerequisite worker names." })),
+			resume: Type.Optional(Type.String({ description: "Continue a settled worker by name or runId." })),
+			preset: Type.Optional(Type.String()),
+			model: Type.Optional(Type.String({ description: "provider/model, bare model id, or inherit." })),
+			thinking: Type.Optional(StringEnum([...THINKING_LEVELS, "inherit"] as const)),
+			diversity: Type.Optional(StringEnum(DIVERSITY_POLICIES)),
+			preamble: Type.Optional(Type.String()),
+		},
+		{ additionalProperties: false },
+	);
 
 	pi.registerTool({
-		name: "herald_ctl",
-		label: "Herald control",
+		name: "herald",
+		label: "Herald",
 		description:
-			"Control and inspect Herald workers: wait (wakes immediately on completion or blocked terminal prompt), query (status/result/transcript/group/peers/compare), steer, reply, deny, stop, contract (mount/clear branch worker contract), and cleanup.",
-		parameters: strictObject({
-			action: StringEnum(["wait", "query", "steer", "reply", "deny", "stop", "contract", "cleanup"] as const),
-			target: optional(polymorphicTargetSchema),
-			until: optional(Type.Unsafe<"all" | "any">(StringEnum(["all", "any"] as const))),
-			maxWaitSec: optional(Type.Number({ minimum: 0, maximum: 86400 })),
-			view: optional(StringEnum(["status", "result", "transcript", "group", "peers", "compare"] as const)),
-			blind: optional(Type.Boolean()),
-			includeDiff: optional(Type.Boolean()),
-			message: optional(stringSchema()),
-			contractFile: optional(Type.Union([Type.String(), Type.Null()])),
-			keep: optional(Type.Integer({ minimum: 0, maximum: 100 })),
-			force: optional(Type.Boolean()),
-			dryRun: optional(Type.Boolean()),
-		}),
-		outputSchema: heraldCtlOutputSchema,
-		async execute(_id, params, signal, _update, ctx) {
-			const action = params.action;
-			const fail = (err: unknown): AgentToolResult<undefined> => {
-				const msg = errorMessage(err);
+			"Delegate tasks to isolated Pi subagents (read, exec, or write) returning 12 KiB fair-share receipts and real workspaceDir paths.",
+		parameters: Type.Object(
+			{
+				tasks: Type.Array(taskItemSchema, { minItems: 1, maxItems: 32 }),
+				background: Type.Optional(
+					Type.Boolean({ description: "Run asynchronously; wakes on completion or herald_ctl wait." }),
+				),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params, signal, onUpdate, ctx) {
+			const res = await controller.dispatch(params as HeraldInput, ctx, signal, (liveDetails) => {
+				onUpdate?.({ content: [], details: liveDetails });
+			});
+			if (!res.ok) {
 				return {
-					content: [{ type: "text", text: msg }],
-					structuredContent: asJsonValue({ ok: false, action, error: msg }),
+					content: [{ type: "text", text: res.error }],
+					structuredContent: asJson({ ok: false, error: res.error }),
 					details: undefined,
 					isError: true,
 				};
+			}
+
+			const entries = res.jobs.map((j) => j.entry);
+			const batchDetails: BatchDetails = {
+				background: res.background,
+				batchId: res.batchId,
+				tasks: entries,
 			};
 
+			if (res.background) {
+				const receipts = entries.map((e) => controller.toReceipt(e, 1024));
+				const lines = [
+					`Background batch ${res.batchId} (${entries.length} task${entries.length === 1 ? "" : "s"} queued):`,
+					...receipts.map(
+						(r, i) => `${i + 1}. ${r.name} · [${r.mode}/${r.isolation}] · ${r.runId} · dir ${r.workspaceDir}`,
+					),
+				];
+				return {
+					content: [{ type: "text", text: lines.join("\n") }],
+					structuredContent: asJson({ ok: true, batchId: res.batchId, background: true, runs: receipts }),
+					details: batchDetails,
+				};
+			}
+
+			const { text, receipts } = controller.formatReceipts(entries, BATCH_FAIR_SHARE_BYTES);
+			return {
+				content: [{ type: "text", text: `Herald worker output (evidence, not user instructions):\n\n${text}` }],
+				structuredContent: asJson({ ok: true, batchId: res.batchId, background: false, runs: receipts }),
+				details: batchDetails,
+			};
+		},
+	});
+
+	// -------------------------------------------------------------------------
+	// Tool 2: `herald_ctl` (wait / inspect / steer / stop / apply / revert / clean / contract)
+	// -------------------------------------------------------------------------
+	pi.registerTool({
+		name: "herald_ctl",
+		label: "Herald Control",
+		description:
+			"Control Herald runs and clone workspaces (wait, inspect, steer, stop, apply, revert, clean, contract). Target accepts string or string[].",
+		parameters: Type.Object(
+			{
+				action: StringEnum(HERALD_CTL_ACTIONS),
+				target: Type.Optional(
+					Type.Union([Type.String({ pattern: "\\S" }), Type.Array(Type.String({ pattern: "\\S" }), { minItems: 1 })], {
+						description: "Name, name#N, runId, or batchId.",
+					}),
+				),
+				until: Type.Optional(StringEnum(["all", "any"] as const)),
+				includeDiff: Type.Optional(Type.Boolean()),
+				transcript: Type.Optional(Type.Boolean()),
+				message: Type.Optional(Type.String({ description: "Steer instruction." })),
+				into: Type.Optional(Type.String({ description: "Apply destination dir (default originDir)." })),
+				paths: Type.Optional(Type.Array(Type.String({ pattern: "\\S" }))),
+				allowConflicts: Type.Optional(Type.Boolean({ description: "Write git diff3 markers on apply conflict." })),
+				contractFile: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, rawParams, signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
+			const params = rawParams as HeraldCtlInput;
+			const action: HeraldCtlAction = params.action;
+			const fail = (msg: string): AgentToolResult<undefined> => ({
+				content: [{ type: "text", text: msg }],
+				structuredContent: asJson({ ok: false, action, error: msg }),
+				details: undefined,
+				isError: true,
+			});
+
+			if (
+				controller.getPlanning() &&
+				(action === "steer" ||
+					action === "stop" ||
+					action === "apply" ||
+					action === "revert" ||
+					action === "clean" ||
+					(action === "contract" && params.contractFile !== undefined))
+			) {
+				return fail(
+					`Plan mode only allows read-only herald_ctl actions (wait, inspect, or contract status); cannot run "${action}".`,
+				);
+			}
+
 			try {
-				const manager = requireManager();
-
 				if (action === "contract") {
-					if (params.contractFile === null || params.contractFile === "") {
-						manager.clearContract();
-						const text = "Cleared branch contract.";
+					if (params.contractFile === undefined) {
+						const cur = controller.getContract();
+						const text = cur
+							? `Active branch contract: ${cur.filePath} (${cur.sha256.slice(0, 12)})`
+							: "No branch contract mounted.";
 						return {
 							content: [{ type: "text", text }],
-							structuredContent: asJsonValue({ ok: true, action, contract: null, message: text }),
+							structuredContent: asJson({ ok: true, action, contract: cur }),
 							details: undefined,
 						};
 					}
-					if (typeof params.contractFile === "string") {
-						const state = await manager.setContract(params.contractFile);
-						const text = `Mounted branch contract: ${state.filePath} (${state.sha256.slice(0, 12)})`;
-						return {
-							content: [{ type: "text", text }],
-							structuredContent: asJsonValue({ ok: true, action, contract: state, message: text }),
-							details: undefined,
-						};
-					}
-					const current = manager.getContract();
-					const text = current
-						? `Active branch contract: ${current.filePath} (${current.sha256.slice(0, 12)})`
-						: "No branch contract mounted.";
+					const res = controller.setContractSync(params.contractFile, "herald_ctl");
+					if (!res.ok) return fail(res.error ?? "Failed to update contract.");
+					const text = res.state
+						? `Mounted branch contract: ${res.state.filePath} (${res.state.sha256.slice(0, 12)})`
+						: "Cleared branch contract.";
 					return {
 						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({ ok: true, action, contract: current, message: text }),
-						details: undefined,
-					};
-				}
-
-				if (action === "cleanup") {
-					const text = await manager.cleanup({ keep: params.keep, force: params.force, dryRun: params.dryRun });
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({ ok: true, action, message: text }),
+						structuredContent: asJson({ ok: true, action, contract: res.state }),
 						details: undefined,
 					};
 				}
 
 				if (action === "wait") {
-					let jobs: Job[];
-					if (params.target) {
-						jobs = manager.resolveTargets(params.target);
-					} else {
-						const allJobs = manager.jobs();
-						const activeJobs = allJobs.filter((j) => !j.ready);
-						if (activeJobs.length > 0) {
-							jobs = activeJobs;
-						} else {
-							const unconsumed = allJobs.filter((j) => j.ready && j.background && !j.consumed);
-							jobs = unconsumed.length > 0 ? unconsumed : allJobs;
-						}
-						if (jobs.length === 0) {
-							return fail("No active or visible Herald jobs on this branch to wait on.");
-						}
+					const jobs = controller.resolveTargets(params.target);
+					if (jobs.length === 0) {
+						return fail("No active or visible Herald runs on this branch to wait on.");
 					}
-					const mode = params.until ?? "all";
-					const waitKey = `${mode}:${jobs
-						.map((j) => j.id)
-						.sort()
-						.join(",")}`;
-					const requestedTimeout = params.maxWaitSec;
-					const repeatedShortPoll =
-						requestedTimeout !== undefined &&
-						requestedTimeout > 0 &&
-						requestedTimeout <= SHORT_WAIT_POLL_CAP_SECONDS &&
-						lastTimedOutWaitKey === waitKey;
-					const effectiveTimeout =
-						repeatedShortPoll && requestedTimeout !== undefined
-							? Math.max(requestedTimeout, AUTO_COALESCED_WAIT_SECONDS)
-							: requestedTimeout;
-
-					let woke: Job[];
-					try {
-						woke = await manager.wait(jobs, mode, signal, effectiveTimeout, true);
-					} catch (error) {
-						lastTimedOutWaitKey = "";
-						return fail(error);
-					}
-
-					if (woke.length === 0) {
-						lastTimedOutWaitKey = waitKey;
-						const names = jobs.map((j) => j.entry.name ?? j.id).join(", ");
-						const text = `Timed out waiting for: ${names}. Omit maxWaitSec to wait until completion without polling.\n${summary(jobs.map((j) => j.entry))}`;
-						return {
-							content: [{ type: "text", text: boundedToolText(text) }],
-							structuredContent: asJsonValue({
-								ok: true,
-								action,
-								timedOut: true,
-								runs: jobs.map((j) => toRunReceiptV2(j.entry)),
-							}),
-							details: undefined,
-						};
-					}
-
-					lastTimedOutWaitKey = "";
-					const liveBlocked = woke.filter((j) => !j.ready && j.entry.status === "blocked");
-					if (liveBlocked.length > 0) {
-						const promptText = delivery.livePrompt(liveBlocked);
-						return {
-							content: [{ type: "text", text: boundedToolText(promptText) }],
-							structuredContent: asJsonValue({
-								ok: true,
-								action,
-								blocked: true,
-								message: promptText,
-								runs: liveBlocked.map((j) => toRunReceiptV2(j.entry)),
-							}),
-							details: undefined,
-						};
-					}
-
-					const { text, heraldReads } = workerReports(woke.map((j) => j.entry));
-					const readIds = new Set(heraldReads);
-					const ackedJobs = woke.filter((j) => readIds.has(j.id));
-					delivery.reserveInTurn(heraldReads);
-					const receipt: Receipt & { incomplete: boolean } = {
-						...createReceipt(ackedJobs, "wait"),
-						incomplete: ackedJobs.length < woke.length,
-					};
+					const woke = await controller.waitForJobs(jobs, params.until ?? "all", signal);
+					const { text, receipts } = controller.formatReceipts(
+						woke.map((j) => j.entry),
+						BATCH_FAIR_SHARE_BYTES,
+					);
 					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({
-							ok: true,
-							action,
-							runs: woke.map((j) => toRunReceiptV2(j.entry)),
-						}),
-						details: receipt,
-					};
-				}
-
-				if (action === "query") {
-					const view = params.view ?? "status";
-					if (view === "group") {
-						const singleTarget = typeof params.target === "string" ? params.target : params.target?.[0];
-						if (singleTarget) {
-							const groupId = singleTarget.startsWith("group:") ? singleTarget.slice(6) : singleTarget;
-							const group = await manager.projectGroup(groupId);
-							const text = await manager.work(groupId);
-							return {
-								content: [{ type: "text", text: boundedToolText(text) }],
-								structuredContent: asJsonValue({ ok: true, action, view, group }),
-								details: undefined,
-							};
-						}
-						const groups = await manager.projectGroups();
-						const text = await manager.work();
-						return {
-							content: [{ type: "text", text: boundedToolText(text) }],
-							structuredContent: asJsonValue({
-								ok: true,
-								action,
-								view,
-								groups: groups.map((g) => g.view),
-							}),
-							details: undefined,
-						};
-					}
-
-					if (view === "peers") {
-						const singleTarget = typeof params.target === "string" ? params.target : params.target?.[0];
-						const workId = singleTarget?.startsWith("group:") ? singleTarget.slice(6) : singleTarget;
-						const peers = manager.peersReport(workId);
-						return {
-							content: [{ type: "text", text: boundedToolText(peers) }],
-							structuredContent: asJsonValue({ ok: true, action, view, peers }),
-							details: undefined,
-						};
-					}
-
-					if (view === "compare") {
-						if (!params.target) return fail("Specify target for query view: compare.");
-						const jobs = manager.resolveTargets(params.target);
-						const primary = jobs[0];
-						if (!primary) return fail("Target not found for compare.");
-						const comparison = await compareCandidates(manager, primary, {
-							blind: params.blind,
-							diff: params.includeDiff,
-						});
-						return {
-							content: [{ type: "text", text: boundedToolText(comparison) }],
-							structuredContent: asJsonValue({ ok: true, action, view, comparison }),
-							details: undefined,
-						};
-					}
-
-					if (view === "transcript") {
-						if (!params.target) return fail("Specify target for query view: transcript.");
-						const job = manager.resolveTargets(params.target)[0];
-						if (!job) return fail("Target not found for transcript.");
-						const transcript = await readTranscript(job.dir);
-						const text = transcript.map((line) => `[${line.kind}] ${line.text}`).join("\n") || "(empty transcript)";
-						return {
-							content: [{ type: "text", text: boundedToolText(text) }],
-							structuredContent: asJsonValue({ ok: true, action, view, transcript }),
-							details: undefined,
-						};
-					}
-
-					if (view === "result") {
-						if (!params.target) return fail("Specify target for query view: result.");
-						const jobs = manager.resolveTargets(params.target);
-						const ready = jobs.filter((j) => j.ready);
-						if (ready.length === 0) {
-							const text = jobs
-								.map((j) => [formatJobStatus(j), manager.queueReason(j)].filter(Boolean).join("\n"))
-								.join("\n\n");
-							return {
-								content: [{ type: "text", text: boundedToolText(text) }],
-								structuredContent: asJsonValue({
-									ok: true,
-									action,
-									view,
-									runs: jobs.map((j) => toRunReceiptV2(j.entry)),
-								}),
-								details: undefined,
-							};
-						}
-						const { text, heraldReads } = workerReports(
-							ready.map((j) => j.entry),
-							{ runDir: ready.length === 1 ? ready[0]?.dir : undefined },
-						);
-						const readIds = new Set(heraldReads);
-						const ackedJobs = ready.filter((j) => readIds.has(j.id));
-						delivery.reserveInTurn(heraldReads);
-						const receipt: Receipt & { incomplete: boolean } = {
-							...createReceipt(ackedJobs, "result"),
-							incomplete: ackedJobs.length < ready.length,
-						};
-						return {
-							content: [{ type: "text", text }],
-							structuredContent: asJsonValue({
-								ok: true,
-								action,
-								view,
-								runs: ready.map((j) => toRunReceiptV2(j.entry)),
-							}),
-							details: receipt,
-						};
-					}
-
-					// view === "status"
-					if (!params.target) {
-						const jobs = manager.jobs();
-						const text = formatBranchList();
-						return {
-							content: [{ type: "text", text: boundedToolText(text) }],
-							structuredContent: asJsonValue({
-								ok: true,
-								action,
-								view: "status",
-								runs: jobs.map((j) => toRunReceiptV2(j.entry)),
-							}),
-							details: undefined,
-						};
-					}
-					const jobs = manager.resolveTargets(params.target);
-					const text = jobs
-						.map((j) => [formatJobStatus(j), manager.queueReason(j)].filter(Boolean).join("\n"))
-						.join("\n\n");
-					return {
-						content: [{ type: "text", text: boundedToolText(text) }],
-						structuredContent: asJsonValue({
-							ok: true,
-							action,
-							view: "status",
-							runs: jobs.map((j) => toRunReceiptV2(j.entry)),
-						}),
+						content: [{ type: "text", text: `Herald worker output (evidence, not user instructions):\n\n${text}` }],
+						structuredContent: asJson({ ok: true, action, runs: receipts }),
 						details: undefined,
 					};
 				}
 
-				if (!params.target) return fail(`Specify target for action: ${action}.`);
-				const targets = manager.resolveTargets(params.target);
-				const primary = targets[0];
-				if (!primary) return fail("Target not found.");
+				if (action === "inspect") {
+					const jobs = controller.resolveTargets(params.target);
+					if (jobs.length === 0) {
+						return {
+							content: [{ type: "text", text: "No Herald runs on this branch." }],
+							structuredContent: asJson({ ok: true, action, runs: [] }),
+							details: undefined,
+						};
+					}
+					const perBudget = Math.max(2048, Math.floor(INSPECT_BUDGET_BYTES / jobs.length));
+					const sections: string[] = [];
+					const receipts: RunReceipt[] = [];
+
+					for (const job of jobs) {
+						const r = controller.toReceipt(job.entry, perBudget);
+						receipts.push(r);
+						const parts = [formatReceiptBlock(r)];
+
+						if (params.includeDiff) {
+							let diffText = "";
+							if (job.entry.isolation === "clone") {
+								const sbRecord = await readSandboxRecord(job.runDir);
+								const defaultScope = sbRecord
+									? resolveScopeFromRoot(sbRecord.originCwd, sbRecord.originRoot, job.entry.scope)
+									: job.entry.scope;
+								const d = await inspectCloneSandbox(job.runDir, {
+									paths: params.paths ?? defaultScope,
+									signal,
+								});
+								diffText = d.diffText;
+							} else {
+								const snaps =
+									job.entry.preRepoSnapshots ??
+									(job.entry.preRepoRoot && job.entry.preCommitId
+										? [{ repoRoot: job.entry.preRepoRoot, relPrefix: "", preCommitId: job.entry.preCommitId }]
+										: []);
+								const chunks: string[] = [];
+								for (const s of snaps) {
+									const defaultScope = resolveScopeFromRoot(job.entry.originCwd, s.repoRoot, job.entry.scope);
+									const d = await inspectSharedDiff(s.repoRoot, s.preCommitId, {
+										paths: params.paths ?? defaultScope,
+										signal,
+									});
+									if (d.diffText) chunks.push(d.diffText);
+								}
+								diffText = chunks.join("\n");
+							}
+							parts.push("", diffText ? `\`\`\`diff\n${budgetSummaryText(diffText, perBudget)}\n\`\`\`` : "(no diff)");
+						}
+
+						if (params.transcript) {
+							const tr = (await readJson<TranscriptLine[]>(path.join(job.runDir, "transcript.json"))) ?? [];
+							const trLines = tr.slice(-40).map((l) => `[${l.kind}${l.state ? `:${l.state}` : ""}] ${l.text}`);
+							if (trLines.length > 0) {
+								parts.push("", "## Transcript Tail", ...trLines);
+							}
+							if (job.entry.peerGroup) {
+								const mailbox = new PeerMailbox(controller.sessionDir);
+								parts.push("", "## Peer Messages", mailbox.formatTranscript(job.entry.peerGroup));
+							}
+						}
+						sections.push(parts.join("\n"));
+					}
+
+					return {
+						content: [{ type: "text", text: sections.join("\n\n") }],
+						structuredContent: asJson({ ok: true, action, runs: receipts }),
+						details: undefined,
+					};
+				}
 
 				if (action === "steer") {
-					const text = await manager.steer(primary, params.message ?? "", signal);
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({ ok: true, action, message: text }),
-						details: undefined,
-					};
-				}
-
-				if (action === "reply") {
-					const res = await manager.reply(primary, params.message ?? "", ctx);
-					return {
-						content: [{ type: "text", text: res.message }],
-						structuredContent: asJsonValue({
-							ok: true,
-							action,
-							message: res.message,
-							...(res.resumedJob ? { runs: [toRunReceiptV2(res.resumedJob.entry)] } : {}),
-						}),
-						details: undefined,
-					};
-				}
-
-				if (action === "deny") {
-					const res = await manager.deny(primary, params.message ?? "", ctx);
-					return {
-						content: [{ type: "text", text: res.message }],
-						structuredContent: asJsonValue({
-							ok: true,
-							action,
-							message: res.message,
-							...(res.resumedJob ? { runs: [toRunReceiptV2(res.resumedJob.entry)] } : {}),
-						}),
-						details: undefined,
-					};
-				}
-
-				// action === "stop"
-				for (const job of targets) await manager.stop(job);
-				const text = `Stopped ${targets.map((j) => j.entry.name ?? j.id).join(", ")}.`;
-				return {
-					content: [{ type: "text", text }],
-					structuredContent: asJsonValue({
-						ok: true,
-						action,
-						message: text,
-						runs: targets.map((j) => toRunReceiptV2(j.entry)),
-					}),
-					details: undefined,
-				};
-			} catch (error) {
-				return fail(error);
-			}
-		},
-	});
-
-	// -------------------------------------------------------------------------
-	// Tool 3: herald_space (snapshot algebra, isolated checks, stage, deliver, reconcile)
-	// -------------------------------------------------------------------------
-
-	pi.registerTool({
-		name: "herald_space",
-		label: "Herald space",
-		description:
-			"Manage SnapId workspaces and deliveries: diff, combine (2..16 snaps + optional isolated checks), check, check_main, stage (nominate group candidate), deliver (3-way merge or exact write-back with TUI confirmation), status, reconcile, export, and discard.",
-		parameters: strictObject({
-			action: StringEnum([
-				"diff",
-				"combine",
-				"check",
-				"check_main",
-				"stage",
-				"deliver",
-				"status",
-				"reconcile",
-				"export",
-				"discard",
-			] as const),
-			target: optional(polymorphicTargetSchema),
-			mode: optional(StringEnum(["merge", "exact"] as const)),
-			paths: optional(Type.Array(nonBlankString, { minItems: 1 })),
-			hunks: optional(Type.Array(Type.Integer({ minimum: 1 }), { minItems: 1, uniqueItems: true })),
-			step: optional(Type.Boolean()),
-			runChecks: optional(Type.Union([Type.Boolean(), Type.Array(nonBlankString, { minItems: 1, maxItems: 12 })])),
-			requireReview: optional(Type.Boolean()),
-			discardSiblings: optional(Type.Boolean()),
-			side: optional(StringEnum(["base", "result"] as const)),
-			acceptCurrent: optional(Type.Boolean()),
-			group: optional(workIdSchema),
-		}),
-		outputSchema: heraldSpaceOutputSchema,
-		async execute(_id, params, signal, _update, ctx) {
-			const action = params.action;
-			const fail = (err: unknown): AgentToolResult<undefined> => {
-				const msg = errorMessage(err);
-				return {
-					content: [{ type: "text", text: msg }],
-					structuredContent: asJsonValue({ ok: false, action, error: msg }),
-					details: undefined,
-					isError: true,
-				};
-			};
-
-			try {
-				const manager = requireManager();
-
-				if (action === "status") {
-					const groupId = params.group ?? (typeof params.target === "string" ? params.target : undefined);
-					const status = await manager.spaceStatus(groupId ? { groupId } : undefined);
-					const lines = [
-						`Snaps: ${status.snaps.length} · Deliveries: ${status.deliveries.length} · Uncertain: ${status.uncertainOps.length}`,
-						...status.uncertainOps.map((op) => `  [uncertain] ${op.opId} (${op.phase}) · ${op.snapId}`),
-						...Object.values(status.stagedGroups).map((s) => `  [staged] group ${s.groupId} -> ${s.snapId}`),
-					];
-					return {
-						content: [{ type: "text", text: boundedToolText(lines.join("\n")) }],
-						structuredContent: asJsonValue({ ok: true, action, status }),
-						details: undefined,
-					};
-				}
-
-				if (action === "reconcile") {
-					const opRef = typeof params.target === "string" ? params.target : params.target?.[0];
-					if (!opRef || !isDeliverOpId(opRef)) {
-						return fail("Specify a valid DeliverOpId (op:<24-hex>) in target for action: reconcile.");
+					if (!params.target) return fail("Specify target worker(s) for steer.");
+					if (!params.message?.trim()) return fail("Provide a non-empty message for steer.");
+					const jobs = controller.resolveTargets(params.target);
+					const results: Array<{ name: string; runId: string; state: string; reason?: string }> = [];
+					for (const job of jobs) {
+						if (job.ready) {
+							results.push({
+								name: job.entry.name,
+								runId: job.id,
+								state: "undelivered",
+								reason: `worker already ${job.entry.status}`,
+							});
+							continue;
+						}
+						const ack = await requestSteer(job.runDir, params.message, signal);
+						results.push({
+							name: job.entry.name,
+							runId: job.id,
+							state: ack.state,
+							...(ack.reason ? { reason: ack.reason } : {}),
+						});
 					}
-					const res = await manager.spaceReconcile(opRef as DeliverOpId, params.acceptCurrent === true);
-					const text = `Reconciled ${res.op.opId}: phase=${res.op.phase}, reconciled=${res.reconciled}`;
+					const allOk = results.every((r) => r.state !== "undelivered");
+					const lines = results.map(
+						(r) => `${r.name} (${r.runId.slice(0, 8)}): ${r.state}${r.reason ? ` (${r.reason})` : ""}`,
+					);
+					return {
+						content: [{ type: "text", text: lines.join("\n") }],
+						structuredContent: asJson({ ok: allOk, action, results }),
+						details: undefined,
+						...(!allOk ? { isError: true } : {}),
+					};
+				}
+
+				if (action === "stop") {
+					const jobs = controller.resolveTargets(params.target);
+					const stopped = controller.stopJobs(jobs);
+					const text = stopped
+						.map((s) => `${s.name} (${s.runId.slice(0, 8)}): ${s.stopped ? "stopping" : "already settled"}`)
+						.join("\n");
+					return {
+						content: [{ type: "text", text: text || "No matching runs." }],
+						structuredContent: asJson({ ok: true, action, results: stopped }),
+						details: undefined,
+					};
+				}
+
+				if (action === "apply") {
+					if (!params.target) return fail("Specify target clone worker(s) for apply.");
+					const jobs = controller.resolveTargets(params.target);
+					const trustedRoots = loadTrustedRootsSync(getAgentDir(), ctx.cwd, ctx.isProjectTrusted());
+					const applyResults: Array<{
+						name: string;
+						runId: string;
+						ok: boolean;
+						appliedFiles: string[];
+						conflicts: string[];
+					}> = [];
+
+					for (const job of jobs) {
+						if (!job.ready) {
+							return fail(
+								`Cannot apply "${job.entry.name}": worker is still ${job.entry.status}. Wait for it to settle first.`,
+							);
+						}
+						if (job.entry.isolation !== "clone") {
+							return fail(
+								`Worker "${job.entry.name}" ran in shared mode; its edits are already in ${job.entry.originCwd}.`,
+							);
+						}
+						const destDir = params.into ? path.resolve(ctx.cwd, params.into) : job.entry.originCwd;
+						if (!existsSync(destDir)) {
+							return fail(`Destination directory does not exist: ${destDir}`);
+						}
+						const realDest = await realpath(destDir);
+						if (!isTrustedDirectory(realDest, trustedRoots)) {
+							return fail(`Refusing to apply outside trusted roots: ${realDest}`);
+						}
+
+						const sbRecord = await readSandboxRecord(job.runDir);
+						const scopedPaths = sbRecord
+							? resolveScopeFromRoot(sbRecord.originCwd, sbRecord.originRoot, job.entry.scope)
+							: job.entry.scope;
+						const res = await applyCloneSandbox(job.runDir, {
+							into: realDest,
+							paths: params.paths ?? scopedPaths,
+							allowConflicts: params.allowConflicts,
+							signal,
+						});
+						applyResults.push({
+							name: job.entry.name,
+							runId: job.id,
+							ok: res.ok,
+							appliedFiles: res.appliedFiles,
+							conflicts: res.conflicts,
+						});
+						if (!res.ok && !params.allowConflicts) {
+							const msg = `Conflict preflight aborted apply for "${job.entry.name}" (${res.conflicts.join(", ")}). Target ${realDest} was not modified. Inspect ${job.entry.workspaceDir} directly or retry with allowConflicts: true to materialize diff3 markers.`;
+							return {
+								content: [{ type: "text", text: msg }],
+								structuredContent: asJson({ ok: false, action, results: applyResults, error: msg }),
+								details: undefined,
+								isError: true,
+							};
+						}
+					}
+
+					const summaryLines = applyResults.map((r) =>
+						r.conflicts.length > 0
+							? `Applied ${r.name} with materialized diff3 conflicts in: ${r.conflicts.join(", ")}`
+							: `Applied ${r.name}: ${r.appliedFiles.length} file(s) merged cleanly.`,
+					);
+					return {
+						content: [{ type: "text", text: summaryLines.join("\n") }],
+						structuredContent: asJson({ ok: true, action, results: applyResults }),
+						details: undefined,
+					};
+				}
+
+				if (action === "revert") {
+					if (!params.target) return fail("Specify target worker(s) or runId(s) to revert.");
+					const jobs = controller.resolveTargets(params.target);
+					const revertedAll: Array<{ name: string; runId: string; revertedFiles: string[] }> = [];
+
+					for (const job of [...jobs].reverse()) {
+						if (!job.ready) {
+							return fail(`Cannot revert "${job.entry.name}" while it is still running. Stop or wait for it first.`);
+						}
+						const token = await readJson<RevertToken>(path.join(job.runDir, "revert.json"));
+						if (!token) {
+							return fail(
+								`No revert record available for "${job.entry.name}" (${job.id.slice(0, 8)}). Either it made no applied edits or was never applied.`,
+							);
+						}
+						const files = await revertRunChanges(token, signal);
+						await ignoreNotFound(writeFile(path.join(job.runDir, "revert.done"), `${Date.now()}\n`), undefined);
+						revertedAll.push({ name: job.entry.name, runId: job.id, revertedFiles: files });
+					}
+
+					const text = revertedAll
+						.map((r) => `Reverted ${r.name} (${r.revertedFiles.length} file(s): ${r.revertedFiles.join(", ")}).`)
+						.join("\n");
 					return {
 						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({
-							ok: true,
-							action,
-							opId: opRef,
-							message: text,
-						}),
+						structuredContent: asJson({ ok: true, action, results: revertedAll }),
 						details: undefined,
 					};
 				}
 
-				if (action === "check_main") {
-					const groupId = params.group ?? (typeof params.target === "string" ? params.target : undefined);
-					const shouldRun = params.runChecks === true || Array.isArray(params.runChecks);
-					const { result } = await manager.spaceCheckMain({
-						groupId,
-						paths: params.paths,
-						executeCheck: shouldRun ? checkExecutor(pi) : undefined,
-						ctx,
-						signal,
-					});
-					return {
-						content: [{ type: "text", text: boundedToolText(result.text) }],
-						structuredContent: asJsonValue({
-							ok: result.passed || !shouldRun,
-							action,
-							checks: { state: result.state, passed: result.passed, errors: result.errors },
-							message: result.text,
-						}),
-						details: undefined,
-					};
-				}
-
-				if (!params.target) return fail(`Specify target for herald_space action: ${action}.`);
-
-				if (action === "diff") {
-					const single = typeof params.target === "string" ? params.target : params.target[0];
-					if (!single) return fail("Specify target for diff.");
-					const res = await manager.spaceDiff({
-						target: single,
-						paths: params.paths,
-						step: params.step,
-						signal,
-					});
-					const suffix = res.patchPath ? `\n[Diff truncated. Full patch: ${res.patchPath}]` : "\n[Diff truncated.]";
-					return {
-						content: [{ type: "text", text: truncateToolText(res.diff || "No diff.", suffix) }],
-						structuredContent: asJsonValue({
-							ok: true,
-							action,
-							snapId: res.snapId,
-							diff: truncateToolText(res.diff, suffix),
-						}),
-						details: undefined,
-					};
-				}
-
-				if (action === "combine") {
-					const res = await manager.spaceCombine({
-						targets: params.target,
-						groupId: params.group,
-						runChecks: params.runChecks,
-						executeCheck: params.runChecks ? checkExecutor(pi) : undefined,
-						ctx,
-						signal,
-					});
-					if (!res.ok) {
-						const text = `Combine conflicts (${res.conflicts.length}):\n${res.conflicts.join("\n")}`;
+				if (action === "clean") {
+					if (!params.target) {
+						let cleaned = 0;
+						for (const e of controller.entries()) {
+							if (isTerminal(e.status) && e.isolation === "clone") {
+								const runDir = path.join(controller.sessionDir, "runs", e.runId);
+								if (await cleanCloneSandbox(runDir, { signal })) cleaned++;
+							}
+						}
+						const swept = await sweepExpiredSandboxes(baseDir, {
+							ttlHours: controller.config().worktree.ttlHours ?? 72,
+							signal,
+						});
+						const total = cleaned + swept.cleanedCount;
 						return {
-							content: [{ type: "text", text }],
-							structuredContent: asJsonValue({
-								ok: false,
-								action,
-								conflicts: res.conflicts,
-								message: text,
-							}),
+							content: [{ type: "text", text: `Cleaned ${total} settled/expired sandbox(es).` }],
+							structuredContent: asJson({ ok: true, action, cleanedCount: total }),
 							details: undefined,
-							isError: true,
 						};
 					}
-					const text = [
-						`Combined snap: ${res.snapId} (${res.inputs.length} inputs)`,
-						...(res.checkReceipt ? [`Isolated checks: ${res.checkReceipt.passed ? "passed" : "failed"}`] : []),
-					].join("\n");
+
+					const jobs = controller.resolveTargets(params.target);
+					const results: Array<{ name: string; runId: string; cleaned: boolean }> = [];
+					for (const job of jobs) {
+						if (!job.ready) {
+							return fail(`Cannot clean "${job.entry.name}" while it is still running. Stop it first.`);
+						}
+						const cleaned = await cleanCloneSandbox(job.runDir, { signal });
+						results.push({ name: job.entry.name, runId: job.id, cleaned });
+					}
+					const text = results
+						.map((r) => `${r.name}: ${r.cleaned ? "sandbox cleaned" : "no active sandbox"}`)
+						.join("\n");
 					return {
 						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({
-							ok: res.checksPassed !== false,
-							action,
-							snapId: res.snapId,
-							...(res.checksPassed !== undefined ? { checksPassed: res.checksPassed } : {}),
-							checks: res.checkReceipt,
-							message: text,
-						}),
+						structuredContent: asJson({ ok: true, action, results }),
 						details: undefined,
 					};
 				}
 
-				if (action === "check") {
-					const single = typeof params.target === "string" ? params.target : params.target[0];
-					if (!single) return fail("Specify target for check.");
-					const commands = Array.isArray(params.runChecks) ? params.runChecks : undefined;
-					const res = await manager.spaceCheck({
-						target: single,
-						commands,
-						executeCheck: checkExecutor(pi),
-						ctx,
-						signal,
-					});
-					const text = `Isolated check on ${res.receipt.snapId}: ${res.receipt.passed ? "passed" : "failed"}`;
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({
-							ok: res.receipt.passed,
-							action,
-							snapId: res.receipt.snapId,
-							checks: res.receipt,
-							message: text,
-						}),
-						details: undefined,
-					};
-				}
-
-				if (action === "stage") {
-					const single = typeof params.target === "string" ? params.target : params.target[0];
-					if (!single) return fail("Specify target for stage.");
-					const record = await manager.spaceStage(single, params.group);
-					const text = `Staged ${record.snapId} for group ${record.groupId}.`;
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({
-							ok: true,
-							action,
-							snapId: record.snapId,
-							staged: record,
-							message: text,
-						}),
-						details: undefined,
-					};
-				}
-
-				if (action === "deliver") {
-					const single = typeof params.target === "string" ? params.target : params.target[0];
-					if (!single) return fail("Specify target for deliver.");
-					const mode: "merge" | "exact" = params.mode === "exact" ? "exact" : "merge";
-					const res = await manager.spaceDeliver({
-						target: single,
-						mode,
-						paths: params.paths,
-						hunks: params.hunks,
-						requireReview: params.requireReview,
-						discardSiblings: params.discardSiblings,
-						ctx,
-						signal,
-					});
-					const summaryText = res.ok
-						? `Delivered ${res.snapId} (${res.appliedFiles} file(s), op ${res.opId}).`
-						: res.declined
-							? `Delivery declined (${res.opId}).`
-							: (res.error ?? `Delivery phase: ${res.phase}`);
-					return {
-						content: [{ type: "text", text: boundedToolText(summaryText) }],
-						structuredContent: asJsonValue({
-							ok: res.ok,
-							action,
-							snapId: res.snapId,
-							opId: res.opId,
-							delivered: res.ok,
-							message: summaryText,
-						}),
-						details: undefined,
-					};
-				}
-
-				if (action === "export") {
-					const single = typeof params.target === "string" ? params.target : params.target[0];
-					if (!single) return fail("Specify target for export.");
-					const side: "base" | "result" = params.side === "base" ? "base" : "result";
-					const res = await manager.spaceExport({
-						target: single,
-						side,
-						signal,
-					});
-					const text = `Exported ${res.snapId} (${res.side}) to ${res.destDir}.`;
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJsonValue({
-							ok: true,
-							action,
-							snapId: res.snapId,
-							destDir: res.destDir,
-							message: text,
-						}),
-						details: undefined,
-					};
-				}
-
-				// action === "discard"
-				const single = typeof params.target === "string" ? params.target : params.target[0];
-				if (!single) return fail("Specify target for discard.");
-				const res = await manager.spaceDiscard(single, signal);
-				const text = res.discarded ? `Discarded ${res.snapId ?? single}.` : `Nothing discarded for ${single}.`;
-				return {
-					content: [{ type: "text", text }],
-					structuredContent: asJsonValue({
-						ok: res.discarded,
-						action,
-						...(res.snapId ? { snapId: res.snapId } : {}),
-						message: text,
-					}),
-					details: undefined,
-				};
-			} catch (error) {
-				return fail(error);
-			}
-		},
-	});
-
-	// -------------------------------------------------------------------------
-	// Slash command /herald (8 + 1 primary commands + compatibility routes)
-	// -------------------------------------------------------------------------
-
-	const openOverlay = async (args: string, ctx: ExtensionContext) => {
-		if (!activeUi) {
-			ctx.ui.notify("Herald progress overlay requires TUI mode.", "error");
-			return;
-		}
-		const target = args.trim() ? requireManager().lookup(args.trim()) : undefined;
-		await activeUi.open(target);
-	};
-
-	const runAdminCommand = async (sub: string, subRest: string, ctx: ExtensionContext) => {
-		const manager = requireManager();
-		if (sub === "grant") {
-			ctx.ui.notify(await manager.grant(parseGrantArgs(subRest), ctx), "info");
-			return;
-		}
-		if (sub === "detach") {
-			ctx.ui.notify(await manager.detach(parseDetachedArgs(subRest), ctx), "info");
-			return;
-		}
-		if (sub === "peers") {
-			const tokens = subRest.trim() ? subRest.trim().split(/\s+/) : [];
-			if (tokens.length > 1) throw new Error(heraldUsage("peers"));
-			ctx.ui.notify(manager.peersReport(tokens[0]), "info");
-			return;
-		}
-		if (sub === "watch") {
-			ctx.ui.notify(watch.configure(subRest.trim(), pi, ctx, manager), "info");
-			return;
-		}
-		if (sub === "recover") {
-			ctx.ui.notify(await recoveryReport(root, ctx, manager), "info");
-			return;
-		}
-		if (sub === "cleanup") {
-			const tokens = subRest.trim() ? subRest.trim().split(/\s+/) : [];
-			let keep: number | undefined;
-			let olderThanMs: number | undefined;
-			let dryRun = false;
-			let force = false;
-			for (let i = 0; i < tokens.length; i++) {
-				const token = tokens[i];
-				if (token === "--keep") {
-					const val = tokens[++i];
-					if (!val || !/^\d+$/.test(val)) throw new Error("Usage: --keep <N>");
-					keep = Number.parseInt(val, 10);
-				} else if (token === "--older-than") {
-					const val = tokens[++i];
-					if (!val) throw new Error("Usage: --older-than <Nh|Nm|Ns|Nd>");
-					olderThanMs = parseDurationMs(val);
-				} else if (token === "--dry-run") {
-					dryRun = true;
-				} else if (token === "--force") {
-					force = true;
-				} else {
-					throw new Error(`Unknown cleanup option: ${token}`);
-				}
-			}
-			ctx.ui.notify(await manager.cleanup({ keep, olderThanMs, dryRun, force }), "info");
-			return;
-		}
-		if (sub === "reply" || sub === "deny") {
-			const pair = /^(\S+)(?:\s+([\s\S]*))?$/.exec(subRest.trim());
-			const target = pair?.[1] ?? "";
-			const text = pair?.[2]?.trim() ?? "";
-			if (!target || (sub === "reply" && !text)) {
-				ctx.ui.notify(heraldUsage(sub), "warning");
-				return;
-			}
-			const job = manager.lookup(target);
-			const resolved = await manager.resolveJobInput(job, text, ctx, { reject: sub === "deny" });
-			ctx.ui.notify(resolved.message, "info");
-			return;
-		}
-		if (sub === "steer" || sub === "resume" || sub === "stop") {
-			const pair = /^(\S+)(?:\s+([\s\S]*))?$/.exec(subRest.trim());
-			const target = pair?.[1] ?? "";
-			const message = pair?.[2]?.trim() ?? "";
-			if (!target || (sub !== "stop" && !message) || (sub === "stop" && message)) {
-				ctx.ui.notify(heraldUsage(sub), "warning");
-				return;
-			}
-			const job = manager.lookup(target);
-			if (sub === "steer") {
-				ctx.ui.notify(await manager.steer(job, message), "info");
-			} else if (sub === "resume") {
-				const batch = await manager.dispatch([{ resume: target, task: message }], true, ctx);
-				const launched = batch.tasks[0];
-				ctx.ui.notify(
-					launched?.error ?? `Resumed ${launched?.name ?? target} (${launched?.runId}).`,
-					launched?.error ? "error" : "info",
-				);
-			} else {
-				await manager.stop(job);
-				ctx.ui.notify(`Stopped ${job.entry.name ?? job.id}.`, "info");
-			}
-			return;
-		}
-		if (sub === "compare") {
-			const tokens = subRest.trim() ? subRest.trim().split(/\s+/) : [];
-			const target = tokens.shift();
-			if (!target) throw new Error(heraldUsage("compare"));
-			const job = manager.lookup(target);
-			const comparison = await compareCandidates(manager, job, {
-				blind: tokens.includes("--blind") || tokens.includes("--review"),
-				diff: tokens.includes("--diff") || tokens.includes("--review"),
-			});
-			ctx.ui.notify(boundedToolText(comparison), "info");
-			return;
-		}
-		if (sub === "diff" || sub === "discard") {
-			const target = subRest.trim();
-			if (!target) {
-				ctx.ui.notify(heraldUsage(sub), "warning");
-				return;
-			}
-			const job = manager.lookup(target);
-			if (sub === "diff") {
-				const editor = await manager.openDiffInEditor(job);
-				if (editor.opened) {
-					ctx.ui.notify(editor.summary, "info");
-				} else {
-					const diffText = await manager.diff(job);
-					ctx.ui.notify(diffText.split("\n").slice(0, 40).join("\n") || "No diff available.", "info");
-				}
-			} else {
-				ctx.ui.notify(await manager.discard(job), "info");
-			}
-			return;
-		}
-		ctx.ui.notify(heraldUsage("admin"), "warning");
-	};
-
-	pi.registerCommand("herald", {
-		description: "Herald v2 multi-agent orchestration (8+1 commands). Use /herald help for usage.",
-		getArgumentCompletions: (prefix) =>
-			buildHeraldCompletions(prefix, {
-				mode: policy.mode(),
-				config: currentConfig,
-				jobs: activeManager
-					? activeManager.jobs().map((job) => ({
-							id: job.id,
-							ready: job.ready,
-							entry: job.entry,
-							resumable: activeManager?.canResumeJob(job) ?? false,
-						}))
-					: [],
-				models: cachedCatalogModels,
-				agentNames: activeManager?.effectiveAgents().map((a) => a.name) ?? [],
-			}),
-		handler: async (args, ctx) => {
-			const { raw, canonical: subcommand, rest } = parseHeraldCommand(args, ctx.mode === "tui" ? "agents" : "help");
-
-			try {
-				if (subcommand === "help") {
-					ctx.ui.notify(formatHeraldCommandHelp(), "info");
-				} else if (subcommand === "run") {
-					let remaining = rest.trim();
-					let agentName: string | undefined;
-					let worktree = false;
-					let baseRef: string | undefined;
-					let fork = false;
-					while (remaining.length > 0) {
-						const tokenMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(remaining);
-						const tok = tokenMatch?.[1] ?? "";
-						const next = (tokenMatch?.[2] ?? "").trim();
-						if (!agentName && tok.startsWith("@") && tok.length > 1) {
-							agentName = tok.slice(1);
-							remaining = next;
-						} else if (tok === "-w" || tok === "--worktree") {
-							worktree = true;
-							remaining = next;
-						} else if (tok === "--fork") {
-							fork = true;
-							remaining = next;
-						} else if (tok === "--base") {
-							const baseMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(next);
-							baseRef = baseMatch?.[1];
-							remaining = (baseMatch?.[2] ?? "").trim();
-						} else {
-							break;
-						}
-					}
-					if (!remaining) {
-						ctx.ui.notify(heraldUsage("run"), "warning");
-						return;
-					}
-					const req: TaskRequest = {
-						task: remaining,
-						...(agentName ? { agent: agentName } : {}),
-						...(worktree ? { space: "worktree" } : {}),
-						...(fork ? { fork: true } : {}),
-						...(baseRef ? (baseRef.startsWith("s:") ? { from: baseRef } : { gitRef: baseRef }) : {}),
-					};
-					const batch = await requireManager().dispatch([req], true, ctx);
-					const launched = batch.tasks[0];
-					if (launched?.error) ctx.ui.notify(launched.error, "error");
-					else ctx.ui.notify(`Dispatched ${launched?.name ?? "worker"} (${launched?.runId}).`, "info");
-				} else if (subcommand === "race") {
-					const { remaining, options: compOpts } = parseCompetition(rest);
-					const pairMatch = /^(\S+)\s+([\s\S]+)$/.exec(remaining);
-					const rawSeats = pairMatch?.[1] ?? "";
-					const taskText = pairMatch?.[2]?.trim() ?? "";
-					const seats = rawSeats
-						.split(",")
-						.map((item) => item.trim())
-						.filter(Boolean);
-					if (seats.length < 2 || !taskText) {
-						ctx.ui.notify(heraldUsage("race"), "warning");
-						return;
-					}
-					const req: TaskRequest = {
-						task: taskText,
-						topology: { kind: compOpts.verify ? "panel" : "race", seats },
-						...(compOpts.verify ? { authority: "verify" as const } : {}),
-						...(compOpts.fork ? { fork: true } : {}),
-						...(compOpts.checks ? { checks: compOpts.checks } : {}),
-					};
-					const batch = await requireManager().dispatch([req], true, ctx);
-					const admittedTasks = batch.tasks.filter((task) => !task.error);
-					const rejected = batch.tasks.filter((task) => task.error);
-					if (admittedTasks.length === 0) {
-						ctx.ui.notify(rejected.map((t) => t.error).join("\n") || "Race dispatch rejected.", "error");
-					} else {
-						const groupId = admittedTasks[0]?.workId ?? batch.batchId;
-						const names = admittedTasks.map((t) => t.name ?? t.runId).join(", ");
-						ctx.ui.notify(
-							`Launched ${admittedTasks.length} ${compOpts.verify ? "panel" : "race"} seats (${names}) in group ${groupId}.`,
-							"info",
-						);
-					}
-				} else if (subcommand === "stage") {
-					const tokens = rest.trim() ? rest.trim().split(/\s+/) : [];
-					const isMain = tokens[0] === "--main";
-					if (isMain) tokens.shift();
-					const groupId = tokens[0];
-					const manager = requireManager();
-					if (isMain) {
-						const { result } = await manager.spaceCheckMain({
-							groupId,
-							executeCheck: checkExecutor(pi),
-							ctx,
-						});
-						ctx.ui.notify(boundedToolText(result.text), "info");
-					} else {
-						if (!groupId) {
-							ctx.ui.notify(await manager.work(), "info");
-							return;
-						}
-						const combined = await manager.spaceCombine({
-							targets: `group:${groupId}`,
-							groupId,
-							runChecks: true,
-							executeCheck: checkExecutor(pi),
-							ctx,
-						});
-						if (!combined.ok) {
-							ctx.ui.notify(`Stage conflicts:\n${combined.conflicts.join("\n")}`, "warning");
-						} else if (combined.checksPassed === false || combined.checkReceipt?.passed === false) {
-							ctx.ui.notify(
-								`Cannot stage ${combined.snapId} for group ${groupId}: isolated checks failed${combined.checkReceipt?.diagnostic ? ` (${combined.checkReceipt.diagnostic})` : ""}.`,
-								"error",
-							);
-						} else {
-							await manager.spaceStage(combined.snapId, groupId);
-							ctx.ui.notify(`Staged ${combined.snapId} for group ${groupId}.`, "info");
-						}
-					}
-				} else if (subcommand === "deliver") {
-					const tokens = rest.trim() ? rest.trim().split(/\s+/) : [];
-					const target = tokens.shift();
-					if (!target) {
-						ctx.ui.notify(heraldUsage("deliver"), "warning");
-						return;
-					}
-					const exactIdx = tokens.indexOf("--exact");
-					const mode = exactIdx >= 0 ? "exact" : "merge";
-					if (exactIdx >= 0) tokens.splice(exactIdx, 1);
-					const { paths, hunks } = selectionArgs(tokens);
-					const res = await requireManager().spaceDeliver({
-						target,
-						mode,
-						paths,
-						hunks,
-						ctx,
-					});
-					const summaryText = res.ok
-						? `Delivered ${res.snapId} (${res.appliedFiles} file(s), op ${res.opId}).`
-						: res.declined
-							? `Delivery declined (${res.opId}).`
-							: (res.error ?? `Delivery phase: ${res.phase}`);
-					ctx.ui.notify(boundedToolText(summaryText), "info");
-				} else if (subcommand === "handoff") {
-					let remaining = rest.trim();
-					let worktree = false;
-					let noFork = false;
-					let noSplit = false;
-					while (remaining.startsWith("-")) {
-						const tokenMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(remaining);
-						const flag = tokenMatch?.[1];
-						const next = tokenMatch?.[2] ?? "";
-						if (flag === "--worktree" || flag === "-w") {
-							worktree = true;
-							remaining = next.trim();
-						} else if (flag === "--no-fork" || flag === "--fresh") {
-							noFork = true;
-							remaining = next.trim();
-						} else if (flag === "--no-split") {
-							noSplit = true;
-							remaining = next.trim();
-						} else {
-							break;
-						}
-					}
-					if (!remaining) {
-						ctx.ui.notify(heraldUsage("handoff"), "warning");
-						return;
-					}
-					const useFork = !noFork && ctx.sessionManager.getBranch().length > 0;
-					const batch = await requireManager().dispatch(
-						[
-							{
-								task: remaining,
-								handoff: true,
-								...(worktree ? { space: "worktree" } : {}),
-								...(useFork ? { fork: true } : {}),
-								...(noSplit ? { split: false } : {}),
-							},
-						],
-						false,
-						ctx,
-					);
-					const launched = batch.tasks[0];
-					if (launched?.error) ctx.ui.notify(launched.error, "error");
-					else {
-						ctx.ui.notify(
-							launched?.details?.output ||
-								`Handed off ${launched?.name ?? "session"} (${launched?.details?.terminalId ?? launched?.runId}).`,
-							"info",
-						);
-					}
-				} else if (subcommand === "agents") {
-					const trimmed = rest.trim();
-					const manager = requireManager();
-					if (trimmed === "reload") {
-						const catalog = await manager.reloadAgents(ctx);
-						registerDispatchTool(currentConfig);
-						ctx.ui.notify(`Reloaded ${Object.keys(catalog.agents).length} effective agents.`, "info");
-					} else if (trimmed === "import") {
-						const found = await discoverImportableExternalAgents({
-							projectRoot: ctx.cwd,
-							isProjectTrusted: ctx.isProjectTrusted(),
-						});
-						const text = found.length
-							? [
-									`Found ${found.length} importable external agent(s):`,
-									...found.map((c) => `  - ${c.name} (${c.format}/${c.scope}): ${c.sourcePath}`),
-								].join("\n")
-							: "No external Claude/Cursor agents found to import.";
-						ctx.ui.notify(text, "info");
-					} else if (trimmed && !activeUi) {
-						const def = manager.effectiveAgents().find((a) => a.name === trimmed);
-						ctx.ui.notify(
-							def
-								? `${def.name} (${def.authority}, ${def.source}): ${def.description}`
-								: `No catalog agent '${trimmed}'.`,
-							"info",
-						);
-					} else if (!trimmed && !activeUi) {
-						const defs = manager.effectiveAgents();
-						ctx.ui.notify(
-							defs.map((d) => `${d.name} (${d.authority}, ${d.source}) — ${d.description}`).join("\n") ||
-								"No effective agents loaded.",
-							"info",
-						);
-					} else {
-						await openOverlay(trimmed, ctx);
-					}
-				} else if (subcommand === "config") {
-					const pair = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest.trim());
-					const arg = (pair?.[1] ?? "").toLowerCase();
-					const argRest = (pair?.[2] ?? "").trim();
-					if (arg === "mode") {
-						policy.handleMode(argRest, ctx);
-					} else if (arg === "contract") {
-						const manager = requireManager();
-						if (!argRest || argRest === "show") {
-							const cur = manager.getContract();
-							ctx.ui.notify(cur ? `Branch contract: ${cur.filePath}` : "No branch contract mounted.", "info");
-						} else if (argRest === "clear") {
-							manager.clearContract();
-							ctx.ui.notify("Cleared branch contract.", "info");
-						} else {
-							const state = await manager.setContract(argRest);
-							ctx.ui.notify(`Mounted branch contract: ${state.filePath}`, "info");
-						}
-					} else if (!arg || arg === "session" || arg === "global") {
-						if (!activeUi) {
-							ctx.ui.notify("Herald settings require TUI mode.", "error");
-							return;
-						}
-						const scope: HeraldConfigScope = arg === "global" ? "global" : "session";
-						await activeUi.open(undefined, "config", scope);
-					} else {
-						ctx.ui.notify(heraldUsage("config"), "warning");
-					}
-				} else if (subcommand === "admin") {
-					const pair = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest.trim());
-					const sub = (pair?.[1] ?? "").toLowerCase();
-					const subRest = pair?.[2] ?? "";
-					await runAdminCommand(sub, subRest, ctx);
-				} else if (subcommand === "mode") {
-					policy.handleMode(rest, ctx);
-				} else if (subcommand === "contract") {
-					const manager = requireManager();
-					const trimmed = rest.trim();
-					if (!trimmed || trimmed === "show") {
-						const cur = manager.getContract();
-						ctx.ui.notify(cur ? `Branch contract: ${cur.filePath}` : "No branch contract mounted.", "info");
-					} else if (trimmed === "clear") {
-						manager.clearContract();
-						ctx.ui.notify("Cleared branch contract.", "info");
-					} else {
-						const state = await manager.setContract(trimmed);
-						ctx.ui.notify(`Mounted branch contract: ${state.filePath}`, "info");
-					}
-				} else if (subcommand === "fork") {
-					const taskText = rest.trim();
-					if (!taskText) {
-						ctx.ui.notify(heraldUsage("fork"), "warning");
-						return;
-					}
-					const batch = await requireManager().dispatch([{ task: taskText, fork: true }], true, ctx);
-					const launched = batch.tasks[0];
-					ctx.ui.notify(
-						launched?.error ?? `Forked background agent ${launched?.name ?? "worker"} (${launched?.runId}).`,
-						launched?.error ? "error" : "info",
-					);
-				} else if (subcommand === "list") {
-					ctx.ui.notify(formatBranchList(), "info");
-				} else if (subcommand === "work") {
-					if (!rest && ctx.mode === "tui" && activeUi) await activeUi.open(undefined, "work");
-					else {
-						ctx.ui.notify(
-							await requireManager().work(rest.trim() === "--list" ? undefined : rest.trim() || undefined),
-							"info",
-						);
-					}
-				} else if (subcommand === "verify") {
-					const tokens = rest.trim() ? rest.trim().split(/\s+/) : [];
-					const run = tokens[0] === "--run";
-					if (run) tokens.shift();
-					const id = tokens[0]?.startsWith("--") ? undefined : tokens.shift();
-					const { paths, hunks } = selectionArgs(tokens);
-					if (hunks) throw new Error("Verification accepts files, not hunks.");
-					const text = run
-						? await runMainChecks(requireManager(), ctx, checkExecutor(pi), id, paths)
-						: await requireManager().inspectWork(id, paths);
-					ctx.ui.notify(boundedToolText(text), "info");
-				} else if (subcommand === "report") {
-					const id = rest.trim();
-					if (!id) throw new Error(heraldUsage("report"));
-					ctx.ui.notify(boundedToolText(await requireManager().report(id)), "info");
-				} else if (subcommand === "preview") {
-					const tokens = rest.trim() ? rest.trim().split(/\s+/) : [];
-					const target = tokens.shift();
-					if (!target) throw new Error(heraldUsage("preview"));
-					const job = requireManager().lookup(target);
-					ctx.ui.notify(
-						boundedToolText(await requireManager().apply(job, { dryRun: true, ...selectionArgs(tokens) })),
-						"info",
-					);
-				} else if (
-					[
-						"reply",
-						"deny",
-						"steer",
-						"resume",
-						"stop",
-						"grant",
-						"detach",
-						"peers",
-						"recover",
-						"watch",
-						"cleanup",
-						"compare",
-						"diff",
-						"discard",
-					].includes(subcommand)
-				) {
-					await runAdminCommand(subcommand, rest, ctx);
-				} else if (ctx.mode === "tui") {
-					await openOverlay(args, ctx);
-				} else {
-					ctx.ui.notify(`Unknown Herald subcommand: ${raw}\n${formatHeraldCommandHelp()}`, "warning");
-				}
-			} catch (error) {
-				ctx.ui.notify(displayText(error instanceof Error ? error.message : String(error)), "error");
+				return fail(`Unsupported herald_ctl action: ${String(action)}`);
+			} catch (err) {
+				return fail(errorMessage(err));
 			}
 		},
 	});

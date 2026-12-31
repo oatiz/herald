@@ -31,6 +31,8 @@ export const RUN_STATUS_SET = new Set<string>(RUN_STATUSES);
 
 export const TASK_OUTCOMES = ["done", "partial", "blocked", "unknown"] as const;
 export type TaskOutcome = (typeof TASK_OUTCOMES)[number];
+export type WorkspaceLifecycleState = "active" | "applied" | "reverted" | "cleaned";
+export type QueueReason = "after" | "slot" | "preparing";
 
 export const HERALD_CTL_ACTIONS = ["wait", "inspect", "steer", "stop", "apply", "revert", "clean", "contract"] as const;
 export type HeraldCtlAction = (typeof HERALD_CTL_ACTIONS)[number];
@@ -94,7 +96,20 @@ export interface ModelChoice {
 	thinking: ModelThinkingLevel;
 }
 
+export interface RequestedModel extends ModelChoice {
+	preset?: string;
+}
+
+export interface ObservedModel {
+	provider: string;
+	model: string;
+	thinking?: ModelThinkingLevel;
+	providerThinkingLevel?: string;
+}
+
 export interface RoutedModelChoice extends ModelChoice {
+	/** Original target before capability clamping or quota fallback. Absent on legacy runs. */
+	requested?: RequestedModel;
 	family: string;
 	presetUsed?: string;
 	fallbackUsed: boolean;
@@ -112,6 +127,7 @@ export interface TaskUsage {
 
 export interface SessionMetrics {
 	compactions: number;
+	sessionCompactions?: number;
 	turns: number;
 	toolCalls: number;
 	contextTokens?: number;
@@ -128,6 +144,7 @@ export interface TaskActivityStep {
 }
 
 export interface TranscriptLine {
+	toolCallId?: string;
 	kind: "user" | "assistant" | "tool";
 	text: string;
 	state?: "running" | "ok" | "error";
@@ -177,11 +194,12 @@ export interface RunDetails {
 	outcome?: TaskOutcome;
 	handback?: Handback;
 	selected?: ModelChoice;
-	observed?: ModelChoice;
+	observed?: ObservedModel;
 	usage?: TaskUsage;
 	metrics?: SessionMetrics;
 	pane?: string;
 	paneKind?: "assistant" | "tool";
+	inFlight?: TranscriptLine;
 	recentSteps?: TaskActivityStep[];
 	output?: string;
 	sessionFile?: string;
@@ -190,6 +208,7 @@ export interface RunDetails {
 	reportPath?: string;
 	postEditCheck?: PostEditCheckSummary;
 	changedFiles?: ChangedFileRecord[];
+	diffStats?: { additions: number; deletions: number };
 	touchedFiles?: string[];
 	ranMutatingBash?: boolean;
 	warnings?: string[];
@@ -202,6 +221,8 @@ export interface BatchEntry {
 	agentId: string;
 	name: string;
 	task: string;
+	archivedFrom?: string;
+	seatGroup?: string;
 	mode: TaskMode;
 	isolation: IsolationMode;
 	status: RunStatus;
@@ -212,6 +233,8 @@ export interface BatchEntry {
 	peers?: string[];
 	peerGroup?: string;
 	after?: string[];
+	queueReason?: QueueReason;
+	waitingOn?: string[];
 	preamble?: string;
 	contractHash?: string;
 	admittedAt: number;
@@ -219,6 +242,9 @@ export interface BatchEntry {
 	preCommitId?: string;
 	preRepoRoot?: string;
 	preRepoSnapshots?: Array<{ repoRoot: string; relPrefix: string; preCommitId: string }>;
+	workspaceState?: WorkspaceLifecycleState;
+	hasRevertToken?: boolean;
+	lastApplyConflicts?: string[];
 	modelPlan: RoutedModelChoice;
 	details?: RunDetails;
 	error?: string;
@@ -250,6 +276,10 @@ export interface RunReceipt {
 		model: string;
 		thinking: string;
 		preset?: string;
+		requested?: RequestedModel;
+		selected?: ModelChoice;
+		observed?: ObservedModel;
+		divergedFromPlan?: boolean;
 		fallbackUsed?: boolean;
 		diversityDegraded?: boolean;
 	};
@@ -257,6 +287,28 @@ export interface RunReceipt {
 	error?: string;
 	usage?: TaskUsage;
 	metrics?: SessionMetrics;
+}
+
+/** One projection for the live monitor, inspect, notifications and settled receipts. */
+export function effectiveModel(entry: Pick<BatchEntry, "modelPlan" | "details">): RunReceipt["model"] {
+	const { modelPlan: plan, details } = entry;
+	const observed = details?.observed;
+	const provider = observed?.provider ?? details?.provider ?? plan.provider;
+	const model = observed?.model ?? details?.model ?? plan.model;
+	const changed = provider !== plan.provider || model !== plan.model;
+	const thinking = observed?.thinking ?? (observed && changed ? "unknown" : (details?.thinking ?? plan.thinking));
+	return {
+		provider,
+		model,
+		thinking,
+		selected: { provider: plan.provider, model: plan.model, thinking: plan.thinking },
+		...(plan.requested ? { requested: plan.requested } : {}),
+		...(observed ? { observed } : {}),
+		...(plan.presetUsed ? { preset: plan.presetUsed } : {}),
+		...(plan.fallbackUsed ? { fallbackUsed: true } : {}),
+		...(plan.diversityDegraded ? { diversityDegraded: true } : {}),
+		divergedFromPlan: changed || thinking !== plan.thinking,
+	};
 }
 
 export interface NotificationCardItem {
@@ -269,6 +321,13 @@ export interface NotificationCardItem {
 	duration?: string;
 	workspaceDir?: string;
 	changedCount?: number;
+	isolation?: IsolationMode;
+	workspaceState?: WorkspaceLifecycleState;
+	checksVerified?: boolean;
+	failedCheck?: string;
+	warningsCount?: number;
+	model?: string;
+	error?: string;
 	headline: string;
 	summary?: string;
 }

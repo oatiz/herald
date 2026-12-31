@@ -26,8 +26,8 @@ import { createChildSteering } from "./steering.ts";
 import {
 	type Handback,
 	type IsolationMode,
-	type ModelChoice,
 	messageText,
+	type ObservedModel,
 	type RawTokenUsage,
 	type SessionMetrics,
 	sanitizeInline,
@@ -89,13 +89,13 @@ function extractStepTarget(toolName: string, args: unknown): string | undefined 
 	return undefined;
 }
 
-function extractObservedModel(msg: AssistantMessage | undefined): ModelChoice | undefined {
+function extractObservedModel(msg: AssistantMessage | undefined): ObservedModel | undefined {
 	if (!msg || typeof msg.provider !== "string" || typeof msg.model !== "string") return undefined;
-	const raw = msg as unknown as { thinking?: string };
 	return {
 		provider: msg.provider,
 		model: msg.model,
-		thinking: (typeof raw.thinking === "string" ? raw.thinking : "medium") as ModelChoice["thinking"],
+		...(msg.thinkingLevel !== undefined ? { thinking: msg.thinkingLevel } : {}),
+		...(msg.providerThinkingLevel !== undefined ? { providerThinkingLevel: msg.providerThinkingLevel } : {}),
 	};
 }
 
@@ -103,6 +103,7 @@ function collectUsageAndMetrics(
 	ctx: ExtensionContext,
 	entries: readonly SessionEntry[],
 	startIdx: number,
+	priorCompactions: number,
 	settled: boolean,
 ): { usage?: ReturnType<UsageAccumulator["snapshot"]>; metrics: SessionMetrics } {
 	const acc = new UsageAccumulator();
@@ -142,6 +143,7 @@ function collectUsageAndMetrics(
 		usage: acc.snapshot(settled),
 		metrics: {
 			compactions,
+			sessionCompactions: priorCompactions + compactions,
 			turns,
 			toolCalls,
 			...(typeof ctxUsage?.tokens === "number" ? { contextTokens: ctxUsage.tokens } : {}),
@@ -168,7 +170,11 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 	let reportedHandback: Handback | undefined;
 	let finalized = false;
 	let historyStartIdx = 0;
-	let observedModel: ModelChoice | undefined;
+	let priorCompactions = 0;
+	let inFlight: TranscriptLine | undefined;
+	let observedModel: ObservedModel | undefined;
+	let completedOutput = "";
+	let previewTimer: ReturnType<typeof setTimeout> | undefined;
 	let latestPreviewText = "";
 	let latestPaneKind: "assistant" | "tool" = "assistant";
 	let lastPreviewMs = 0;
@@ -184,20 +190,52 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 	const steering = createChildSteering(pi, runDir);
 
 	const previewWriter = new CoalescedWriter(async () => {
-		if (!activeCtx || finalized) return;
+		if (!activeCtx) return;
 		const entries = activeCtx.sessionManager.getEntries();
-		const { usage, metrics } = collectUsageAndMetrics(activeCtx, entries, historyStartIdx, false);
+		const { usage, metrics } = collectUsageAndMetrics(activeCtx, entries, historyStartIdx, priorCompactions, false);
+		const checkEval = declaredChecks.length > 0 || gate.edited ? gate.evaluate() : undefined;
+		const postEditCheck = checkEval
+			? {
+					edited: checkEval.edited,
+					verified: checkEval.verified,
+					mutationSeq: checkEval.mutationSeq,
+					results: checkEval.results,
+				}
+			: undefined;
 		const payload: ChildPreview = {
 			version: 1,
-			...(latestPreviewText ? { text: latestPreviewText.slice(-4000), paneKind: latestPaneKind } : {}),
+			...(latestPreviewText ? { text: latestPreviewText, paneKind: latestPaneKind } : {}),
+			...(inFlight ? { inFlight } : {}),
 			...(observedModel ? { observed: observedModel } : {}),
 			...(usage ? { usage } : {}),
 			metrics,
 			recentSteps: recentSteps.slice(-8),
+			...(postEditCheck ? { postEditCheck } : {}),
 			updatedAt: Date.now(),
 		};
 		await writeJsonAtomic(previewPath, payload);
 	});
+
+	// Pi sends cumulative snapshots. Replace the in-flight text; append only completed messages.
+	const publishPreview = () => {
+		clearTimeout(previewTimer);
+		previewTimer = undefined;
+		lastPreviewMs = Date.now();
+		void previewWriter.schedule();
+	};
+	const showOutput = (kind: "assistant" | "tool", text: string, phase: "start" | "update" | "end") => {
+		if (finalized || !text.trim()) return;
+		latestPaneKind = kind;
+		inFlight = phase === "update" ? { kind, text: text.slice(-4000) } : undefined;
+		latestPreviewText = `${completedOutput}${completedOutput ? "\n" : ""}${text.slice(-4000)}`.slice(-4000);
+		if (phase === "end") completedOutput = latestPreviewText.trimEnd();
+		const delay = POLL_INTERVAL_MS - (Date.now() - lastPreviewMs);
+		if (phase !== "update" || delay <= 0) publishPreview();
+		else if (!previewTimer) {
+			previewTimer = setTimeout(publishPreview, delay);
+			previewTimer.unref?.();
+		}
+	};
 
 	const transcriptWriter = new CoalescedWriter(async () => {
 		await writeJsonAtomic(transcriptPath, transcriptLines.slice(-400));
@@ -250,6 +288,7 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 			if (params.outcome === "done" && declaredChecks.length > 0) {
 				const checkRes = await gate.verifyOrRunMissing(options.checkRunner ?? defaultShellCheckRunner, signal);
 				if (!checkRes.verified) {
+					void previewWriter.schedule();
 					const tail = checkRes.failedOutputTail ? `\n\nOutput tail:\n${checkRes.failedOutputTail}` : "";
 					throw new Error(
 						`Cannot report outcome "done": declared check "${checkRes.failedCheck ?? checkRes.pendingChecks[0]}" failed (exit ${checkRes.failedExitCode ?? 1}).${tail}\nFix the issue and re-run checks, or call herald_report with outcome "partial" or "blocked".`,
@@ -415,10 +454,22 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 
 	pi.on("session_start", async (_event, ctx) => {
 		activeCtx = ctx;
-		historyStartIdx = ctx.sessionManager.getEntries().length;
+		const entries = ctx.sessionManager.getEntries();
+		historyStartIdx = entries.length;
+		priorCompactions = entries.filter((entry) => entry.type === "compaction").length;
 		reportedHandback = undefined;
 		gate = new CausalMutationGate(declaredChecks, ctx.cwd || workspaceRoot);
 		filterChildTools();
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		steering.start(ctx, true);
+	});
+
+	pi.on("session_compact", (_event, ctx) => {
+		if (finalized) return;
+		activeCtx = ctx;
+		return previewWriter.schedule();
 	});
 
 	pi.on("before_agent_start", (event) => {
@@ -459,12 +510,8 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 
 	pi.on("message_start", ({ message }) => (message?.role === "user" ? steering?.onUserMessage(message) : undefined));
 
-	pi.on("message_update", (event) => {
-		if (Date.now() - lastPreviewMs < POLL_INTERVAL_MS) return;
-		lastPreviewMs = Date.now();
-		latestPreviewText = messageText(event.message);
-		latestPaneKind = "assistant";
-		void previewWriter.schedule();
+	pi.on("message_update", ({ message }) => {
+		if (message.role === "assistant") showOutput("assistant", messageText(message), "update");
 	});
 
 	pi.on("message_end", ({ message }) => {
@@ -472,12 +519,12 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 			transcriptLines.push({ kind: "user", text: messageText(message).slice(0, 4000) });
 			void transcriptWriter.schedule();
 		} else if (message?.role === "assistant") {
-			observedModel = extractObservedModel(message as AssistantMessage) ?? observedModel;
+			observedModel = extractObservedModel(message) ?? observedModel;
 			const txt = messageText(message);
-			latestPreviewText = txt;
-			latestPaneKind = "assistant";
+			inFlight = undefined;
+			showOutput("assistant", txt, "end");
 			transcriptLines.push({ kind: "assistant", text: txt.slice(0, 8000) });
-			void previewWriter.schedule();
+			if (!txt.trim()) void previewWriter.schedule();
 			void transcriptWriter.schedule();
 		}
 	});
@@ -498,11 +545,15 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 		activeStepByCallId.set(event.toolCallId, step);
 
 		const label = target ? `${event.toolName} · ${target}` : event.toolName;
-		latestPreviewText = label;
-		latestPaneKind = "tool";
-		transcriptLines.push({ kind: "tool", text: label, state: "running" });
-		void previewWriter.schedule();
+		showOutput("tool", label, "start");
+		transcriptLines.push({ kind: "tool", toolCallId: event.toolCallId, text: label, state: "running" });
 		void transcriptWriter.schedule();
+	});
+
+	pi.on("tool_execution_update", ({ toolCallId, toolName, partialResult }) => {
+		if (!activeStepByCallId.has(toolCallId)) return;
+		const text = messageText(partialResult);
+		if (text.trim()) showOutput("tool", `${toolName}\n${text}`, "update");
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
@@ -538,20 +589,20 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 			}
 		}
 
-		latestPreviewText = `${event.toolName}${event.isError ? " (failed)" : ""}\n${outText.slice(0, 2000)}`;
-		latestPaneKind = "tool";
+		showOutput("tool", `${event.toolName}${event.isError ? " (failed)" : ""}\n${outText}`, "end");
 		transcriptLines.push({
 			kind: "tool",
-			text: `${event.toolName}: ${outText.slice(0, 2000)}`,
+			toolCallId: event.toolCallId,
+			text: `${event.toolName}${step?.target ? ` · ${step.target}` : ""}:\n${outText.slice(0, 2000)}`,
 			state: event.isError ? "error" : "ok",
 		});
-		void previewWriter.schedule();
 		void transcriptWriter.schedule();
 	});
 
 	const finalize = async (ctx: ExtensionContext, settled: boolean, fallbackError?: string) => {
 		if (finalized) return;
 		finalized = true;
+		if (previewTimer) publishPreview();
 		await steering?.stop(fallbackError ?? "child finished");
 		await Promise.all([previewWriter.flush(), transcriptWriter.flush()]);
 
@@ -565,7 +616,7 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 					e.type === "message" && e.message.role === "assistant",
 			)?.message;
 
-		const { usage, metrics } = collectUsageAndMetrics(ctx, entries, historyStartIdx, settled);
+		const { usage, metrics } = collectUsageAndMetrics(ctx, entries, historyStartIdx, priorCompactions, settled);
 		const checkEval = gate.evaluate();
 		const postEditCheck =
 			declaredChecks.length > 0 || checkEval.edited
@@ -578,11 +629,11 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 				: undefined;
 
 		let handback = reportedHandback;
-		let status: ChildResult["status"] = fallbackError ? "failed" : "completed";
+		const errorText = (!handback && lastAssistant?.errorMessage) || fallbackError;
+		const status: ChildResult["status"] = errorText ? "failed" : "completed";
 		let outcome: TaskOutcome | undefined = handback?.outcome;
-		let errorText = fallbackError;
 
-		if (!fallbackError && !handback) {
+		if (!errorText && !handback) {
 			const fallbackSummary = messageText(lastAssistant).trim() || "(worker exited without calling herald_report)";
 			const unverifiedDone = declaredChecks.length > 0 && !checkEval.verified;
 			outcome = unverifiedDone ? "partial" : "done";
@@ -593,12 +644,6 @@ export function registerChildReporter(pi: ExtensionAPI, resultPath: string, opti
 					? { blockers: [`Declared checks were not verified: ${checkEval.pendingChecks.join(", ")}`] }
 					: {}),
 			};
-		}
-
-		if ((lastAssistant as { errorMessage?: string } | undefined)?.errorMessage && !reportedHandback) {
-			status = "failed";
-			errorText = (lastAssistant as unknown as { errorMessage: string }).errorMessage;
-			outcome = undefined;
 		}
 
 		const sessionFile = (

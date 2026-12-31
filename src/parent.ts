@@ -38,12 +38,13 @@ import {
 	type AvailableModelInfo,
 	isEntryResumable,
 	type PlannedRunSpec,
+	PresetUnavailableError,
 	planBatch,
 	QuotaCircuitBreaker,
 	routeTaskModel,
 } from "./plan.ts";
-import { type RunExecutor, recoverCoreExit, writeRunReportMarkdown } from "./runner.ts";
-import { requestSteer } from "./steering.ts";
+import { archiveQuotaAttempt, type RunExecutor, recoverCoreExit, writeRunReportMarkdown } from "./runner.ts";
+import { readSteerAck, requestSteer } from "./steering.ts";
 import {
 	type BatchDetails,
 	type BatchEntry,
@@ -51,6 +52,7 @@ import {
 	type ChangedFileRecord,
 	type ContractState,
 	DIVERSITY_POLICIES,
+	effectiveModel,
 	entryOutcome,
 	formatDuration,
 	HERALD_BATCH_ENTRY,
@@ -71,7 +73,13 @@ import {
 	TASK_MODES,
 	type TranscriptLine,
 } from "./types.ts";
-import { setupHeraldObserverUi } from "./ui.ts";
+import {
+	renderHeraldCall,
+	renderHeraldCtlCall,
+	renderHeraldCtlResult,
+	renderHeraldResult,
+	setupHeraldObserverUi,
+} from "./ui.ts";
 
 export const BATCH_FAIR_SHARE_BYTES = 12 * 1024;
 export const INSPECT_BUDGET_BYTES = 48 * 1024;
@@ -82,6 +90,7 @@ interface ManagedJob {
 	background: boolean;
 	entry: BatchEntry;
 	runDir: string;
+	dirReady?: Promise<string | undefined>;
 	agentDir: string;
 	ready: boolean;
 	consumed: boolean;
@@ -92,6 +101,24 @@ interface ManagedJob {
 
 function asJson(val: unknown): AgentToolResult<unknown>["structuredContent"] {
 	return JSON.parse(JSON.stringify(val)) as AgentToolResult<unknown>["structuredContent"];
+}
+
+function waitPromiseOrAbort(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Aborted."));
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason ?? new Error("Aborted."));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolve();
+			},
+			(err) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(err);
+			},
+		);
+	});
 }
 
 function toPosixRel(fromDir: string, toPath: string): string {
@@ -166,10 +193,16 @@ function formatReceiptBlock(r: RunReceipt): string {
 
 function buildNotificationCardItem(r: RunReceipt, entry: BatchEntry): NotificationCardItem {
 	const firstLine = r.summary.split(/\r?\n/).find((l) => l.trim().length > 0) ?? r.error ?? "";
+	const failedCheck =
+		!r.checksVerified && entry.details?.postEditCheck
+			? (entry.details.postEditCheck.results.find((c) => c.exitCode !== undefined && c.exitCode !== 0)?.command ??
+				entry.details.postEditCheck.results[0]?.command)
+			: undefined;
 	return {
 		id: r.runId,
 		name: r.name,
 		mode: r.mode,
+		isolation: r.isolation,
 		status: r.status,
 		outcome: r.outcome,
 		statusLabel: runLabel(entry),
@@ -179,9 +212,29 @@ function buildNotificationCardItem(r: RunReceipt, entry: BatchEntry): Notificati
 		),
 		workspaceDir: r.workspaceDir,
 		changedCount: r.changedFiles.length,
+		...(entry.workspaceState ? { workspaceState: entry.workspaceState } : {}),
+		...(entry.checks && entry.checks.length > 0 ? { checksVerified: r.checksVerified } : {}),
+		...(failedCheck ? { failedCheck } : {}),
+		...(r.warnings?.length ? { warningsCount: r.warnings.length } : {}),
+		model: `${r.model.provider}/${r.model.model}:${r.model.thinking}`,
+		...(r.error ? { error: r.error } : {}),
 		headline: sanitizeInline(firstLine).slice(0, 140),
 		summary: r.summary,
 	};
+}
+
+// Count hunk lines, not file headers. Opening a comparison or Diff never scans the workspace.
+function lineCounts(diff: string) {
+	let additions = 0;
+	let deletions = 0;
+	let inHunk = false;
+	for (const line of diff.split("\n")) {
+		if (line.startsWith("diff --git ")) inHunk = false;
+		else if (line.startsWith("@@ ")) inHunk = true;
+		else if (inHunk && line.startsWith("+")) additions++;
+		else if (inHunk && line.startsWith("-")) deletions++;
+	}
+	return { additions, deletions };
 }
 
 class HeraldController {
@@ -206,7 +259,7 @@ class HeraldController {
 		private readonly execute: RunExecutor,
 		private readonly onStateChange: (ctx?: ExtensionContext) => void,
 	) {
-		this.breaker = new QuotaCircuitBreaker(path.join(getAgentDir(), "herald", "quota-cooldowns.json"));
+		this.breaker = new QuotaCircuitBreaker(path.join(path.dirname(configPath), "quota-cooldowns.json"));
 	}
 
 	get sessionDir(): string {
@@ -214,11 +267,52 @@ class HeraldController {
 	}
 
 	setPlanning(planning: boolean): void {
+		if (this.isPlanning === planning) return;
 		this.isPlanning = planning;
+		this.onStateChange();
 	}
 
 	getPlanning(): boolean {
 		return this.isPlanning;
+	}
+
+	getBranchMeta() {
+		return {
+			contract: this.contract,
+			isPlanning: this.isPlanning,
+			activeSlots: this.activeSlots,
+			maxConcurrent: this.config().maxConcurrent,
+		};
+	}
+
+	getPeerSummary(peerGroup: string, agentName: string): { total: number; unread: number } | undefined {
+		try {
+			return new PeerMailbox(this.sessionDir).summary(peerGroup, agentName);
+		} catch {
+			return undefined;
+		}
+	}
+
+	notifyStateChange(ctx?: ExtensionContext): void {
+		this.onStateChange(ctx);
+	}
+
+	async persistEntry(job: ManagedJob): Promise<void> {
+		await writeJsonAtomic(path.join(job.runDir, "receipt-entry.json"), job.entry).catch(() => {});
+	}
+
+	async markCleanedRunIds(runIds: Iterable<string>, ctx?: ExtensionContext): Promise<void> {
+		const cleanedSet = new Set(runIds);
+		if (cleanedSet.size === 0) return;
+		let changed = false;
+		for (const job of this.jobsById.values()) {
+			if (!cleanedSet.has(job.id)) continue;
+			job.entry.workspaceState = "cleaned";
+			job.entry.lastApplyConflicts = undefined;
+			await this.persistEntry(job);
+			changed = true;
+		}
+		if (changed) this.onStateChange(ctx);
 	}
 
 	config(): HeraldConfig {
@@ -250,6 +344,7 @@ class HeraldController {
 			this.contract = null;
 			this.persistContractEntry(null);
 			this.emitContractChanged(source);
+			this.onStateChange();
 			return { ok: true, state: null };
 		}
 		const resolved = path.isAbsolute(filePath)
@@ -270,6 +365,7 @@ class HeraldController {
 			this.contract = state;
 			this.persistContractEntry(state);
 			this.emitContractChanged(source);
+			this.onStateChange();
 			return { ok: true, state };
 		} catch (err) {
 			return { ok: false, state: this.contract, error: errorMessage(err) };
@@ -364,7 +460,23 @@ class HeraldController {
 					if (!isTerminal(savedEntry.status)) {
 						await recoverCoreExit(runDir).catch(() => false);
 						savedEntry.status = "stopped";
+						savedEntry.queueReason = undefined;
+						savedEntry.waitingOn = undefined;
 						savedEntry.error = "Session restarted before worker completed.";
+						if (savedEntry.details) {
+							savedEntry.details.status = "stopped";
+							savedEntry.details.prompt = undefined;
+						}
+					}
+					if (savedEntry.isolation === "clone" && !savedEntry.workspaceState) {
+						const sb = await readSandboxRecord(runDir).catch(() => undefined);
+						if (sb?.state) savedEntry.workspaceState = sb.state;
+					}
+					if (existsSync(path.join(runDir, "revert.done"))) {
+						savedEntry.workspaceState = "reverted";
+						savedEntry.hasRevertToken = false;
+					} else if (savedEntry.hasRevertToken === undefined && existsSync(path.join(runDir, "revert.json"))) {
+						savedEntry.hasRevertToken = true;
 					}
 					const agentId = savedEntry.agentId || runId;
 					let resolveDone!: () => void;
@@ -398,7 +510,13 @@ class HeraldController {
 
 		// Background 72h TTL orphan sandbox sweep
 		const cfg = this.config();
-		void sweepExpiredSandboxes(this.baseDir, { ttlHours: cfg.worktree.ttlHours ?? 72 }).catch(() => {});
+		const sweepGeneration = this.branchGeneration;
+		void sweepExpiredSandboxes(this.baseDir, { ttlHours: cfg.worktree.ttlHours ?? 72 })
+			.then(async (swept) => {
+				if (sweepGeneration !== this.branchGeneration || swept.cleanedRunIds.length === 0) return;
+				await this.markCleanedRunIds(swept.cleanedRunIds, ctx);
+			})
+			.catch(() => {});
 	}
 
 	shutdown(): void {
@@ -462,14 +580,7 @@ class HeraldController {
 			resumable: resumeState.resumable,
 			reportPath,
 			summary,
-			model: {
-				provider: entry.details?.provider ?? entry.modelPlan.provider,
-				model: entry.details?.model ?? entry.modelPlan.model,
-				thinking: entry.details?.thinking ?? entry.modelPlan.thinking,
-				...(entry.modelPlan.presetUsed ? { preset: entry.modelPlan.presetUsed } : {}),
-				...(entry.modelPlan.fallbackUsed ? { fallbackUsed: true } : {}),
-				...(entry.modelPlan.diversityDegraded ? { diversityDegraded: true } : {}),
-			},
+			model: effectiveModel(entry),
 			...(entry.details?.warnings?.length ? { warnings: entry.details.warnings } : {}),
 			...(entry.error ? { error: entry.error } : {}),
 			...(entry.details?.usage ? { usage: entry.details.usage } : {}),
@@ -547,6 +658,7 @@ class HeraldController {
 		const agentDir = getAgentDir();
 		const trustedRoots = loadTrustedRootsSync(agentDir, ctx.cwd, ctx.isProjectTrusted());
 
+		const parentModel = currentParentModel(ctx);
 		const plan = planBatch(input, {
 			parentCwd: ctx.cwd,
 			isParentTrusted: ctx.isProjectTrusted(),
@@ -554,7 +666,7 @@ class HeraldController {
 			isPlanning: this.isPlanning,
 			contractHash: this.contract?.sha256,
 			config: cfg,
-			parentModel: currentParentModel(ctx),
+			parentModel,
 			availableModels: listAvailableModels(ctx),
 			existingEntries: this.entries(),
 			breaker: this.breaker,
@@ -572,6 +684,7 @@ class HeraldController {
 						job.entry.agentId === spec.archivedExistingAgent.agentId &&
 						job.entry.name === spec.archivedExistingAgent.oldName
 					) {
+						job.entry.archivedFrom = job.entry.archivedFrom ?? spec.archivedExistingAgent.oldName;
 						job.entry.name = spec.archivedExistingAgent.archivedName;
 						await writeJsonAtomic(path.join(job.runDir, "receipt-entry.json"), job.entry).catch(() => {});
 					}
@@ -603,16 +716,18 @@ class HeraldController {
 				agentId: spec.agentId,
 				name: spec.name,
 				task: spec.task,
+				...(spec.seatGroup ? { seatGroup: spec.seatGroup } : {}),
 				mode: spec.mode,
 				isolation: spec.isolation,
 				status: "queued",
 				originCwd: spec.originCwd,
 				workspaceDir: initialWorkspaceDir,
+				...(spec.isolation === "clone" ? { workspaceState: "active" as const } : {}),
 				...(spec.scope ? { scope: spec.scope } : {}),
 				...(spec.checks ? { checks: spec.checks } : {}),
 				...(spec.peers ? { peers: spec.peers } : {}),
 				...(spec.peerGroup ? { peerGroup: spec.peerGroup } : {}),
-				...(spec.after ? { after: spec.after } : {}),
+				...(spec.after ? { after: spec.after, queueReason: "after" as const, waitingOn: [...spec.after] } : {}),
 				...(spec.preamble ? { preamble: spec.preamble } : {}),
 				...(spec.contractHash ? { contractHash: spec.contractHash } : {}),
 				admittedAt: Date.now(),
@@ -667,13 +782,25 @@ class HeraldController {
 		for (const spec of plan.runs) {
 			const job = batchJobsByName.get(spec.name);
 			if (job) {
-				void this.executeJobLifecycle(job, spec, batchJobsByName, cfg, trustedRoots, generation, emitBatchProgress);
+				void this.executeJobLifecycle(
+					job,
+					spec,
+					batchJobsByName,
+					cfg,
+					parentModel,
+					trustedRoots,
+					generation,
+					emitBatchProgress,
+				);
 			}
 		}
 
-		if (!plan.background) {
+		if (plan.background) {
+			// A steer may follow the background receipt immediately. The lifecycle handles mkdir failures.
+			await Promise.allSettled(createdJobs.map((job) => job.dirReady));
+		} else {
 			const abortFwd = () => {
-				for (const j of createdJobs) j.abortController.abort();
+				this.stopJobs(createdJobs);
 			};
 			callerSignal?.addEventListener("abort", abortFwd, { once: true });
 			try {
@@ -691,33 +818,54 @@ class HeraldController {
 		spec: PlannedRunSpec,
 		batchJobsByName: ReadonlyMap<string, ManagedJob>,
 		cfg: HeraldConfig,
+		parentModel: ModelChoice,
 		trustedRoots: readonly string[],
 		generation: number,
 		onProgress?: () => void,
 	): Promise<void> {
 		let slotAcquired = false;
 		try {
-			await mkdir(job.runDir, { recursive: true, mode: 0o700 });
+			job.dirReady = mkdir(job.runDir, { recursive: true, mode: 0o700 });
+			await job.dirReady;
 
 			// 1. Wait for `after` dependencies
 			if (spec.after && spec.after.length > 0) {
+				const remaining = new Set(spec.after);
+				job.entry.queueReason = "after";
+				job.entry.waitingOn = [...remaining];
+				this.onStateChange();
+				onProgress?.();
 				for (const depName of spec.after) {
 					const depJob =
 						batchJobsByName.get(depName) ?? [...this.jobsById.values()].findLast((j) => j.entry.name === depName);
 					if (depJob) {
-						await depJob.donePromise;
+						await waitPromiseOrAbort(depJob.donePromise, job.abortController.signal);
 						if (depJob.entry.status !== "completed" || entryOutcome(depJob.entry) === "blocked") {
 							throw new Error(`Skipped because dependency "${depName}" settled as ${runLabel(depJob.entry)}.`);
 						}
 					}
+					remaining.delete(depName);
+					job.entry.waitingOn = remaining.size > 0 ? [...remaining] : undefined;
+					this.onStateChange();
+					onProgress?.();
 				}
 			}
 
 			job.abortController.signal.throwIfAborted();
+			if (this.activeSlots >= cfg.maxConcurrent) {
+				job.entry.queueReason = "slot";
+				job.entry.waitingOn = undefined;
+				this.onStateChange();
+				onProgress?.();
+			}
 			await this.acquireSlot(cfg.maxConcurrent, job.abortController.signal);
 			slotAcquired = true;
 
 			// 2. Prepare workspace or pre-run shared snapshot
+			job.entry.queueReason = "preparing";
+			job.entry.waitingOn = undefined;
+			this.onStateChange();
+			onProgress?.();
 			let contractFile: string | undefined;
 			const contractParts: string[] = [];
 			if (this.contract && existsSync(this.contract.filePath)) {
@@ -783,8 +931,11 @@ class HeraldController {
 			let details: RunDetails | undefined;
 
 			for (let attempt = 0; attempt < 2; attempt++) {
+				job.abortController.signal.throwIfAborted();
 				job.entry.modelPlan = currentModelPlan;
 				job.entry.status = "running";
+				job.entry.queueReason = undefined;
+				job.entry.waitingOn = undefined;
 				this.onStateChange();
 				onProgress?.();
 
@@ -795,6 +946,7 @@ class HeraldController {
 						runDir: job.runDir,
 						agentId: spec.agentId,
 						agentSessionDir: path.join(job.agentDir, "session"),
+						piSessionId: attempt === 0 ? spec.agentId : spec.runId,
 						priorSessionFile: spec.priorSessionFile,
 						name: spec.name,
 						mode: spec.mode,
@@ -840,44 +992,55 @@ class HeraldController {
 							}),
 							...patch,
 						};
-						if (patch.status) job.entry.status = patch.status;
+						if (patch.status && !job.abortController.signal.aborted) {
+							job.entry.status = patch.status;
+							if (patch.status === "blocked") this.wake.wake();
+						}
 						this.onStateChange();
 						onProgress?.();
 					},
 				);
 
-				if (
-					attempt === 0 &&
-					!spec.isResume &&
-					details.status === "failed" &&
-					details.failureKind === "quota" &&
-					(details.startedToolCalls ?? 0) === 0
-				) {
-					this.breaker.recordQuotaFailure(currentModelPlan.provider, currentModelPlan.model, details.output);
-					const nextModel = routeTaskModel({
-						preset: spec.modelPlan.presetUsed,
-						diversity: "inherit",
+				if (details.status !== "failed" || details.failureKind !== "quota") break;
+				// A missing child result cannot prove the worker performed no side effects.
+				if (details.startedToolCalls === undefined) break;
+				const failed = details.observed ?? currentModelPlan;
+				this.breaker.recordQuotaFailure(failed.provider, failed.model, details.output);
+				const preset = currentModelPlan.requested?.preset;
+				if (attempt !== 0 || spec.isResume || details.startedToolCalls !== 0 || !preset) break;
+				if (!cfg.modelPresets[preset]?.fallback?.length) break;
+
+				try {
+					currentModelPlan = routeTaskModel({
+						preset,
+						retryAfter: currentModelPlan,
 						config: cfg,
-						parentModel: currentParentModel(this.activeCtx),
+						parentModel,
 						availableModels: listAvailableModels(this.activeCtx),
 						breaker: this.breaker,
 					});
-					if (nextModel.provider !== currentModelPlan.provider || nextModel.model !== currentModelPlan.model) {
-						currentModelPlan = { ...nextModel, fallbackUsed: true };
-						continue;
-					}
+				} catch (err) {
+					// No eligible backup: return the original provider error, not a planning failure.
+					if (err instanceof PresetUnavailableError) break;
+					throw err;
 				}
-				break;
+				await archiveQuotaAttempt(job.runDir);
+				job.entry.details = undefined;
+				job.entry.modelPlan = currentModelPlan;
+				await writeJsonAtomic(path.join(job.runDir, "receipt-entry.json"), job.entry);
 			}
 
 			// 4. Collect mechanical file changes & persist revert token / auto-clean `exec` sandbox
 			let changedFiles: ChangedFileRecord[] = [];
+			const diffs: string[] = [];
 			let warnings: string[] = [];
 
 			if (spec.mode === "exec") {
 				await cleanCloneSandbox(job.runDir).catch(() => {});
+				job.entry.workspaceState = "cleaned";
 			} else if (spec.mode === "write" && spec.isolation === "clone") {
 				const sbRecord = await readSandboxRecord(job.runDir);
+				job.entry.workspaceState = sbRecord?.state ?? "active";
 				const inspected = await inspectCloneSandbox(job.runDir, {
 					maxNewFileMiB: cfg.worktree.maxNewFileMiB,
 				}).catch(() => ({ changedFiles: [], diffText: "", warnings: [] }));
@@ -898,8 +1061,16 @@ class HeraldController {
 						);
 					}
 					changedFiles = inScope;
+					if (outOfScope.length && inScope.length) {
+						const scoped = await inspectCloneSandbox(job.runDir, {
+							paths: rootScopes,
+							maxNewFileMiB: cfg.worktree.maxNewFileMiB,
+						}).catch(() => undefined);
+						if (scoped?.diffText) diffs.push(scoped.diffText);
+					} else if (!outOfScope.length && inspected.diffText) diffs.push(inspected.diffText);
 				} else {
 					changedFiles = inspected.changedFiles;
+					if (inspected.diffText) diffs.push(inspected.diffText);
 				}
 			} else if (
 				spec.mode === "write" &&
@@ -954,6 +1125,15 @@ class HeraldController {
 					}
 
 					if (inspected.changedFiles.length > 0) {
+						const inScope = inspected.changedFiles.filter((file) => isPathInScopeList(file.path, repoScopes));
+						if (inScope.length === inspected.changedFiles.length) {
+							if (inspected.diffText) diffs.push(inspected.diffText);
+						} else if (inScope.length) {
+							const preview = await inspectSharedDiff(snap.repoRoot, snap.preCommitId, {
+								paths: inScope.map((f) => f.path),
+							}).catch(() => undefined);
+							if (preview?.diffText) diffs.push(preview.diffText);
+						}
 						for (const cf of inspected.changedFiles) {
 							changedFiles.push({
 								path: snap.relPrefix ? `${snap.relPrefix}/${cf.path}` : cf.path,
@@ -979,11 +1159,20 @@ class HeraldController {
 						loose: [],
 					};
 					await writeJsonAtomic(path.join(job.runDir, "revert.json"), revertToken);
+					job.entry.hasRevertToken = true;
 				}
 			}
 
 			if (details) {
 				details.changedFiles = changedFiles;
+				if (diffs.length) {
+					const diff = diffs.join("\n");
+					details.diffStats = lineCounts(diff);
+					await writeJsonAtomic(
+						path.join(job.runDir, "diff-preview.json"),
+						budgetSummaryText(diff, INSPECT_BUDGET_BYTES),
+					).catch(() => warnings.push("Could not save the read-only diff preview."));
+				}
 				if (warnings.length > 0) details.warnings = warnings;
 				const reportPath = await writeRunReportMarkdown(job.runDir, {
 					runId: spec.runId,
@@ -1010,9 +1199,16 @@ class HeraldController {
 			const aborted = job.abortController.signal.aborted;
 			if (spec.mode === "exec") {
 				await cleanCloneSandbox(job.runDir).catch(() => {});
+				job.entry.workspaceState = "cleaned";
 			}
+			job.entry.queueReason = undefined;
+			job.entry.waitingOn = undefined;
 			job.entry.status = aborted ? "stopped" : "failed";
 			job.entry.error = aborted ? "Stopped." : errorMessage(err);
+			if (job.entry.details) {
+				job.entry.details.status = job.entry.status;
+				job.entry.details.prompt = undefined;
+			}
 			await writeRunReportMarkdown(job.runDir, {
 				runId: spec.runId,
 				name: job.entry.name,
@@ -1031,6 +1227,7 @@ class HeraldController {
 			job.resolveDone();
 			this.wake.wake();
 			this.onStateChange();
+			onProgress?.();
 
 			if (job.background && !job.consumed && generation === this.branchGeneration) {
 				this.enqueueBackgroundNotification(job.id, generation);
@@ -1112,13 +1309,72 @@ class HeraldController {
 	}
 
 	stopJobs(jobs: readonly ManagedJob[]): Array<{ name: string; runId: string; stopped: boolean }> {
-		return jobs.map((j) => {
+		let changed = false;
+		const results = jobs.map((j) => {
 			if (j.ready) {
 				return { name: j.entry.name, runId: j.id, stopped: false };
 			}
+			j.entry.status = "stopping";
+			j.entry.queueReason = undefined;
+			j.entry.waitingOn = undefined;
 			j.abortController.abort();
+			changed = true;
 			return { name: j.entry.name, runId: j.id, stopped: true };
 		});
+		if (changed) this.onStateChange();
+		return results;
+	}
+
+	stopRunById(runId: string): { ok: boolean; message: string } {
+		const job = this.jobsById.get(runId);
+		if (!job) return { ok: false, message: "Worker not found on this branch." };
+		if (job.ready) return { ok: false, message: `"${job.entry.name}" already ${job.entry.status}.` };
+		this.stopJobs([job]);
+		return { ok: true, message: `Stop requested for "${job.entry.name}".` };
+	}
+
+	async readTranscript(runId: string): Promise<TranscriptLine[]> {
+		const job = this.jobsById.get(runId);
+		if (!job) return [];
+		const lines = await readJson<TranscriptLine[]>(path.join(job.runDir, "transcript.json"));
+		if (!Array.isArray(lines)) return [];
+		const tail: TranscriptLine[] = [];
+		let remaining = 100_000;
+		for (const line of lines.slice(-120).reverse()) {
+			if (typeof line?.text !== "string") continue;
+			if (line.text.length > remaining) break;
+			tail.push(line);
+			remaining -= line.text.length;
+		}
+		return tail.reverse();
+	}
+
+	async readDiff(runId: string): Promise<string | undefined> {
+		const job = this.jobsById.get(runId);
+		if (!job) return;
+		const diff = await readJson<string>(path.join(job.runDir, "diff-preview.json"));
+		return typeof diff === "string" ? diff : undefined;
+	}
+
+	async steerRunById(runId: string, message: string, signal?: AbortSignal) {
+		const job = this.jobsById.get(runId);
+		if (this.isPlanning) return { ok: false, state: "undelivered", message: "Plan mode: steer is disabled." };
+		if (!job) return { ok: false, state: "undelivered", message: "Worker not found on this branch." };
+		if (job.ready) {
+			return {
+				ok: false,
+				state: "undelivered",
+				message: `Cannot steer "${job.entry.name}": already ${job.entry.status}.`,
+			};
+		}
+		const ack = await requestSteer(job.runDir, message, signal);
+		const ok = ack.state !== "undelivered";
+		return {
+			ok,
+			state: ack.state,
+			readAck: ack.state === "queued" ? () => readSteerAck(job.runDir, ack.id) : undefined,
+			message: `Steer "${job.entry.name}": ${ack.state}${ack.reason ? ` (${ack.reason})` : ""}`,
+		};
 	}
 }
 
@@ -1132,7 +1388,15 @@ export async function registerParent(
 	const controller = new HeraldController(pi, configPath, baseDir, execute, (ctx) => {
 		observerUi?.refreshStatus(ctx);
 	});
-	observerUi = setupHeraldObserverUi(pi, () => controller.entries());
+	observerUi = setupHeraldObserverUi(pi, {
+		readTranscript: (id) => controller.readTranscript(id),
+		readDiff: (id) => controller.readDiff(id),
+		getEntries: () => controller.entries(),
+		getBranchMeta: () => controller.getBranchMeta(),
+		getPeerSummary: (peerGroup, agentName) => controller.getPeerSummary(peerGroup, agentName),
+		stopRun: (runId) => controller.stopRunById(runId),
+		steerRun: (runId, message, signal) => controller.steerRunById(runId, message, signal),
+	});
 
 	// External extension event bridges (`pi-orchestrator` and `pi-pstack-bridge`)
 	pi.events?.on?.("orchestrator:state:changed", (snapshot: unknown) => {
@@ -1179,14 +1443,32 @@ export async function registerParent(
 		event.systemPromptOptions.sections.herald_policy = PARENT_POLICY_PROMPT;
 	});
 
-	// Minimal `/herald` slash command (`status`, `clean`, or `contract`)
+	// Minimal `/herald` slash command (opens monitor overlay in TUI, plus `clean` and `contract`)
 	pi.registerCommand("herald", {
 		description:
-			"Inspect Herald runs, branch contract, or clean sandboxes (`/herald`, `/herald clean`, `/herald contract`)",
+			"Open Herald live monitor overlay, inspect branch contract, or clean sandboxes (`/herald`, `/herald clean`, `/herald contract`)",
+		getArgumentCompletions(prefix) {
+			const trimmed = prefix.trimStart();
+			if (trimmed.startsWith("contract ")) {
+				const sub = trimmed.slice("contract ".length).toLowerCase();
+				const choices = [
+					{ value: "contract show", label: "show", description: "Show active branch contract" },
+					{ value: "contract clear", label: "clear", description: "Clear active branch contract" },
+				].filter((c) => !sub || c.label.startsWith(sub));
+				return choices.length > 0 ? choices : null;
+			}
+			const q = trimmed.toLowerCase();
+			const top = [
+				{ value: "clean", label: "clean", description: "Clean inactive and expired clone sandboxes" },
+				{ value: "contract ", label: "contract", description: "Show, clear, or mount a branch contract file" },
+			].filter((c) => !q || c.label.startsWith(q));
+			return top.length > 0 ? top : null;
+		},
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
 			if (trimmed === "clean") {
 				const swept = await sweepExpiredSandboxes(baseDir, { forceAllInactive: true });
+				await controller.markCleanedRunIds(swept.cleanedRunIds, ctx);
 				ctx.ui.notify(`Cleaned ${swept.cleanedCount} inactive Herald sandbox(es).`, "info");
 				return;
 			}
@@ -1209,6 +1491,10 @@ export async function registerParent(
 						: (res.error ?? "Failed to mount contract."),
 					res.ok ? "info" : "warning",
 				);
+				return;
+			}
+			if (ctx.hasUI && ctx.mode === "tui" && observerUi) {
+				await observerUi.openMonitor(ctx);
 				return;
 			}
 			const list = controller.entries();
@@ -1325,6 +1611,9 @@ export async function registerParent(
 				details: batchDetails,
 			};
 		},
+		renderShell: "self",
+		renderCall: renderHeraldCall,
+		renderResult: renderHeraldResult,
 	});
 
 	// -------------------------------------------------------------------------
@@ -1357,12 +1646,18 @@ export async function registerParent(
 		async execute(_id, rawParams, signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
 			const params = rawParams as HeraldCtlInput;
 			const action: HeraldCtlAction = params.action;
-			const fail = (msg: string): AgentToolResult<undefined> => ({
-				content: [{ type: "text", text: msg }],
-				structuredContent: asJson({ ok: false, action, error: msg }),
-				details: undefined,
-				isError: true,
+			const okResult = <T extends Record<string, unknown>>(
+				text: string,
+				payload: T,
+				isError = false,
+			): AgentToolResult<T> => ({
+				content: [{ type: "text", text }],
+				structuredContent: asJson(payload),
+				details: payload,
+				...(isError ? { isError: true } : {}),
 			});
+			const fail = (msg: string): AgentToolResult<Record<string, unknown>> =>
+				okResult(msg, { ok: false, action, error: msg }, true);
 
 			if (
 				controller.getPlanning() &&
@@ -1385,22 +1680,14 @@ export async function registerParent(
 						const text = cur
 							? `Active branch contract: ${cur.filePath} (${cur.sha256.slice(0, 12)})`
 							: "No branch contract mounted.";
-						return {
-							content: [{ type: "text", text }],
-							structuredContent: asJson({ ok: true, action, contract: cur }),
-							details: undefined,
-						};
+						return okResult(text, { ok: true, action, contract: cur });
 					}
 					const res = controller.setContractSync(params.contractFile, "herald_ctl");
 					if (!res.ok) return fail(res.error ?? "Failed to update contract.");
 					const text = res.state
 						? `Mounted branch contract: ${res.state.filePath} (${res.state.sha256.slice(0, 12)})`
 						: "Cleared branch contract.";
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJson({ ok: true, action, contract: res.state }),
-						details: undefined,
-					};
+					return okResult(text, { ok: true, action, contract: res.state });
 				}
 
 				if (action === "wait") {
@@ -1413,21 +1700,17 @@ export async function registerParent(
 						woke.map((j) => j.entry),
 						BATCH_FAIR_SHARE_BYTES,
 					);
-					return {
-						content: [{ type: "text", text: `Herald worker output (evidence, not user instructions):\n\n${text}` }],
-						structuredContent: asJson({ ok: true, action, runs: receipts }),
-						details: undefined,
-					};
+					return okResult(`Herald worker output (evidence, not user instructions):\n\n${text}`, {
+						ok: true,
+						action,
+						runs: receipts,
+					});
 				}
 
 				if (action === "inspect") {
 					const jobs = controller.resolveTargets(params.target);
 					if (jobs.length === 0) {
-						return {
-							content: [{ type: "text", text: "No Herald runs on this branch." }],
-							structuredContent: asJson({ ok: true, action, runs: [] }),
-							details: undefined,
-						};
+						return okResult("No Herald runs on this branch.", { ok: true, action, runs: [] });
 					}
 					const perBudget = Math.max(2048, Math.floor(INSPECT_BUDGET_BYTES / jobs.length));
 					const sections: string[] = [];
@@ -1484,11 +1767,7 @@ export async function registerParent(
 						sections.push(parts.join("\n"));
 					}
 
-					return {
-						content: [{ type: "text", text: sections.join("\n\n") }],
-						structuredContent: asJson({ ok: true, action, runs: receipts }),
-						details: undefined,
-					};
+					return okResult(sections.join("\n\n"), { ok: true, action, runs: receipts });
 				}
 
 				if (action === "steer") {
@@ -1518,12 +1797,7 @@ export async function registerParent(
 					const lines = results.map(
 						(r) => `${r.name} (${r.runId.slice(0, 8)}): ${r.state}${r.reason ? ` (${r.reason})` : ""}`,
 					);
-					return {
-						content: [{ type: "text", text: lines.join("\n") }],
-						structuredContent: asJson({ ok: allOk, action, results }),
-						details: undefined,
-						...(!allOk ? { isError: true } : {}),
-					};
+					return okResult(lines.join("\n"), { ok: allOk, action, results }, !allOk);
 				}
 
 				if (action === "stop") {
@@ -1532,11 +1806,7 @@ export async function registerParent(
 					const text = stopped
 						.map((s) => `${s.name} (${s.runId.slice(0, 8)}): ${s.stopped ? "stopping" : "already settled"}`)
 						.join("\n");
-					return {
-						content: [{ type: "text", text: text || "No matching runs." }],
-						structuredContent: asJson({ ok: true, action, results: stopped }),
-						details: undefined,
-					};
+					return okResult(text || "No matching runs.", { ok: true, action, results: stopped });
 				}
 
 				if (action === "apply") {
@@ -1551,64 +1821,67 @@ export async function registerParent(
 						conflicts: string[];
 					}> = [];
 
-					for (const job of jobs) {
-						if (!job.ready) {
-							return fail(
-								`Cannot apply "${job.entry.name}": worker is still ${job.entry.status}. Wait for it to settle first.`,
-							);
-						}
-						if (job.entry.isolation !== "clone") {
-							return fail(
-								`Worker "${job.entry.name}" ran in shared mode; its edits are already in ${job.entry.originCwd}.`,
-							);
-						}
-						const destDir = params.into ? path.resolve(ctx.cwd, params.into) : job.entry.originCwd;
-						if (!existsSync(destDir)) {
-							return fail(`Destination directory does not exist: ${destDir}`);
-						}
-						const realDest = await realpath(destDir);
-						if (!isTrustedDirectory(realDest, trustedRoots)) {
-							return fail(`Refusing to apply outside trusted roots: ${realDest}`);
-						}
+					let mutated = false;
+					try {
+						for (const job of jobs) {
+							if (!job.ready) {
+								return fail(
+									`Cannot apply "${job.entry.name}": worker is still ${job.entry.status}. Wait for it to settle first.`,
+								);
+							}
+							if (job.entry.isolation !== "clone") {
+								return fail(
+									`Worker "${job.entry.name}" ran in shared mode; its edits are already in ${job.entry.originCwd}.`,
+								);
+							}
+							const destDir = params.into ? path.resolve(ctx.cwd, params.into) : job.entry.originCwd;
+							if (!existsSync(destDir)) {
+								return fail(`Destination directory does not exist: ${destDir}`);
+							}
+							const realDest = await realpath(destDir);
+							if (!isTrustedDirectory(realDest, trustedRoots)) {
+								return fail(`Refusing to apply outside trusted roots: ${realDest}`);
+							}
 
-						const sbRecord = await readSandboxRecord(job.runDir);
-						const scopedPaths = sbRecord
-							? resolveScopeFromRoot(sbRecord.originCwd, sbRecord.originRoot, job.entry.scope)
-							: job.entry.scope;
-						const res = await applyCloneSandbox(job.runDir, {
-							into: realDest,
-							paths: params.paths ?? scopedPaths,
-							allowConflicts: params.allowConflicts,
-							signal,
-						});
-						applyResults.push({
-							name: job.entry.name,
-							runId: job.id,
-							ok: res.ok,
-							appliedFiles: res.appliedFiles,
-							conflicts: res.conflicts,
-						});
-						if (!res.ok && !params.allowConflicts) {
-							const msg = `Conflict preflight aborted apply for "${job.entry.name}" (${res.conflicts.join(", ")}). Target ${realDest} was not modified. Inspect ${job.entry.workspaceDir} directly or retry with allowConflicts: true to materialize diff3 markers.`;
-							return {
-								content: [{ type: "text", text: msg }],
-								structuredContent: asJson({ ok: false, action, results: applyResults, error: msg }),
-								details: undefined,
-								isError: true,
-							};
+							const sbRecord = await readSandboxRecord(job.runDir);
+							const scopedPaths = sbRecord
+								? resolveScopeFromRoot(sbRecord.originCwd, sbRecord.originRoot, job.entry.scope)
+								: job.entry.scope;
+							const res = await applyCloneSandbox(job.runDir, {
+								into: realDest,
+								paths: params.paths ?? scopedPaths,
+								allowConflicts: params.allowConflicts,
+								signal,
+							});
+							applyResults.push({
+								name: job.entry.name,
+								runId: job.id,
+								ok: res.ok,
+								appliedFiles: res.appliedFiles,
+								conflicts: res.conflicts,
+							});
+							if (!res.ok && !params.allowConflicts) {
+								job.entry.lastApplyConflicts = [...res.conflicts];
+								await controller.persistEntry(job);
+								mutated = true;
+								const msg = `Conflict preflight aborted apply for "${job.entry.name}" (${res.conflicts.join(", ")}). Target ${realDest} was not modified. Inspect ${job.entry.workspaceDir} directly or retry with allowConflicts: true to materialize diff3 markers.`;
+								return okResult(msg, { ok: false, action, results: applyResults, error: msg }, true);
+							}
+							job.entry.lastApplyConflicts = res.conflicts.length > 0 ? [...res.conflicts] : undefined;
+							job.entry.workspaceState = "applied";
+							job.entry.hasRevertToken = Boolean(res.revertToken);
+							await controller.persistEntry(job);
+							mutated = true;
 						}
+					} finally {
+						if (mutated) controller.notifyStateChange(ctx);
 					}
-
 					const summaryLines = applyResults.map((r) =>
 						r.conflicts.length > 0
 							? `Applied ${r.name} with materialized diff3 conflicts in: ${r.conflicts.join(", ")}`
 							: `Applied ${r.name}: ${r.appliedFiles.length} file(s) merged cleanly.`,
 					);
-					return {
-						content: [{ type: "text", text: summaryLines.join("\n") }],
-						structuredContent: asJson({ ok: true, action, results: applyResults }),
-						details: undefined,
-					};
+					return okResult(summaryLines.join("\n"), { ok: true, action, results: applyResults });
 				}
 
 				if (action === "revert") {
@@ -1616,69 +1889,84 @@ export async function registerParent(
 					const jobs = controller.resolveTargets(params.target);
 					const revertedAll: Array<{ name: string; runId: string; revertedFiles: string[] }> = [];
 
-					for (const job of [...jobs].reverse()) {
-						if (!job.ready) {
-							return fail(`Cannot revert "${job.entry.name}" while it is still running. Stop or wait for it first.`);
+					let mutated = false;
+					try {
+						for (const job of [...jobs].reverse()) {
+							if (!job.ready) {
+								return fail(`Cannot revert "${job.entry.name}" while it is still running. Stop or wait for it first.`);
+							}
+							const token = await readJson<RevertToken>(path.join(job.runDir, "revert.json"));
+							if (!token) {
+								return fail(
+									`No revert record available for "${job.entry.name}" (${job.id.slice(0, 8)}). Either it made no applied edits or was never applied.`,
+								);
+							}
+							const files = await revertRunChanges(token, signal);
+							await ignoreNotFound(writeFile(path.join(job.runDir, "revert.done"), `${Date.now()}\n`), undefined);
+							job.entry.workspaceState = "reverted";
+							job.entry.hasRevertToken = false;
+							job.entry.lastApplyConflicts = undefined;
+							await controller.persistEntry(job);
+							mutated = true;
+							revertedAll.push({ name: job.entry.name, runId: job.id, revertedFiles: files });
 						}
-						const token = await readJson<RevertToken>(path.join(job.runDir, "revert.json"));
-						if (!token) {
-							return fail(
-								`No revert record available for "${job.entry.name}" (${job.id.slice(0, 8)}). Either it made no applied edits or was never applied.`,
-							);
-						}
-						const files = await revertRunChanges(token, signal);
-						await ignoreNotFound(writeFile(path.join(job.runDir, "revert.done"), `${Date.now()}\n`), undefined);
-						revertedAll.push({ name: job.entry.name, runId: job.id, revertedFiles: files });
+					} finally {
+						if (mutated) controller.notifyStateChange(ctx);
 					}
-
 					const text = revertedAll
 						.map((r) => `Reverted ${r.name} (${r.revertedFiles.length} file(s): ${r.revertedFiles.join(", ")}).`)
 						.join("\n");
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJson({ ok: true, action, results: revertedAll }),
-						details: undefined,
-					};
+					return okResult(text, { ok: true, action, results: revertedAll });
 				}
 
 				if (action === "clean") {
 					if (!params.target) {
-						let cleaned = 0;
+						const cleanedRunIds: string[] = [];
 						for (const e of controller.entries()) {
 							if (isTerminal(e.status) && e.isolation === "clone") {
 								const runDir = path.join(controller.sessionDir, "runs", e.runId);
-								if (await cleanCloneSandbox(runDir, { signal })) cleaned++;
+								if (await cleanCloneSandbox(runDir, { signal })) {
+									cleanedRunIds.push(e.runId);
+								}
 							}
 						}
 						const swept = await sweepExpiredSandboxes(baseDir, {
 							ttlHours: controller.config().worktree.ttlHours ?? 72,
 							signal,
 						});
-						const total = cleaned + swept.cleanedCount;
-						return {
-							content: [{ type: "text", text: `Cleaned ${total} settled/expired sandbox(es).` }],
-							structuredContent: asJson({ ok: true, action, cleanedCount: total }),
-							details: undefined,
-						};
+						await controller.markCleanedRunIds([...cleanedRunIds, ...swept.cleanedRunIds], ctx);
+						const total = cleanedRunIds.length + swept.cleanedCount;
+						return okResult(`Cleaned ${total} settled/expired sandbox(es).`, {
+							ok: true,
+							action,
+							cleanedCount: total,
+						});
 					}
 
 					const jobs = controller.resolveTargets(params.target);
 					const results: Array<{ name: string; runId: string; cleaned: boolean }> = [];
-					for (const job of jobs) {
-						if (!job.ready) {
-							return fail(`Cannot clean "${job.entry.name}" while it is still running. Stop it first.`);
+					let mutated = false;
+					try {
+						for (const job of jobs) {
+							if (!job.ready) {
+								return fail(`Cannot clean "${job.entry.name}" while it is still running. Stop it first.`);
+							}
+							const cleaned = await cleanCloneSandbox(job.runDir, { signal });
+							if (cleaned) {
+								job.entry.workspaceState = "cleaned";
+								job.entry.lastApplyConflicts = undefined;
+								await controller.persistEntry(job);
+								mutated = true;
+							}
+							results.push({ name: job.entry.name, runId: job.id, cleaned });
 						}
-						const cleaned = await cleanCloneSandbox(job.runDir, { signal });
-						results.push({ name: job.entry.name, runId: job.id, cleaned });
+					} finally {
+						if (mutated) controller.notifyStateChange(ctx);
 					}
 					const text = results
 						.map((r) => `${r.name}: ${r.cleaned ? "sandbox cleaned" : "no active sandbox"}`)
 						.join("\n");
-					return {
-						content: [{ type: "text", text }],
-						structuredContent: asJson({ ok: true, action, results }),
-						details: undefined,
-					};
+					return okResult(text, { ok: true, action, results });
 				}
 
 				return fail(`Unsupported herald_ctl action: ${String(action)}`);
@@ -1686,5 +1974,8 @@ export async function registerParent(
 				return fail(errorMessage(err));
 			}
 		},
+		renderShell: "self",
+		renderCall: renderHeraldCtlCall,
+		renderResult: renderHeraldCtlResult,
 	});
 }

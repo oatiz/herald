@@ -1,8 +1,8 @@
 import { existsSync, type FSWatcher, watch } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { CHILD_EXCLUDED_TOOLS, isQuotaFailure } from "./config.ts";
+import { CHILD_EXCLUDED_TOOLS, isQuotaFailure, modelChoice } from "./config.ts";
 import {
 	type CoreClient,
 	CoreError,
@@ -28,6 +28,7 @@ import {
 	type Handback,
 	type IsolationMode,
 	type ModelChoice,
+	type ObservedModel,
 	type PostEditCheckSummary,
 	type RoutedModelChoice,
 	type RunDetails,
@@ -37,6 +38,7 @@ import {
 	type TaskMode,
 	type TaskOutcome,
 	type TaskUsage,
+	type TranscriptLine,
 	UnconfirmedExit,
 	uuid,
 } from "./types.ts";
@@ -78,11 +80,13 @@ export interface ChildPreview {
 	version: 1;
 	text?: string;
 	paneKind?: "assistant" | "tool";
+	inFlight?: TranscriptLine;
 	selected?: ModelChoice;
-	observed?: ModelChoice;
+	observed?: ObservedModel;
 	usage?: TaskUsage;
 	metrics?: SessionMetrics;
 	recentSteps?: TaskActivityStep[];
+	postEditCheck?: PostEditCheckSummary;
 	updatedAt: number;
 }
 
@@ -99,7 +103,7 @@ export interface ChildResult {
 	model?: string;
 	thinking?: string;
 	selected?: ModelChoice;
-	observed?: ModelChoice;
+	observed?: ObservedModel;
 	usage?: TaskUsage;
 	metrics?: SessionMetrics;
 	recentSteps?: TaskActivityStep[];
@@ -117,6 +121,8 @@ export interface RunnerLaunchSpec {
 	runDir: string;
 	agentId: string;
 	agentSessionDir: string;
+	/** A retry starts a fresh Pi session but retains Herald's logical agent ID. */
+	piSessionId?: string;
 	priorSessionFile?: string;
 	name: string;
 	mode: TaskMode;
@@ -287,6 +293,25 @@ export async function writeRunReportMarkdown(
 	return reportPath;
 }
 
+/** Called only after the first terminal has exited. Keep the active run paths stable for steering and recovery. */
+export async function archiveQuotaAttempt(runDir: string): Promise<void> {
+	const archive = path.join(runDir, "attempt-1");
+	await mkdir(archive, { mode: 0o700 });
+	for (const file of [
+		"hc-launch.json",
+		"target.json",
+		"worker.pid",
+		"exit-code",
+		"preview.json",
+		"transcript.json",
+		"report.md",
+		"steering",
+		"result.json",
+	]) {
+		await ignoreNotFound(rename(path.join(runDir, file), path.join(archive, file)), undefined);
+	}
+}
+
 export function createCoreExecutor(extensionPath: string, client: CoreClient = core): RunExecutor {
 	return async (spec, signal, onProgress) => {
 		const startedAt = Date.now();
@@ -333,7 +358,7 @@ export function createCoreExecutor(extensionPath: string, client: CoreClient = c
 			["--model", spec.modelPlan.model],
 			["--thinking", spec.modelPlan.thinking],
 			["--session-dir", spec.agentSessionDir],
-			[spec.priorSessionFile ? "--session" : "--session-id", spec.priorSessionFile ?? spec.agentId],
+			[spec.priorSessionFile ? "--session" : "--session-id", spec.priorSessionFile ?? spec.piSessionId ?? spec.agentId],
 			["--name", `herald-${spec.name}`],
 			["--exclude-tools", excludeTools],
 			["--no-themes"],
@@ -486,12 +511,12 @@ export function createCoreExecutor(extensionPath: string, client: CoreClient = c
 			...(target.parentTerminalId ? { parentTerminalId: target.parentTerminalId } : {}),
 			...(succeeded ? { outcome: childRes?.outcome ?? childRes?.handback?.outcome ?? "done" } : {}),
 			...(childRes?.handback ? { handback: childRes.handback } : {}),
-			...(childRes?.selected ? { selected: childRes.selected } : {}),
+			selected: modelChoice(spec.modelPlan),
 			...(childRes?.observed ? { observed: childRes.observed } : {}),
 			...(childRes?.usage ? { usage: childRes.usage } : {}),
 			...(childRes?.metrics ? { metrics: childRes.metrics } : {}),
 			...(childRes?.recentSteps ? { recentSteps: childRes.recentSteps } : {}),
-			...(childRes?.output || errText ? { output: childRes?.output ?? errText } : {}),
+			...(errText || childRes?.output ? { output: errText ?? childRes?.output } : {}),
 			...(childRes?.sessionFile ? { sessionFile: childRes.sessionFile } : {}),
 			...(childRes?.postEditCheck ? { postEditCheck: childRes.postEditCheck } : {}),
 			...(childRes?.touchedFiles ? { touchedFiles: childRes.touchedFiles } : {}),
@@ -604,10 +629,15 @@ async function monitorChildTerminal(
 				status,
 				prompt,
 				...(preview?.text ? { pane: preview.text, paneKind: preview.paneKind } : {}),
+				inFlight: report ? undefined : preview?.inFlight,
+				...((report?.observed ?? preview?.observed) ? { observed: report?.observed ?? preview?.observed } : {}),
 				...((report?.usage ?? preview?.usage) ? { usage: report?.usage ?? preview?.usage } : {}),
 				...((report?.metrics ?? preview?.metrics) ? { metrics: report?.metrics ?? preview?.metrics } : {}),
 				...((report?.recentSteps ?? preview?.recentSteps)
 					? { recentSteps: report?.recentSteps ?? preview?.recentSteps }
+					: {}),
+				...((report?.postEditCheck ?? preview?.postEditCheck)
+					? { postEditCheck: report?.postEditCheck ?? preview?.postEditCheck }
 					: {}),
 			};
 			const sig = JSON.stringify(patch);

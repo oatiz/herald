@@ -5,7 +5,7 @@ Herald v3 is a 14-module layered microkernel with zero circular imports and a ha
 - Layer 0 (`src/types.ts`, `src/io.ts`, `src/gate.ts`): protocol types, UTF-8 byte budgeting, Linux `/proc` zombie-aware process exit verification, and `CausalMutationGate` causal tool sequence verification.
 - Layer 1 (`src/core-rpc.ts`, `src/steering.ts`, `src/jj.ts`, `src/peer.ts`): `herdr-core` JSON-RPC client, turn-boundary steering queue, `JjDriver` workspace and three-way merge driver, and lock-free atomic file peer mailbox.
 - Layer 2 (`src/config.ts`): fault-tolerant configuration loader, `trust.json` root validator, and parent policy prompt builder.
-- Layer 3 (`src/plan.ts`, `src/runner.ts`, `src/ui.ts`): pure side-effect-free `planBatch` admission and cross-family model router with `QuotaCircuitBreaker`, `herdr-core` terminal process runner, and live `Alt+H` observer UI (`herald:ui:v1` and `herald:observer:v1`).
+- Layer 3 (`src/plan.ts`, `src/runner.ts`, `src/ui.ts`): pure side-effect-free `planBatch` admission and cross-family model router with `QuotaCircuitBreaker`, `herdr-core` terminal process runner, and live `Alt+H` monitor UI (`herald:ui:v1`).
 - Layer 4 (`src/child.ts`, `src/parent.ts`): child capability ceiling and `herald_report` gate, parent 2-tool (`herald` and `herald_ctl`) controller, and `herald:contract:v1` event bridge.
 - Layer 5 (`index.ts`): Pi extension entrypoint branching on `PI_HERALD_CHILD === "1"`.
 

@@ -114,10 +114,193 @@ function createMockPi(cwd: string) {
 		return results;
 	};
 
-	return { pi, ctx, tools, eventBus, sentMessages, emitLifecycle, getActiveTools: () => activeTools };
+	return { pi, ctx, tools, eventBus, sentMessages, sessionEntries, emitLifecycle, getActiveTools: () => activeTools };
 }
 
 describe("Herald v3 Parent & Child 2-Tool Microkernel", () => {
+	test("publishes the current run's compaction count without waiting for another message", async () => {
+		const root = makeTmp("herald-compact-");
+		const host = createMockPi(root);
+		const preview = () => JSON.parse(readFileSync(path.join(root, "preview.json"), "utf8"));
+		registerChildReporter(host.pi, path.join(root, "result.json"), { mode: "read", workspaceDir: root });
+		host.sessionEntries.push({ type: "compaction" });
+		await host.emitLifecycle("session_start");
+		try {
+			for (const count of [1, 2]) {
+				host.sessionEntries.push({ type: "compaction" });
+				await host.emitLifecycle("session_compact");
+				expect(preview().metrics.compactions).toBe(count);
+				expect(preview().metrics.sessionCompactions).toBe(count + 1);
+			}
+		} finally {
+			await host.emitLifecycle("agent_settled", { aborted: false });
+		}
+	});
+
+	test("live preview follows assistant text and streaming tool snapshots before either has finished", async () => {
+		const root = makeTmp("herald-stream-");
+		const host = createMockPi(root);
+		const preview = () => JSON.parse(readFileSync(path.join(root, "preview.json"), "utf8"));
+		registerChildReporter(host.pi, path.join(root, "result.json"), { mode: "read", workspaceDir: root });
+		await host.emitLifecycle("session_start");
+		const reply = (text: string) => ({
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "not public" },
+					{ type: "text", text },
+				],
+			},
+		});
+		const tool = { toolCallId: "probe", toolName: "test", args: {} };
+		const content = (text: string) => ({ content: [{ type: "text", text }] });
+		try {
+			await host.emitLifecycle("message_update", reply("One"));
+			await host.emitLifecycle("message_update", reply("One reply"));
+			await host.emitLifecycle("message_update", reply(""));
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			expect(preview()).toMatchObject({ paneKind: "assistant", text: "One reply" });
+			await host.emitLifecycle("message_end", reply("One reply"));
+			await host.emitLifecycle("tool_execution_start", tool);
+			await host.emitLifecycle("tool_execution_update", { ...tool, partialResult: content("line 1") });
+			await host.emitLifecycle("tool_execution_update", { ...tool, partialResult: content("line 1\nline 2") });
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			expect(preview()).toMatchObject({ paneKind: "tool", text: "One reply\ntest\nline 1\nline 2" });
+			await host.emitLifecycle("tool_execution_end", { ...tool, result: content(`${"x".repeat(5000)}last line`) });
+		} finally {
+			await host.emitLifecycle("agent_settled", { aborted: false });
+		}
+		expect(preview().text.length).toBeLessThanOrEqual(4000);
+		expect(preview().text.endsWith("last line")).toBe(true);
+	});
+
+	test("child reports Pi's thinkingLevel and preserves a failed provider response without a success summary", async () => {
+		const root = makeTmp("herald-observation-");
+		const host = createMockPi(root);
+		const resultPath = path.join(root, "result.json");
+		registerChildReporter(host.pi, resultPath, { mode: "read", workspaceDir: root });
+		await host.emitLifecycle("session_start");
+		const message = {
+			role: "assistant",
+			provider: "antigravity",
+			model: "gemini-4-neon",
+			thinkingLevel: "xhigh",
+			content: [],
+			stopReason: "error",
+			errorMessage: "429 Resets in 2h 30m",
+		};
+		host.sessionEntries.push({ type: "message", message });
+		await host.emitLifecycle("message_end", { message });
+		await host.emitLifecycle("agent_settled", { aborted: false });
+		const result = JSON.parse(readFileSync(resultPath, "utf8"));
+		expect(result.observed.thinking).toBe("xhigh");
+		expect(result.error).toBe(message.errorMessage);
+		expect(result.handback).toBeUndefined();
+		expect(result.status).toBe("failed");
+		expect(JSON.parse(readFileSync(path.join(root, "preview.json"), "utf8")).observed.thinking).toBe("xhigh");
+	});
+
+	for (const [name, request, count, expected] of [
+		["missing count", { preset: "primary" }, undefined, 1],
+		["tool started", { preset: "primary" }, 1, 1],
+		["explicit model", { model: "fixture/first" }, 0, 1],
+		["no backup", { preset: "backup" }, 0, 1],
+		["exhausted chain", { preset: "cycle" }, 0, 1],
+		["confirmed zero", { preset: "primary" }, 0, 2],
+	] as const) {
+		test(`quota retry: ${name}`, async () => {
+			const root = makeTmp("herald-quota-");
+			const host = createMockPi(root);
+			const cfg = path.join(root, "config.json");
+			writeFileSync(
+				cfg,
+				JSON.stringify({
+					modelPresets: {
+						primary: { model: "fixture/first", thinking: "high", fallback: ["backup"] },
+						backup: { model: "other/second", thinking: "low" },
+						cycle: { model: "fixture/first", fallback: ["cycle"] },
+					},
+				}),
+			);
+			const launches: string[] = [];
+			const error = "429 Resets in 2h 30m";
+			const files = ["result.json", "preview.json", "exit-code", "worker.pid", "transcript.json", "target.json"];
+			let stale: string[] = [];
+			await registerParent(host.pi, cfg, path.join(root, "runs"), async (spec) => {
+				launches.push(spec.modelPlan.model);
+				if (launches.length === 1) {
+					for (const file of files) writeFileSync(path.join(spec.runDir, file), "old");
+				} else {
+					stale = files.filter((file) => existsSync(path.join(spec.runDir, file)));
+				}
+				return {
+					status: "failed",
+					failureKind: "quota",
+					output: error,
+					startedToolCalls: count,
+					task: spec.task,
+					cwd: root,
+					runId: spec.runId,
+					socket: "",
+					attachCommand: "",
+					captureCommand: "",
+					killCommand: "",
+					...spec.modelPlan,
+				};
+			});
+			await host.emitLifecycle("session_start");
+			const result = await host.tools
+				.get("herald")
+				.execute("run", { tasks: [{ task: "quota", ...request }] }, undefined, undefined, host.ctx);
+			expect(launches).toHaveLength(expected);
+			expect(stale).toEqual([]);
+			const receipt = result.structuredContent.runs[0];
+			expect(receipt.error).toBe(error);
+			if (expected === 2) {
+				expect(launches).toEqual(["first", "second"]);
+				expect(receipt.model).toMatchObject({
+					requested: { preset: "primary", model: "first", thinking: "high" },
+					selected: { model: "second", thinking: "low" },
+					fallbackUsed: true,
+				});
+				const cooldowns = JSON.parse(readFileSync(path.join(root, "quota-cooldowns.json"), "utf8")).entries;
+				expect(Object.keys(cooldowns).sort()).toEqual(["fixture/first", "other/second"]);
+			}
+		});
+	}
+
+	test("inspect uses the same live observation as the monitor, not the plan", async () => {
+		const root = makeTmp("herald-live-model-");
+		const host = createMockPi(root);
+		const observed = { provider: "antigravity", model: "gemini-4-neon", thinking: "xhigh" } as const;
+		let liveModel: unknown;
+		await registerParent(host.pi, path.join(root, "config.json"), root, async (spec, signal, progress) => {
+			progress({ observed });
+			const res = await host.tools
+				.get("herald_ctl")
+				.execute("inspect", { action: "inspect" }, signal, undefined, host.ctx);
+			liveModel = res.structuredContent.runs[0].model;
+			return {
+				status: "completed",
+				task: spec.task,
+				cwd: root,
+				runId: spec.runId,
+				socket: "",
+				attachCommand: "",
+				captureCommand: "",
+				killCommand: "",
+				...spec.modelPlan,
+				observed,
+			};
+		});
+		await host.emitLifecycle("session_start");
+		const res = await host.tools
+			.get("herald")
+			.execute("run", { tasks: [{ task: "inspect", thinking: "high" }] }, undefined, undefined, host.ctx);
+		expect(liveModel).toMatchObject({ ...observed, observed, selected: { thinking: "high" } });
+		expect(res.structuredContent.runs[0].model).toEqual(liveModel);
+	});
+
 	test("child enforces mode: read tool/codemode ceilings, write scope boundaries, and active CausalMutationGate", async () => {
 		const root = makeTmp("herald-child-v3-");
 		const ws = path.join(root, "ws");
@@ -346,6 +529,8 @@ describe("Herald v3 Parent & Child 2-Tool Microkernel", () => {
 			host.ctx,
 		);
 		expect(waitAll.structuredContent.runs.length).toBe(2);
+		expect((waitAll.details as any)?.action).toBe("wait");
+		expect(Array.isArray((waitAll.details as any)?.runs)).toBe(true);
 
 		// Concurrent edit in origin (top = 100) before applying winning seat 1 (bottom = 200)
 		writeFileSync(path.join(repo, "src", "app.ts"), "export const top = 100;\n\n\n\nexport const bottom = 2;\n");

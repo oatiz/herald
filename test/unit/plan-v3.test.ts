@@ -2,9 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { loadHeraldConfigSync, loadTrustedRootsSync } from "../../src/config.ts";
+import { isQuotaFailure, loadHeraldConfigSync, loadTrustedRootsSync } from "../../src/config.ts";
 import {
 	type BatchPlanContext,
+	clampThinkingForModel,
 	classifyModelFamily,
 	parseQuotaResetMs,
 	planBatch,
@@ -304,6 +305,82 @@ describe("Pure atomic planBatch & model router (src/plan.ts)", () => {
 				availableModels: fullCatalog,
 			}),
 		).toThrow(/Available under: openai-codex\/gpt-6\.3-astra/);
+	});
+
+	test("keeps standard Pi levels on sparse Neon maps and respects unsupported tiers", () => {
+		const neon = {
+			provider: "antigravity",
+			id: "gemini-4-neon",
+			reasoning: true,
+			thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh" },
+		};
+		const ctx = baseCtx(makeTmp("herald-neon-"), { availableModels: [neon] });
+		for (const thinking of ["low", "medium", "high", "xhigh"] as const) {
+			const preset = `neon-${thinking}`;
+			ctx.config.modelPresets[preset] = { model: "antigravity/gemini-4-neon", thinking };
+			expect(routeTaskModel({ ...ctx, preset }).thinking).toBe(thinking);
+			expect(routeTaskModel({ ...ctx, model: neon.id, thinking }).thinking).toBe(thinking);
+		}
+		expect(clampThinkingForModel("off", neon)).toBe("low");
+		expect(clampThinkingForModel("max", neon)).toBe("xhigh");
+		expect(clampThinkingForModel("xhigh", { ...neon, thinkingLevelMap: {} })).toBe("high");
+		expect(clampThinkingForModel("high", { ...neon, reasoning: false })).toBe("off");
+		expect(clampThinkingForModel("xhigh")).toBe("xhigh");
+		const inherited = routeTaskModel({
+			...ctx,
+			parentModel: { provider: neon.provider, model: neon.id, thinking: "max" },
+			model: "inherit",
+			diversity: "cross-family",
+		});
+		expect(inherited).toMatchObject({ model: neon.id, thinking: "xhigh", requested: { thinking: "max" } });
+	});
+
+	test("resume preserves the selected preset unless a new selection is requested", () => {
+		const ctx = baseCtx(makeTmp("herald-resume-thinking-"));
+		const first = planBatch({ tasks: [{ name: "worker", task: "first", preset: "neon-high" }] }, ctx);
+		if (!first.ok) throw new Error(first.error);
+		ctx.existingEntries = [{ ...first.runs[0]!, status: "completed", workspaceDir: ctx.parentCwd, admittedAt: 1 }];
+		for (const preset of ["opus-medium", undefined]) {
+			const next = planBatch({ tasks: [{ resume: "worker", task: "continue", preset }] }, ctx);
+			if (!next.ok) throw new Error(next.error);
+			expect(next.runs[0]!.modelPlan).toMatchObject({
+				presetUsed: preset ?? "neon-high",
+				thinking: preset ? "medium" : "high",
+			});
+		}
+	});
+
+	test("honors absolute provider reset times and never returns an exhausted preset chain", () => {
+		const root = makeTmp("herald-reset-");
+		const ctx = baseCtx(root);
+		const nowMs = Date.UTC(2026, 11, 31);
+		const breaker = new QuotaCircuitBreaker(path.join(root, "cooldowns.json"));
+		const until = nowMs + 150 * 60_000;
+		const error = `Antigravity quota exhausted for gemini-4-neon. Resets at ${new Date(until).toISOString()}.`;
+		expect(isQuotaFailure(error)).toBe(true);
+		expect(isQuotaFailure("Error opening quota settings")).toBe(false);
+		expect(parseQuotaResetMs(error, until + 1)).toBe(0);
+		breaker.recordQuotaFailure("antigravity", "gemini-4-neon", error, nowMs);
+		expect(breaker.isCoolingDown("antigravity", "gemini-4-neon", until - 1)).toBe(true);
+		expect(breaker.isCoolingDown("antigravity", "gemini-4-neon", until)).toBe(false);
+		breaker.recordQuotaFailure("openai-codex", "gpt-6.3-astra", "429", nowMs);
+		ctx.config.modelPresets["astra-high"]!.fallback = ["neon-high"];
+		expect(() => routeTaskModel({ ...ctx, preset: "neon-high", breaker, nowMs })).toThrow(/cooling down/i);
+	});
+
+	test("retry continues the original chain after a cold primary, including duplicate aliases", () => {
+		const root = makeTmp("herald-retry-chain-");
+		const ctx = baseCtx(root);
+		ctx.config.modelPresets["neon-high"]!.fallback = ["astra-high", "astra-copy", "opus-medium"];
+		ctx.config.modelPresets["astra-copy"] = { ...ctx.config.modelPresets["astra-high"]! };
+		const breaker = new QuotaCircuitBreaker(path.join(root, "cooldowns.json"));
+		breaker.recordQuotaFailure("antigravity", "gemini-4-neon", "429", 1000);
+		const initial = routeTaskModel({ ...ctx, preset: "neon-high", breaker, nowMs: 1000 });
+		expect(initial.presetUsed).toBe("astra-high");
+		// Even if the cooldown file goes missing, do not repeat or rewind the failed attempt.
+		const next = routeTaskModel({ ...ctx, preset: "neon-high", retryAfter: initial });
+		expect(next).toMatchObject({ presetUsed: "opus-medium", thinking: "medium", fallbackUsed: true });
+		expect(next.requested).toEqual(initial.requested);
 	});
 
 	test("blocks non-read tasks during Plan Mode and fails over presets on quota cooldown", () => {

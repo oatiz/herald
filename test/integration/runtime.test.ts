@@ -37,7 +37,11 @@ async function runPi(node: string, cwd: string, env: NodeJS.ProcessEnv, prompt: 
 		.split("\n")
 		.filter(Boolean)
 		.map((line) => JSON.parse(line));
-	return { stderr, tools: events.filter((e) => e.type === "tool_execution_end") };
+	return {
+		stderr,
+		tools: events.filter((e) => e.type === "tool_execution_end"),
+		updates: events.filter((e) => e.type === "tool_execution_update"),
+	};
 }
 
 async function withCore(
@@ -123,6 +127,64 @@ async function withCore(
 }
 
 describe("Real Pi + herdr-core + jj v3 integration", () => {
+	test(
+		"an active Pi worker receives a steering message and reports delivery",
+		() =>
+			withCore(async ({ node, projectDir, env }) => {
+				const { tools } = await runPi(node, projectDir, env, "e2e-live-chat");
+				expect(tools).toHaveLength(3);
+				const ack = tools[1].result.details.results[0];
+				expect(ack.state, ack.reason).toMatch(/^(queued|delivered)$/);
+				expect(tools[2].result.details.runs[0].summary).toBe("Received the additional instruction");
+			}),
+		60_000,
+	);
+
+	test(
+		"the parent sees the first line while the worker is still streaming",
+		() =>
+			withCore(async ({ node, projectDir, env }) => {
+				const { tools, updates } = await runPi(node, projectDir, env, "e2e-live-output");
+				const snapshots = updates.map((e) => e.partialResult?.details?.tasks?.[0]);
+				expect(snapshots.some((s) => s?.status === "running" && s.details?.pane === "First line")).toBe(true);
+				expect(tools[0].result.details.tasks[0].details.output).toBe("First line\nLast line");
+			}),
+		60_000,
+	);
+
+	test(
+		"quota failover starts a fresh Pi session and reports the backup's actual thinking level",
+		() =>
+			withCore(async ({ node, projectDir, env }) => {
+				const agent = env.PI_CODING_AGENT_DIR!;
+				await writeFile(
+					path.join(agent, "herald/config.json"),
+					JSON.stringify({
+						modelPresets: {
+							primary: { model: "fixture/deep", thinking: "high", fallback: ["backup"] },
+							backup: { model: "fixture/fixture", thinking: "off" },
+						},
+					}),
+				);
+				const { tools } = await runPi(node, projectDir, env, "e2e-quota-retry");
+				expect(tools).toHaveLength(1);
+				const entry = tools[0].result.details.tasks[0];
+				expect(entry.status).toBe("completed");
+				expect(entry.modelPlan).toMatchObject({ presetUsed: "backup", fallbackUsed: true, thinking: "off" });
+				expect(entry.details.observed).toMatchObject({ model: "fixture", thinking: "off" });
+				const dir = path.dirname(entry.details.reportPath);
+				const first = JSON.parse(await readFile(path.join(dir, "attempt-1/result.json"), "utf8"));
+				expect(first.observed).toMatchObject({ model: "deep", thinking: "high" });
+				expect(first.sessionFile).not.toBe(entry.details.sessionFile);
+				expect(await readFile(path.join(dir, "provider-called"), "utf8")).toBe("deep:high\nfixture:off\n");
+				const cooldown = JSON.parse(await readFile(path.join(agent, "herald/quota-cooldowns.json"), "utf8")).entries[
+					"fixture/deep"
+				];
+				expect(cooldown.untilMs - cooldown.recordedAtMs).toBe(150 * 60_000);
+			}),
+		60_000,
+	);
+
 	test("background mode: read enforces tool ceiling, settles via herald_ctl wait, and resumes cleanly", () =>
 		withCore(async ({ node, projectDir, env }) => {
 			const { tools, stderr } = await runPi(node, projectDir, env, "e2e-read-and-resume");

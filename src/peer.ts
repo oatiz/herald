@@ -170,6 +170,14 @@ export class PeerMailbox {
 		return this.listAll(peerGroup).filter((m) => m.toName === agentName && !readSet.has(m.id)).length;
 	}
 
+	summary(peerGroup: string, agentName: string): { total: number; unread: number } {
+		const all = this.listAll(peerGroup);
+		const cursor = this.readCursor(peerGroup, agentName);
+		const readSet = new Set(cursor.readIds);
+		const unread = all.filter((m) => m.toName === agentName && !readSet.has(m.id)).length;
+		return { total: all.length, unread };
+	}
+
 	readInbox(peerGroup: string, agentName: string, sinceSeq?: number): { messages: PeerMessage[]; lastReadSeq: number } {
 		const cursor = this.readCursor(peerGroup, agentName);
 		const allForTarget = this.listAll(peerGroup).filter((m) => m.toName === agentName);

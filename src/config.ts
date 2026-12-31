@@ -198,7 +198,7 @@ export const PARENT_POLICY_PROMPT =
 	"Work directly by default; delegate parallel work, isolated repros, or cross-family reviews. Call foreground `herald` and `herald_ctl` `wait` at top level, never in `codemode`.";
 
 export const QUOTA_ERROR_RE =
-	/\b(?:429|rate[_ -]?limit|quota(?:\s+exceeded|\s+exhausted)?|resource[_ -]?exhausted|too\s+many\s+requests|insufficient_quota|usage\s+limit)\b/i;
+	/\b(?:429|rate[_ -]?limit(?:ed)?|quota[_ -](?:exceeded|exhausted)|exceeded (?:your )?(?:current )?quota|resource[_ -]?exhausted|too\s+many\s+requests|insufficient_quota|usage\s+limit)\b/i;
 
 export function isQuotaFailure(text?: string): boolean {
 	return Boolean(text && QUOTA_ERROR_RE.test(text));

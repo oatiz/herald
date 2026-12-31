@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { type Api, clampThinkingLevel, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	type HeraldConfig,
 	isTrustedDirectory,
@@ -43,8 +43,13 @@ const QUOTA_PHRASE_RE =
 	/(?:resets?\s+in|try\s+again\s+in|retry\s+(?:after|in)|available\s+in|wait(?:\s+for)?)\s+((?:[0-9]+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?:\s*,?\s*|\s+and\s+)?)+)/i;
 const DURATION_PART_RE = /(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi;
 
-export function parseQuotaResetMs(text?: string): number {
+export function parseQuotaResetMs(text?: string, nowMs = Date.now()): number {
 	if (!text?.trim()) return DEFAULT_QUOTA_COOLDOWN_MS;
+	const absolute = /\bresets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))/i.exec(text);
+	if (absolute) {
+		const remaining = Date.parse(absolute[1]) - nowMs;
+		if (Number.isFinite(remaining)) return Math.max(0, Math.min(remaining, MAX_QUOTA_COOLDOWN_MS));
+	}
 	const m = QUOTA_PHRASE_RE.exec(text);
 	if (!m?.[1]) return DEFAULT_QUOTA_COOLDOWN_MS;
 	let total = 0;
@@ -89,7 +94,7 @@ export class QuotaCircuitBreaker {
 
 	recordQuotaFailure(provider: string, model: string, errorText?: string, nowMs = Date.now()): void {
 		const entries = this.load(nowMs);
-		const duration = parseQuotaResetMs(errorText);
+		const duration = parseQuotaResetMs(errorText, nowMs);
 		entries[`${provider}/${model}`] = {
 			provider,
 			model,
@@ -114,28 +119,13 @@ export interface AvailableModelInfo {
 	thinkingLevelMap?: Partial<Record<ModelThinkingLevel, string | null>>;
 }
 
-const THINKING_FALLBACK_ORDER: readonly ModelThinkingLevel[] = [
-	"medium",
-	"high",
-	"low",
-	"minimal",
-	"xhigh",
-	"max",
-	"off",
-];
-
 export function clampThinkingForModel(requested: ModelThinkingLevel, info?: AvailableModelInfo): ModelThinkingLevel {
-	if (!info) return requested;
-	if (info.reasoning === false) return "off";
-	const map = info.thinkingLevelMap;
-	if (map && Object.keys(map).length > 0) {
-		if (requested === "off" && map.off !== null) return "off";
-		if (typeof map[requested] === "string") return requested;
-		for (const candidate of THINKING_FALLBACK_ORDER) {
-			if (typeof map[candidate] === "string") return candidate;
-		}
-	}
-	return requested;
+	if (!info || (info.reasoning === undefined && !info.thinkingLevelMap)) return requested;
+	// Pi's clamp reads only these capabilities. Omitted standard tiers are supported, extended ones opt in.
+	return clampThinkingLevel(
+		{ reasoning: info.reasoning ?? true, thinkingLevelMap: info.thinkingLevelMap } as Model<Api>,
+		requested,
+	);
 }
 
 export function classifyModelFamily(provider: string, model: string): string {
@@ -175,7 +165,11 @@ function resolvePresetChain(
 	return out;
 }
 
+export class PresetUnavailableError extends Error {}
+
 export function routeTaskModel(options: {
+	/** When retrying, advance within the original chain, even if cooldown persistence failed. */
+	retryAfter?: RoutedModelChoice;
 	preset?: string;
 	model?: string;
 	thinking?: ModelThinkingLevel | "inherit";
@@ -213,12 +207,23 @@ export function routeTaskModel(options: {
 	}
 	const enforceCatalog = byFull.size > 0;
 
-	const effectiveThinking = (fallback?: ModelThinkingLevel, info?: AvailableModelInfo): ModelThinkingLevel => {
-		const rawLevel =
-			thinking && thinking !== "inherit" && THINKING_LEVEL_SET.has(thinking)
-				? thinking
-				: (fallback ?? parentModel.thinking);
-		return clampThinkingForModel(rawLevel, info);
+	const requestedThinking = (fallback?: ModelThinkingLevel) =>
+		thinking && thinking !== "inherit" && THINKING_LEVEL_SET.has(thinking)
+			? thinking
+			: (fallback ?? parentModel.thinking);
+	const select = (provider: string, id: string, level?: ModelThinkingLevel, alias?: string): RoutedModelChoice => {
+		const family = classifyModelFamily(provider, id);
+		const raw = requestedThinking(level);
+		return {
+			provider,
+			model: id,
+			family,
+			thinking: clampThinkingForModel(raw, byFull.get(`${provider}/${id}`)),
+			requested: { provider, model: id, thinking: raw, ...(alias ? { preset: alias } : {}) },
+			...(alias ? { presetUsed: alias } : {}),
+			fallbackUsed: false,
+			diversityDegraded: diversity === "cross-family" && family === parentFamily,
+		};
 	};
 
 	if (preset) {
@@ -228,44 +233,40 @@ export function routeTaskModel(options: {
 			throw new Error(`Unknown Herald model preset "${preset}".${hint}`);
 		}
 		const chain = resolvePresetChain(preset, config.modelPresets, parentModel.provider);
-		const validChain = enforceCatalog ? chain.filter((c) => byFull.has(`${c.provider}/${c.model}`)) : chain;
-		if (validChain.length === 0) {
+		const first = chain[0];
+		const previous = options.retryAfter;
+		const after = previous
+			? chain.findIndex((c) => c.provider === previous.provider && c.model === previous.model)
+			: -1;
+		const validChain = chain.filter((c, i) => i > after && (!enforceCatalog || byFull.has(`${c.provider}/${c.model}`)));
+		if (!first || !validChain.length || (previous && after < 0)) {
 			const tried = chain.map((c) => `${c.provider}/${c.model}`).join(", ");
-			throw new Error(`Preset "${preset}" has no available model in Pi's full model registry (tried: ${tried}).`);
+			throw new PresetUnavailableError(
+				`Preset "${preset}" has no available model in Pi's full model registry (tried: ${tried}).`,
+			);
 		}
-		for (let i = 0; i < validChain.length; i++) {
-			const cand = validChain[i];
-			if (!cand) continue;
-			const cooled = breaker?.isCoolingDown(cand.provider, cand.model, nowMs) ?? false;
-			if (!cooled || i === validChain.length - 1) {
-				const info = byFull.get(`${cand.provider}/${cand.model}`);
-				const fam = classifyModelFamily(cand.provider, cand.model);
-				const origIdx = chain.findIndex((c) => c.provider === cand.provider && c.model === cand.model);
-				return {
-					provider: cand.provider,
-					model: cand.model,
-					thinking: effectiveThinking(cand.thinking, info),
-					family: fam,
-					presetUsed: cand.preset,
-					fallbackUsed: origIdx > 0,
-					diversityDegraded: diversity === "cross-family" && fam === parentFamily,
-				};
-			}
+		for (const cand of validChain) {
+			if (previous && previous.provider === cand.provider && previous.model === cand.model) continue;
+			if (breaker?.isCoolingDown(cand.provider, cand.model, nowMs)) continue;
+			return {
+				...select(cand.provider, cand.model, cand.thinking, cand.preset),
+				requested: previous?.requested ?? { ...first, thinking: requestedThinking(first.thinking) },
+				fallbackUsed: cand !== first,
+			};
 		}
+		throw new PresetUnavailableError(`All available models for preset "${preset}" are cooling down.`);
 	}
 
 	if (model && model !== "inherit") {
 		const trimmed = model.trim();
 		let resolvedProvider: string;
 		let resolvedId: string;
-		let matchedInfo: AvailableModelInfo | undefined;
 
 		if (trimmed.includes("/")) {
 			const pm = splitProviderModel(trimmed, parentModel.provider);
 			resolvedProvider = pm.provider;
 			resolvedId = pm.model;
-			matchedInfo = byFull.get(`${resolvedProvider}/${resolvedId}`);
-			if (enforceCatalog && !matchedInfo) {
+			if (enforceCatalog && !byFull.has(`${resolvedProvider}/${resolvedId}`)) {
 				const sameIdAlts = (byId.get(resolvedId) ?? []).map((m) => `${m.provider}/${m.id}`);
 				const hint = sameIdAlts.length > 0 ? ` Available under: ${sameIdAlts.join(", ")}.` : "";
 				throw new Error(`Model "${resolvedProvider}/${resolvedId}" is not in Pi's available model registry.${hint}`);
@@ -278,39 +279,22 @@ export function routeTaskModel(options: {
 			}
 			resolvedProvider = picked.provider;
 			resolvedId = picked.id;
-			matchedInfo = picked;
 		} else {
 			resolvedProvider = parentModel.provider;
 			resolvedId = trimmed;
 		}
 
-		const fam = classifyModelFamily(resolvedProvider, resolvedId);
-		return {
-			provider: resolvedProvider,
-			model: resolvedId,
-			thinking: effectiveThinking(undefined, matchedInfo),
-			family: fam,
-			fallbackUsed: false,
-			diversityDegraded: diversity === "cross-family" && fam === parentFamily,
-		};
+		return select(resolvedProvider, resolvedId);
 	}
 
-	if (diversity === "cross-family") {
+	if (model !== "inherit" && diversity === "cross-family") {
 		for (const [alias, entry] of Object.entries(config.modelPresets)) {
 			const pm = splitProviderModel(entry.model, parentModel.provider);
 			const info = byFull.get(`${pm.provider}/${pm.model}`);
 			if (enforceCatalog && !info) continue;
 			const fam = classifyModelFamily(pm.provider, pm.model);
 			if (fam !== parentFamily && !(breaker?.isCoolingDown(pm.provider, pm.model, nowMs) ?? false)) {
-				return {
-					provider: pm.provider,
-					model: pm.model,
-					thinking: effectiveThinking(entry.thinking, info),
-					family: fam,
-					presetUsed: alias,
-					fallbackUsed: false,
-					diversityDegraded: false,
-				};
+				return select(pm.provider, pm.model, entry.thinking, alias);
 			}
 		}
 		if (enforceCatalog) {
@@ -320,35 +304,13 @@ export function routeTaskModel(options: {
 			for (const cand of candidates) {
 				const fam = classifyModelFamily(cand.provider, cand.id);
 				if (fam !== parentFamily && !(breaker?.isCoolingDown(cand.provider, cand.id, nowMs) ?? false)) {
-					return {
-						provider: cand.provider,
-						model: cand.id,
-						thinking: effectiveThinking(undefined, cand),
-						family: fam,
-						fallbackUsed: false,
-						diversityDegraded: false,
-					};
+					return select(cand.provider, cand.id);
 				}
 			}
 		}
-		const parentInfo = byFull.get(`${parentModel.provider}/${parentModel.model}`);
-		return {
-			...parentModel,
-			thinking: effectiveThinking(undefined, parentInfo),
-			family: parentFamily,
-			fallbackUsed: false,
-			diversityDegraded: true,
-		};
 	}
 
-	const parentInfo = byFull.get(`${parentModel.provider}/${parentModel.model}`);
-	return {
-		...parentModel,
-		thinking: effectiveThinking(undefined, parentInfo),
-		family: parentFamily,
-		fallbackUsed: false,
-		diversityDegraded: false,
-	};
+	return select(parentModel.provider, parentModel.model);
 }
 
 export interface PlannedRunSpec {
@@ -357,6 +319,7 @@ export interface PlannedRunSpec {
 	agentId: string;
 	name: string;
 	archivedExistingAgent?: { agentId: string; oldName: string; archivedName: string };
+	seatGroup?: string;
 	isResume: boolean;
 	priorSessionFile?: string;
 	task: string;
@@ -506,6 +469,7 @@ export function planBatch(input: HeraldInput, ctx: BatchPlanContext): PlanBatchR
 		effectiveName?: string;
 		forcedPreset?: string;
 		isMultiSeat: boolean;
+		seatGroup?: string;
 	}> = [];
 
 	input.tasks.forEach((raw, idx) => {
@@ -537,6 +501,7 @@ export function planBatch(input: HeraldInput, ctx: BatchPlanContext): PlanBatchR
 					effectiveName: seatName,
 					forcedPreset: seat?.preset ?? raw.preset,
 					isMultiSeat: seatsList.length > 1,
+					seatGroup: seatsList.length > 1 ? baseSlug : undefined,
 				});
 			});
 		} else {
@@ -604,10 +569,11 @@ export function planBatch(input: HeraldInput, ctx: BatchPlanContext): PlanBatchR
 
 			let modelPlan: RoutedModelChoice;
 			try {
+				const keepModel = !item.forcedPreset && !raw.model;
 				modelPlan = routeTaskModel({
 					preset: item.forcedPreset,
-					model: raw.model ?? `${prior.modelPlan.provider}/${prior.modelPlan.model}`,
-					thinking: raw.thinking ?? prior.modelPlan.thinking,
+					model: keepModel ? `${prior.modelPlan.provider}/${prior.modelPlan.model}` : raw.model,
+					thinking: raw.thinking ?? (keepModel ? prior.modelPlan.thinking : undefined),
 					diversity: raw.diversity,
 					config: ctx.config,
 					parentModel: ctx.parentModel,
@@ -615,6 +581,11 @@ export function planBatch(input: HeraldInput, ctx: BatchPlanContext): PlanBatchR
 					breaker: ctx.breaker,
 					nowMs: ctx.nowMs,
 				});
+				if (keepModel && prior.modelPlan.presetUsed) {
+					modelPlan.presetUsed = prior.modelPlan.presetUsed;
+					modelPlan.fallbackUsed = prior.modelPlan.fallbackUsed;
+					if (!raw.thinking && prior.modelPlan.requested) modelPlan.requested = prior.modelPlan.requested;
+				}
 			} catch (err) {
 				errors.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
 				continue;
@@ -642,6 +613,7 @@ export function planBatch(input: HeraldInput, ctx: BatchPlanContext): PlanBatchR
 				agentId: prior.agentId,
 				name: prior.name,
 				isResume: true,
+				...(prior.seatGroup ? { seatGroup: prior.seatGroup } : {}),
 				priorSessionFile: prior.details?.sessionFile,
 				task: raw.task.trim(),
 				mode: raw.mode ?? prior.mode,
@@ -771,6 +743,7 @@ export function planBatch(input: HeraldInput, ctx: BatchPlanContext): PlanBatchR
 			agentId: randomUUID(),
 			name: desiredName,
 			...(archivedExistingAgent ? { archivedExistingAgent } : {}),
+			...(item.seatGroup ? { seatGroup: item.seatGroup } : {}),
 			isResume: false,
 			task: raw.task.trim(),
 			mode,
